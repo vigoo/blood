@@ -603,13 +603,20 @@ fn k2_request_filter_label(request: TestRequest) -> str {
 fn k2_test_target_os_bit(triple: str) -> u8 {
     if triple.len() == 0u64 { return blood.target_os_bit(std.os.target_os()) }
     let Option.Some(t) = compiler.target_from_name_or_triple(triple) else { return 0u8 }
-    blood.target_os_bit(t.profile().os_tag())
+    t.profile().mask_bit()
 }
 
 priv fn k2_target_os_label(mask: u8) -> str {
     let words: Vec<str> = []
     for row in blood.TARGET_OS_WORDS {
+        if row.os is std.os.Os.Wasm { continue }
         if (mask & row.bit) != 0u8 { words.push(row.word.clone()) }
+    }
+    let wb = mask & blood.TARGET_WASM_ALL_MASK
+    if wb == blood.TARGET_WASM_ALL_MASK { words.push("wasm") }
+    else {
+        if (wb & blood.TARGET_WASM_FREESTANDING_BIT) != 0u8 { words.push("wasm-freestanding") }
+        if (wb & blood.TARGET_WASIP1_BIT) != 0u8 { words.push("wasip1") }
     }
     std.text.join(words, ", ")
 }

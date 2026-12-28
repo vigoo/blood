@@ -177,7 +177,7 @@ priv fn unit_call_target_masks(
     let block_masks = Vec.filled<u8>(nb, 0u8)
     let seen_bits: u8 = 0
     for prof in compiler.TARGET_PROFILES {
-        let bit = blood.target_os_bit(prof.os_tag())
+        let bit = prof.mask_bit()
         if bit == 0u8 { return .None }
         if (seen_bits & bit) != 0u8 { continue }
         seen_bits = seen_bits | bit

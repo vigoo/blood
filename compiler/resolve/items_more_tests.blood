@@ -1443,7 +1443,9 @@ test "items more @target intersects masks and refuses disjoint service and op ta
     assert blood.codec.encode(blood.codec.decode(mbytes.view_of())?)? == mbytes
 
     let colon = spec_resolve("namespace app; @target(os: \"windows\", os: \"wasm\") extern service W { fn f() -> i32 = \"f\"; }", spec_names([]))?
-    assert match colon.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 12u8, _ => false }
+    assert match colon.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == (4u8 | blood.TARGET_WASM_ALL_MASK), _ => false }
+    let wasip1 = spec_resolve("namespace app; @target(os: \"wasip1\") extern service P1 { fn f() -> i32 = \"f\"; }", spec_names([]))?
+    assert match wasip1.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == blood.TARGET_WASIP1_BIT, _ => false }
 
     for src in [
         "namespace app; @target(os = \"linux\") service Plain { fn f() -> i32; }",
@@ -1497,33 +1499,35 @@ test "items more @target on a @c_fn sets its mask, and refuses it on a plain fn 
 test "target OS words come from the std.os.Os-keyed table and resolve to their bits" {
     let oses: [std.os.Os; 4] = [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows, std.os.Os.Wasm]
     let words: [str; 4] = ["linux", "macos", "windows", "wasm"]
-    let bits: [u8; 4] = [1u8, 2u8, 4u8, 8u8]
-    assert blood.TARGET_OS_WORDS.len() == 4 && blood.TARGET_OS_MASK == 15u8
+    let bits: [u8; 4] = [1u8, 2u8, 4u8, blood.TARGET_WASM_ALL_MASK]
+    assert blood.TARGET_OS_WORDS.len() == 4 && blood.TARGET_OS_MASK == 31u8
     for i in 0..4 {
         assert blood.TARGET_OS_WORDS[i].os == oses[i]
         assert blood.TARGET_OS_WORDS[i].word == words[i]
         assert blood.TARGET_OS_WORDS[i].bit == bits[i]
     }
-    for n in 1..16u64 {
+    for n in 1..32u64 {
         let mask = n.to_u8()
         let attrs: str = ""
-        for i in 0..4 {
-            if (mask & bits[i]) != 0u8 {
+        let all_words: [str; 5] = ["linux", "macos", "windows", "wasm-freestanding", "wasip1"]
+        let all_bits: [u8; 5] = [1u8, 2u8, 4u8, blood.TARGET_WASM_FREESTANDING_BIT, blood.TARGET_WASIP1_BIT]
+        for i in 0..5 {
+            if (mask & all_bits[i]) != 0u8 {
                 if attrs.len() > 0 { attrs.push(", ") }
-                attrs.push("os = \"${words[i]}\"")
+                attrs.push("os = \"${all_words[i]}\"")
             }
         }
         let d = spec_resolve("namespace app; @target(${attrs}) extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
         assert match d.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == mask, _ => false }
     }
     let reversed = spec_resolve("namespace app; @target(os = \"wasm\", os = \"linux\") extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
-    assert match reversed.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 9u8, _ => false }
+    assert match reversed.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == (1u8 | blood.TARGET_WASM_ALL_MASK), _ => false }
     let unknown = try {
         let _ = spec_resolve("namespace app; @target(os = \"plan9\") extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
         false
     } catch {
         blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnsupportedType && match diags[0].args[0] {
-            blood.DiagArg.Word { text } => text == "@target takes os = \"linux\", \"macos\", \"windows\" or \"wasm\", one or more times"
+            blood.DiagArg.Word { text } => text == "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\", \"wasm-freestanding\" or \"wasip1\", one or more times"
             _ => false
         }
         blood.Unsupported { .. } => false

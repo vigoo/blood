@@ -1,0 +1,70 @@
+/// WASI Preview 1 `errno` (`0..=76`) to Blood `std.os.E*` conversion.
+/// Pure and cross-platform testable on every host.
+namespace std;
+
+/// Map a WASI Preview 1 `errno` code (`0..=76`) to the target's `std.os.E*` constant.
+/// Returns `0` for `ESUCCESS (0)` and `std.os.EIO` for unknown codes.
+pub fn wasi_p1_errno_to_blood(err: u32) -> i32 {
+    match err {
+        0u32 => 0i32,
+        2u32 => std.os.EACCES,
+        3u32 => std.os.EADDRINUSE,
+        4u32 => std.os.EADDRNOTAVAIL,
+        5u32 => std.os.EAFNOSUPPORT,
+        6u32 => std.os.EAGAIN,
+        7u32 => std.os.EALREADY,
+        8u32 => std.os.EBADF,
+        10u32 => std.os.EBUSY,
+        11u32 => std.os.ECANCELED,
+        12u32 => std.os.ECHILD,
+        13u32 => std.os.ECONNABORTED,
+        14u32 => std.os.ECONNREFUSED,
+        15u32 => std.os.ECONNRESET,
+        20u32 => std.os.EEXIST,
+        22u32 => std.os.EFBIG,
+        23u32 => std.os.EHOSTUNREACH,
+        26u32 => std.os.EINPROGRESS,
+        27u32 => std.os.EINTR,
+        28u32 => std.os.EINVAL,
+        29u32 => std.os.EIO,
+        30u32 => std.os.EISCONN,
+        31u32 => std.os.EISDIR,
+        32u32 => std.os.ELOOP,
+        33u32 => std.os.EMFILE,
+        35u32 => std.os.EMSGSIZE,
+        37u32 => std.os.ENAMETOOLONG,
+        40u32 => std.os.ENETUNREACH,
+        41u32 => std.os.ENFILE,
+        42u32 => std.os.ENOBUFS,
+        44u32 => std.os.ENOENT,
+        48u32 => std.os.ENOMEM,
+        50u32 => std.os.ENOPROTOOPT,
+        51u32 => std.os.ENOSPC,
+        52u32 => std.os.ENOSYS,
+        53u32 => std.os.ENOTCONN,
+        54u32 => std.os.ENOTDIR,
+        55u32 => std.os.ENOTEMPTY,
+        57u32 => std.os.ENOTSOCK,
+        58u32 => std.os.ENOTSUP,
+        59u32 => std.os.ENOTTY,
+        63u32 => std.os.EPERM,
+        64u32 => std.os.EPIPE,
+        65u32 => std.os.EPROTO,
+        66u32 => std.os.EPROTONOSUPPORT,
+        67u32 => std.os.EPROTOTYPE,
+        68u32 => std.os.ERANGE,
+        69u32 => std.os.EROFS,
+        70u32 => std.os.ESPIPE,
+        71u32 => std.os.ESRCH,
+        73u32 => std.os.ETIMEDOUT,
+        75u32 => std.os.EXDEV,
+        76u32 => std.os.EACCES, // ENOTCAPABLE -> PermissionDenied
+        _ => std.os.EIO,
+    }
+}
+
+/// Fail with `std.os.Errno` when a WASI Preview 1 call returns a non-zero error code.
+@inline
+pub fn wasi_p1_check(err: u32) fails { std.os.Errno } {
+    if err != 0u32 { fail std.os.Errno { code: wasi_p1_errno_to_blood(err) } }
+}

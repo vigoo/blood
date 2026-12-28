@@ -90,7 +90,7 @@ priv fn legacy_bir_op_operands(op: compiler.BirOp) -> Vec<compiler.OpOperand> {
         | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtAtomicAddI64 | .RtStateGet | .RtStateSet | .RtTrap | .RtStrParts | .RtJobParts
         | .RtStrFromParts | .AtomicFence | .CellLoad | .CellStore | .Park | .BufIntoStr
-        | .CurrentTid | .TargetOs | .CpuHas | .RtSlicePtr | .Crc32Ieee | .VolatileLoad | .VolatileStore => ()
+        | .CurrentTid | .TargetOs | .TargetWasmEnv | .CpuHas | .RtSlicePtr | .Crc32Ieee | .VolatileLoad | .VolatileStore => ()
         .Fork { step } => match step {
             .Open { payload_ty, cleanup, .. } | .Publish { payload_ty, cleanup, .. } => {
                 out.push(.Type(payload_ty))
@@ -329,6 +329,7 @@ priv fn legacy_map_ids(bir_op: compiler.BirOp, maps: compiler.BirIdMap) -> compi
         .RtCellAddr { dst, ty, cell } => .RtCellAddr { dst: compiler.mapped_id(maps.regs, dst), ty: compiler.mapped_id(maps.types, ty), cell }
         .CurrentTid { dst } => .CurrentTid { dst: compiler.mapped_id(maps.regs, dst) }
         .TargetOs { dst } => .TargetOs { dst: compiler.mapped_id(maps.regs, dst) }
+        .TargetWasmEnv { dst } => .TargetWasmEnv { dst: compiler.mapped_id(maps.regs, dst) }
         .RtSlicePtr { dst, src } => .RtSlicePtr { dst: compiler.mapped_id(maps.regs, dst), src: compiler.mapped_id(maps.regs, src) }
         .Crc32Ieee { dst, crc, data } => .Crc32Ieee { dst: compiler.mapped_id(maps.regs, dst), crc: compiler.mapped_id(maps.regs, crc), data: compiler.mapped_id(maps.regs, data) }
         .CryptoAesCtrXor { dst_ok, dst, rk, iv_ctr, src, bounds } => .CryptoAesCtrXor { dst_ok: compiler.mapped_id(maps.regs, dst_ok), dst: legacy_mapped_place(maps, dst), rk: compiler.mapped_id(maps.regs, rk), iv_ctr: compiler.mapped_id(maps.regs, iv_ctr), src: compiler.mapped_id(maps.regs, src), bounds }
@@ -564,6 +565,7 @@ priv fn all_bir_op_fixtures() -> Vec<compiler.BirOp> {
         compiler.BirOp.RtCellAddr { dst: 1, ty: 3, cell: .Tls },
         compiler.BirOp.CurrentTid { dst: 1 },
         compiler.BirOp.TargetOs { dst: 1 },
+        compiler.BirOp.TargetWasmEnv { dst: 1 },
         compiler.BirOp.RtSlicePtr { dst: 1, src: 2 },
         compiler.BirOp.Crc32Ieee { dst: 1, crc: 2, data: 3 },
         compiler.BirOp.CryptoAesCtrXor { dst_ok: 1, dst: compiler.BirPlace { root: 0, projections: [] }, rk: 2, iv_ctr: 3, src: 4, bounds: .Checked },

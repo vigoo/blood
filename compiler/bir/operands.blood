@@ -517,7 +517,7 @@ pub fn any_op_place(op: BirOp, visit: |BirPlace, BirPlaceAccess| -> bool) -> boo
         | BirOp.RtFree | BirOp.RtAtomicLoadU64 | BirOp.RtAtomicStoreU64 | BirOp.RtAtomicAddI64 | BirOp.RtStateGet | BirOp.RtStateSet
         | BirOp.RtTrap | BirOp.RtStrParts | BirOp.RtStrFromParts | BirOp.AtomicFence | BirOp.CellLoad | BirOp.CellStore
         | BirOp.Park | BirOp.BufIntoStr | BirOp.RtJobParts | BirOp.RtBufFromParts | BirOp.TypeSize | BirOp.RtCellAddr
-        | BirOp.CurrentTid | BirOp.TargetOs | BirOp.RtSlicePtr | BirOp.Crc32Ieee | BirOp.RtFreeGuarded | BirOp.CarryArith
+        | BirOp.CurrentTid | BirOp.TargetOs | BirOp.TargetWasmEnv | BirOp.RtSlicePtr | BirOp.Crc32Ieee | BirOp.RtFreeGuarded | BirOp.CarryArith
         | BirOp.InterruptTake | BirOp.CpuHas | .VolatileLoad | .VolatileStore | .Fork
         | BirOp.LaneOp { place: Option.None, .. }
         | BirOp.BufLen { source: BirBufRead.Const { .. }, .. } | BirOp.BufGet { source: BirBufRead.Const { .. }, .. }
@@ -560,7 +560,7 @@ pub fn any_op_bare_slot(op: BirOp, visit: |u32| -> bool) -> bool {
         | BirOp.AtomicCmpXchg | BirOp.AtomicFence | BirOp.AtomicAddr | BirOp.CellLoad | BirOp.CellStore | BirOp.Park
         | BirOp.SwapPlaces | BirOp.LendPlace | BirOp.BufIntoStr | BirOp.VolatileZero | BirOp.RtSliceFromParts
         | BirOp.LaneOp | BirOp.CryptoSha256Blocks | BirOp.RtJobParts | BirOp.RtBufFromParts | BirOp.TypeSize
-        | BirOp.RtCellAddr | BirOp.CurrentTid | BirOp.TargetOs | BirOp.RtSlicePtr | BirOp.Crc32Ieee
+        | BirOp.RtCellAddr | BirOp.CurrentTid | BirOp.TargetOs | BirOp.TargetWasmEnv | BirOp.RtSlicePtr | BirOp.Crc32Ieee
         | BirOp.CryptoAesCtrXor | BirOp.CryptoGhashBlocks | BirOp.CryptoSha512Blocks | BirOp.RtFreeGuarded
         | BirOp.CryptoSha1Blocks | BirOp.RtBindBorrow | BirOp.CarryArith | BirOp.InterruptTake | BirOp.CpuHas
         | BirOp.BufPushWithinCap | .VolatileLoad | .VolatileStore | .Fork => false

@@ -337,6 +337,8 @@ pub const STD_OS_DIR_FD_ORIGIN: NominalOrigin = NominalOrigin { a: 0x820fb4c8bb7
 pub const STD_SYNC_ORDERING_ORIGIN: NominalOrigin = NominalOrigin { a: 0x4479c6c3ebf0555b, b: 0x7fb8c505d2c16e08 }
 /// Canonical `std.os.Os` nominal origin.
 pub const STD_OS_ORIGIN: NominalOrigin = NominalOrigin { a: 0x2cab3b6b68f23495, b: 0x73d9a2e53835d10e }
+/// Canonical `std.os.WasmEnv` nominal origin (`derived_origin("std.os", "WasmEnv")`).
+pub const STD_WASM_ENV_ORIGIN: NominalOrigin = NominalOrigin { a: 17507155378801956705u64, b: 11563137522507439789u64 }
 /// Canonical sealed `std.mem.Zeroable` trait nominal origin.
 pub const STD_MEM_ZEROABLE_ORIGIN: NominalOrigin = NominalOrigin { a: 0x6382deb6a735b3d1, b: 0x5ebe5374faf57545 }
 @derive(bind.Pack)

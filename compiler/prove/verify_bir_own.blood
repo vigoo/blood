@@ -249,7 +249,7 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         | compiler.BirOp.Cast | compiler.BirOp.MathUnary | compiler.BirOp.CarryArith | compiler.BirOp.BlackBox | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
         | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.UnwindBegin | compiler.BirOp.InterruptTake | compiler.BirOp.CpuHas | compiler.BirOp.UnwindEnd | compiler.BirOp.TraceFail
         | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TypeSize
-        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.TargetWasmEnv | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee
         | compiler.BirOp.SiteHere | compiler.BirOp.HostIo | compiler.BirOp.MakeStruct | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat
         | compiler.BirOp.ExtractField | compiler.BirOp.ConstructRec | compiler.BirOp.MakeEnum | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField
         | compiler.BirOp.StrLen | compiler.BirOp.StrEq | compiler.BirOp.StrByte | compiler.BirOp.StrConcat
@@ -6072,7 +6072,7 @@ priv fn own_cd_is_barrier(op: compiler.BirOp) -> bool {
         | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
         | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd
         | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter
-        | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TargetOs
+        | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TargetOs | compiler.BirOp.TargetWasmEnv
         | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas | compiler.BirOp.SiteHere | compiler.BirOp.TypeSize
         | compiler.BirOp.MakeStruct | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat
         | compiler.BirOp.ExtractField | compiler.BirOp.ConstructRec | compiler.BirOp.MakeEnum
@@ -10449,7 +10449,7 @@ fn own_transfers_cell(op: compiler.BirOp, reg: u32) -> bool {
         | compiler.BirOp.AtomicCmpXchg | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr | compiler.BirOp.CellLoad | compiler.BirOp.Park
         | compiler.BirOp.SwapPlaces | compiler.BirOp.LendPlace | compiler.BirOp.BufIntoStr | compiler.BirOp.VolatileZero | compiler.BirOp.RtSliceFromParts | compiler.BirOp.RtBindBorrow
         | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.TypeSize
-        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.TargetWasmEnv | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith
         | .VolatileLoad | .VolatileStore => false
         .Fork { step } => fork_consumed_reg(step) is .Some(r) && r == reg
     }

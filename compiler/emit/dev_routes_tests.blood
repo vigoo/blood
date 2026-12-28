@@ -128,6 +128,7 @@ priv fn dr_ops() -> Vec<compiler.BirOp> {
         compiler.BirOp.RtCellAddr { dst: 0, ty: 2, cell: .Root },
         compiler.BirOp.CurrentTid { dst: 0 },
         compiler.BirOp.TargetOs { dst: 0 },
+        compiler.BirOp.TargetWasmEnv { dst: 0 },
         compiler.BirOp.RtSlicePtr { dst: 0, src: 0 },
         compiler.BirOp.Crc32Ieee { dst: 0, crc: 0, data: 0 },
         compiler.BirOp.CryptoAesCtrXor { dst_ok: 0, dst: dr_place(), rk: 0, iv_ctr: 0, src: 0, bounds: .Checked },

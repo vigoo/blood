@@ -65,6 +65,7 @@ test "std.Clone, std.Discard, std.Storable and std.Unsafe origins are the words 
     assert STD_OS_DIR_FD_ORIGIN == derived_origin("std.os", "DirFd")
     assert STD_SYNC_ORDERING_ORIGIN == derived_origin("std.sync", "Ordering")
     assert STD_OS_ORIGIN == derived_origin("std.os", "Os")
+    assert STD_WASM_ENV_ORIGIN == derived_origin("std.os", "WasmEnv")
     assert STD_MEM_ZEROABLE_ORIGIN == derived_origin("std.mem", "Zeroable")
 }
 

@@ -37,7 +37,7 @@ priv fn export_op_is_scope_free(op: BirOp) -> bool {
         | BirOp.MonotonicNs { .. }
         | BirOp.WallNs { .. }
         | BirOp.TargetLinux { .. }
-        | BirOp.TargetOs { .. }
+        | BirOp.TargetOs { .. } | BirOp.TargetWasmEnv { .. }
         | BirOp.MakeStruct { .. }
         | BirOp.MakeTuple { .. }
         | BirOp.MakeArrayRepeat { .. }
@@ -313,7 +313,7 @@ priv fn export_op_is_trap_free(op: BirOp) -> bool {
         | BirOp.BlackBox { .. }
         | BirOp.LaneSplat { .. }
         | BirOp.TargetLinux { .. }
-        | BirOp.TargetOs { .. }
+        | BirOp.TargetOs { .. } | BirOp.TargetWasmEnv { .. }
         | BirOp.TypeSize { .. }
         | BirOp.MakeStruct { .. }
         | BirOp.MakeTuple { .. }

@@ -869,10 +869,10 @@ priv fn scalar_direct_tag_eq(env: Env, n: blood.TyNode, at: blood.Site) -> bool 
     scalar_is_os_enum(sig.node)
 }
 
-/// Whether `node` is `std.os.Os`'s: the `STD_OS_ORIGIN` enum with no variant carrying a field.
+/// Whether `node` is `std.os.Os` or `std.os.WasmEnv`: a unit enum whose `==`/`!=` folds in `prune_target_blocks`.
 priv fn scalar_is_os_enum(node: blood.SigNode) -> bool {
     let blood.SigNode.Enum { origin, variants, .. } = node else { return false }
-    if origin != blood.STD_OS_ORIGIN { return false }
+    if origin != blood.STD_OS_ORIGIN && origin != blood.STD_WASM_ENV_ORIGIN { return false }
     for v in variants { if v.fields.len() != 0 { break false } } else { true }
 }
 

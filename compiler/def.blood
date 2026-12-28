@@ -87,16 +87,34 @@ pub struct DefFn {
 /// The bit is the stored wire value, not an enum tag ordinal; rows are in printed order.
 pub struct TargetOsWord { os: std.os.Os, word: str, bit: u8 }
 
+/// Freestanding `wasm32-unknown-unknown` bit in `target_mask`.
+pub const TARGET_WASM_FREESTANDING_BIT: u8 = 8u8
+/// WASI Preview 1 (`wasm32-wasip1`) bit in `target_mask`.
+pub const TARGET_WASIP1_BIT: u8 = 16u8
+/// All WebAssembly target bits (`"wasm"` matches both freestanding and WASI targets).
+pub const TARGET_WASM_ALL_MASK: u8 = TARGET_WASM_FREESTANDING_BIT | TARGET_WASIP1_BIT
+
 /// The OS words `@target(os = ..)` accepts, in printed order.
 pub const TARGET_OS_WORDS: [TargetOsWord; 4] = [
     TargetOsWord { os: std.os.Os.Linux, word: "linux", bit: 1u8 },
     TargetOsWord { os: std.os.Os.MacOs, word: "macos", bit: 2u8 },
     TargetOsWord { os: std.os.Os.Windows, word: "windows", bit: 4u8 },
-    TargetOsWord { os: std.os.Os.Wasm, word: "wasm", bit: 8u8 },
+    TargetOsWord { os: std.os.Os.Wasm, word: "wasm", bit: TARGET_WASM_ALL_MASK },
 ]
 
-/// The largest written `@target` mask: the OR of every named OS bit. `255` is the all-OS sentinel.
-pub const TARGET_OS_MASK: u8 = TARGET_OS_WORDS[0].bit | TARGET_OS_WORDS[1].bit | TARGET_OS_WORDS[2].bit | TARGET_OS_WORDS[3].bit
+/// The largest written `@target` mask: the OR of every named OS/WASM bit. `255` is the all-OS sentinel.
+pub const TARGET_OS_MASK: u8 = TARGET_OS_WORDS[0].bit | TARGET_OS_WORDS[1].bit | TARGET_OS_WORDS[2].bit | TARGET_WASM_ALL_MASK
+
+/// Map a `@target(os = "<word>")` string to its bitmask, or `None` if unrecognized.
+pub fn target_os_word_bit(word: str) -> Option<u8> {
+    if word == "linux" { return Option.Some(1u8) }
+    if word == "macos" { return Option.Some(2u8) }
+    if word == "windows" { return Option.Some(4u8) }
+    if word == "wasm" { return Option.Some(TARGET_WASM_ALL_MASK) }
+    if word == "wasm-freestanding" { return Option.Some(TARGET_WASM_FREESTANDING_BIT) }
+    if word == "wasip1" { return Option.Some(TARGET_WASIP1_BIT) }
+    Option.None
+}
 
 pub struct DefOpSig {
     name: str

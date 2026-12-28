@@ -141,6 +141,7 @@ pub fn sn_want_text(want: blood.intrinsics.Want) -> str {
         blood.intrinsics.Want.Inner => "the type of its operand's first field"
         blood.intrinsics.Want.Order => "`std.sync.Ordering`"
         blood.intrinsics.Want.TargetOsEnum => "`std.os.Os`"
+        blood.intrinsics.Want.TargetWasmEnvEnum => "`std.os.WasmEnv`"
         blood.intrinsics.Want.Placed => "a value type, never a borrow, fn or closure"
         blood.intrinsics.Want.CellValue => "a value type or a `view` of one"
         blood.intrinsics.Want.Nanos => "`i64` or a struct of one `i64` field"

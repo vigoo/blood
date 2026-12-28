@@ -1,0 +1,386 @@
+/// WASI Preview 1 filesystem PAL (`path_open`, `stat`/`fstat`, `fd_readdir`, `mkdir`, `unlink`,
+/// `rmdir`, `rename`, `symlink`, `readlink`, `link`, `set_times`).
+namespace std;
+
+/// Convert a WASI Preview 1 `filetype` byte into Blood's `std.sys.FileKind`.
+pub fn wasi_p1_file_kind(ft: u8) -> std.sys.FileKind {
+    match ft {
+        WASI_FILETYPE_REGULAR_FILE => std.sys.FileKind.File,
+        WASI_FILETYPE_DIRECTORY => std.sys.FileKind.Dir,
+        WASI_FILETYPE_SYMBOLIC_LINK => std.sys.FileKind.Symlink,
+        _ => std.sys.FileKind.Other,
+    }
+}
+
+/// Convert a `WasiFilestat` into Blood's `std.sys.Stat`.
+pub fn wasi_p1_stat_from_raw(st: WasiFilestat) -> std.sys.Stat {
+    std.sys.Stat {
+        kind: wasi_p1_file_kind(st.filetype),
+        len: st.size,
+        modified: std.time.Timestamp { ns: st.mtim.to_i64() },
+        inode: st.ino,
+        dev: st.dev,
+        changed: std.time.Timestamp { ns: st.ctim.to_i64() },
+        nlink: st.nlink,
+    }
+}
+
+/// Decode one chunk of `fd_readdir` bytes into `entries` (skipping `.` and `..`), returning the
+/// next cookie (or `None` when a partial trailing record stopped decoding or chunk was empty).
+pub fn wasi_p1_decode_dirents(buf: [u8], mut entries: Vec<std.sys.DirEntry>) -> Option<u64> {
+    let off: u64 = 0u64
+    let last_cookie: Option<u64> = Option.None
+    while off + 24u64 <= buf.len() {
+        let d_next = std.bytes.load_u64_le(buf, off)
+        let d_namlen = std.bytes.load_u32_le(buf, off + 16u64).to_u64()
+        let d_type = buf[off + 20u64]
+        let name_start = off + 24u64
+        if name_start + d_namlen > buf.len() { break }
+        let raw_name = buf[name_start..(name_start + d_namlen)]
+        if !(raw_name == b"." || raw_name == b"..") {
+            let decoded = try { Option<str>.Some(std.text.from_utf8_slice(raw_name)?) } catch { std.Malformed { .. } => Option<str>.None }
+            if decoded is Option.Some(name) {
+                entries.push(std.sys.DirEntry { name, kind: wasi_p1_file_kind(d_type) })
+            }
+        }
+        last_cookie = Option.Some(d_next)
+        off = name_start + d_namlen
+    }
+    last_cookie
+}
+
+/// Convert POSIX `open` flags into WASI Preview 1 `(oflags, fdflags, rights_base, rights_inheriting)`.
+pub fn wasi_p1_open_flags(flags: i32) -> (u16, u16, u64, u64) {
+    let acc = flags & 3i32
+    let oflags: u16 = 0u16
+    if (flags & std.os.O_CREAT) != 0i32 { oflags = oflags | WASI_OFLAGS_CREAT }
+    if (flags & std.os.O_EXCL) != 0i32 { oflags = oflags | WASI_OFLAGS_EXCL }
+    if (flags & std.os.O_TRUNC) != 0i32 { oflags = oflags | WASI_OFLAGS_TRUNC }
+    let fdflags: u16 = 0u16
+    if (flags & std.os.O_APPEND) != 0i32 { fdflags = fdflags | WASI_FDFLAGS_APPEND }
+    if (flags & std.os.O_NONBLOCK) != 0i32 { fdflags = fdflags | WASI_FDFLAGS_NONBLOCK }
+    let rights: u64 = if acc == std.os.O_RDONLY {
+        WASI_RIGHTS_READ
+    } else if acc == std.os.O_WRONLY {
+        WASI_RIGHTS_WRITE
+    } else {
+        WASI_RIGHTS_READ | WASI_RIGHTS_WRITE
+    }
+    (oflags, fdflags, rights, WASI_RIGHTS_ALL)
+}
+
+/// Query `dirfd`'s inheriting rights so `path_open` never requests rights the preopen lacks
+/// (e.g. write rights on a read-only preopen).
+priv fn wasi_p1_dir_inheriting_rights(dirfd: u32) -> u64 {
+    if !(std.os.wasm_env() is .WasiP1) { return WASI_RIGHTS_ALL }
+    let st = wasi_empty_fdstat()
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_fdstat_get(dirfd, mut st) }
+    if err == 0u32 { st.rights_inheriting } else { WASI_RIGHTS_ALL }
+}
+
+/// Open `path` on WASI Preview 1 with POSIX `open` flags.
+pub fn std.rt.wasi_p1_open(path: str, flags: i32) -> i32 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let (oflags, fdflags, rbase, rinh) = wasi_p1_open_flags(flags)
+    let dir_inh = wasi_p1_dir_inheriting_rights(dirfd)
+    let rel_bytes = std.bytes.of_str(rel)
+    let out_fd: u32 = 0u32
+    let err = provide { WasiP1Sys } {
+        WasiP1Sys.path_open(dirfd, WASI_LOOKUP_SYMLINK_FOLLOW, rel_bytes.view_of(), oflags, rbase & dir_inh, rinh & dir_inh, fdflags, mut out_fd)
+    }
+    wasi_p1_check(err)?
+    out_fd.to_i32()
+}
+
+/// Stat `path` (`follow == true` for `stat`, `false` for `lstat`).
+pub fn std.rt.wasi_p1_stat(path: str, follow: bool) -> std.sys.Stat fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rel_bytes = std.bytes.of_str(rel)
+    let raw = wasi_empty_filestat()
+    let lflags: u32 = if follow { WASI_LOOKUP_SYMLINK_FOLLOW } else { 0u32 }
+    let err = provide { WasiP1Sys } {
+        WasiP1Sys.path_filestat_get(dirfd, lflags, rel_bytes.view_of(), mut raw)
+    }
+    wasi_p1_check(err)?
+    wasi_p1_stat_from_raw(raw)
+}
+
+/// Stat open descriptor `fd` (`fstat`).
+pub fn std.rt.wasi_p1_fstat(fd: i32) -> std.sys.Stat fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let raw = wasi_empty_filestat()
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_filestat_get(fd.to_u32(), mut raw) }
+    wasi_p1_check(err)?
+    wasi_p1_stat_from_raw(raw)
+}
+
+/// List directory entries at `path` via `path_open(DIRECTORY)` + `fd_readdir` cookie loop.
+pub fn std.rt.wasi_p1_list(path: str) -> Vec<std.sys.DirEntry> fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rel_bytes = std.bytes.of_str(rel)
+    let fd: u32 = 0u32
+    let dir_inh = wasi_p1_dir_inheriting_rights(dirfd)
+    let open_err = provide { WasiP1Sys } {
+        WasiP1Sys.path_open(dirfd, WASI_LOOKUP_SYMLINK_FOLLOW, rel_bytes.view_of(), WASI_OFLAGS_DIRECTORY, WASI_RIGHTS_READ & dir_inh, WASI_RIGHTS_READ & dir_inh, 0u16, mut fd)
+    }
+    wasi_p1_check(open_err)?
+    defer { let _ = try std.rt.wasi_p1_fd_close(fd.to_i32()) }
+    let entries: Vec<std.sys.DirEntry> = []
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let cookie: u64 = 0u64
+    loop {
+        let used: u32 = 0u32
+        let err = provide { WasiP1Sys } { WasiP1Sys.fd_readdir(fd, mut buf[..], cookie, mut used) }
+        wasi_p1_check(err)?
+        let n = used.to_u64()
+        if n == 0u64 { break }
+        let next = wasi_p1_decode_dirents(buf[0..n], mut entries)
+        if n < buf.len() { break }
+        match next {
+            Option.Some(c) => cookie = c,
+            Option.None => break,
+        }
+    }
+    entries
+}
+
+/// Create a directory at `path`.
+pub fn std.rt.wasi_p1_mkdir(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rel_bytes = std.bytes.of_str(rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_create_directory(dirfd, rel_bytes.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Remove a file or symlink at `path`.
+pub fn std.rt.wasi_p1_unlink(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rel_bytes = std.bytes.of_str(rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_unlink_file(dirfd, rel_bytes.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Remove an empty directory at `path`.
+pub fn std.rt.wasi_p1_rmdir(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rel_bytes = std.bytes.of_str(rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_remove_directory(dirfd, rel_bytes.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Rename `from` to `to`.
+pub fn std.rt.wasi_p1_rename(from: str, to: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (old_fd, old_rel) = std.rt.wasi_p1_resolve_path(from)?
+    let (new_fd, new_rel) = std.rt.wasi_p1_resolve_path(to)?
+    let ob = std.bytes.of_str(old_rel)
+    let nb = std.bytes.of_str(new_rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_rename(old_fd, ob.view_of(), new_fd, nb.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Create a symbolic link at `link_path` pointing to `target`.
+pub fn std.rt.wasi_p1_symlink(target: str, link_path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(link_path)?
+    let tb = std.bytes.of_str(target)
+    let rb = std.bytes.of_str(rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_symlink(tb.view_of(), dirfd, rb.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Read the target of symbolic link `path`.
+pub fn std.rt.wasi_p1_readlink(path: str) -> str fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rb = std.bytes.of_str(rel)
+    let cap: u64 = 256u64
+    loop {
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let used: u32 = 0u32
+        let err = provide { WasiP1Sys } { WasiP1Sys.path_readlink(dirfd, rb.view_of(), mut buf[..], mut used) }
+        wasi_p1_check(err)?
+        let n = used.to_u64()
+        if n < cap || cap >= 65536u64 {
+            return std.text.from_utf8_lossy(buf[0..n])
+        }
+        cap = cap * 2u64
+    }
+}
+
+/// Create a hard link at `to` pointing to `from`.
+pub fn std.rt.wasi_p1_link(from: str, to: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (old_fd, old_rel) = std.rt.wasi_p1_resolve_path(from)?
+    let (new_fd, new_rel) = std.rt.wasi_p1_resolve_path(to)?
+    let ob = std.bytes.of_str(old_rel)
+    let nb = std.bytes.of_str(new_rel)
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_link(old_fd, 0u32, ob.view_of(), new_fd, nb.view_of()) }
+    wasi_p1_check(err)?
+}
+
+/// Update access/modification timestamps on `path` (`path_filestat_set_times`).
+pub fn std.rt.wasi_p1_set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime, follow: bool) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dirfd, rel) = std.rt.wasi_p1_resolve_path(path)?
+    let rb = std.bytes.of_str(rel)
+    let (atim, mtim, fst) = wasi_p1_pack_times(atime, mtime)
+    let lflags: u32 = if follow { WASI_LOOKUP_SYMLINK_FOLLOW } else { 0u32 }
+    let err = provide { WasiP1Sys } { WasiP1Sys.path_filestat_set_times(dirfd, lflags, rb.view_of(), atim, mtim, fst) }
+    wasi_p1_check(err)?
+}
+
+/// Update access/modification timestamps on open descriptor `fd` (`fd_filestat_set_times`).
+pub fn std.rt.wasi_p1_fd_set_times(fd: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let (atim, mtim, fst) = wasi_p1_pack_times(atime, mtime)
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_filestat_set_times(fd.to_u32(), atim, mtim, fst) }
+    wasi_p1_check(err)?
+}
+
+priv fn wasi_p1_pack_times(atime: std.sys.FileTime, mtime: std.sys.FileTime) -> (u64, u64, u16) {
+    let atim: u64 = 0u64
+    let mtim: u64 = 0u64
+    let fst: u16 = 0u16
+    match atime {
+        std.sys.FileTime.Omit => ()
+        std.sys.FileTime.Now => fst = fst | WASI_FSTFLAGS_ATIM_NOW
+        std.sys.FileTime.At { value } => {
+            atim = if value.ns < 0i64 { 0u64 } else { value.ns.to_u64() }
+            fst = fst | WASI_FSTFLAGS_ATIM
+        }
+    }
+    match mtime {
+        std.sys.FileTime.Omit => ()
+        std.sys.FileTime.Now => fst = fst | WASI_FSTFLAGS_MTIM_NOW
+        std.sys.FileTime.At { value } => {
+            mtim = if value.ns < 0i64 { 0u64 } else { value.ns.to_u64() }
+            fst = fst | WASI_FSTFLAGS_MTIM
+        }
+    }
+    (atim, mtim, fst)
+}
+
+/// Read an entire file at `path` into `into`.
+pub fn std.rt.wasi_p1_read_file(path: str, mut into: std.bytes.Bytes) fails { std.os.Errno } {
+    let fd = std.rt.wasi_p1_open(path, std.os.O_RDONLY)?
+    defer { let _ = try std.rt.wasi_p1_fd_close(fd) }
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    loop {
+        let n = std.rt.wasi_p1_fd_read(fd, mut buf[..])?
+        if n == 0u64 { break }
+        into.push_bytes(buf[0..n])
+    }
+}
+
+/// Write `bytes` to `path` (creating or truncating).
+pub fn std.rt.wasi_p1_write_file(path: str, bytes: [u8]) fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+    let fd = std.rt.wasi_p1_open(path, flags)?
+    defer { let _ = try std.rt.wasi_p1_fd_close(fd) }
+    std.rt.wasi_p1_fd_write_all(fd, bytes)?
+}
+
+/// Remove a file, symlink, or empty directory at `path`.
+pub fn std.rt.wasi_p1_remove_any(path: str) fails { std.os.Errno } {
+    try {
+        std.rt.wasi_p1_unlink(path)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EISDIR || code == std.os.EPERM {
+                std.rt.wasi_p1_rmdir(path)?
+            } else {
+                fail std.os.Errno { code }
+            }
+        }
+    }
+}
+
+/// Whether `path` exists (following symlinks). `ENOENT`/`ENOTDIR` returns `false`; other errors propagate.
+pub fn std.rt.wasi_p1_exists(path: str) -> bool fails { std.os.Errno } {
+    try {
+        let _ = std.rt.wasi_p1_stat(path, true)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { false } else { fail std.os.Errno { code } }
+        }
+    }
+}
+
+/// Create `path` and any missing parent directories.
+pub fn std.rt.wasi_p1_mkdir_all(path: str) fails { std.os.Errno } {
+    if path.len() == 0u64 || path == "." || path == "/" { return }
+    // Collect prefixes separated by '/'
+    let i: u64 = if path.starts_with("/") { 1u64 } else { 0u64 }
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i > 0u64 {
+                let prefix = path[0..i]
+                if prefix != "." && prefix != "/" {
+                    try {
+                        std.rt.wasi_p1_mkdir(prefix)?
+                    } catch {
+                        std.os.Errno { code } => {
+                            if code == std.os.EEXIST {
+                                let st = std.rt.wasi_p1_stat(prefix, true)?
+                                if !(st.kind is std.sys.FileKind.Dir) {
+                                    fail std.os.Errno { code: std.os.EEXIST }
+                                }
+                            } else {
+                                fail std.os.Errno { code }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Recursively remove `path` (file, symlink, or directory tree).
+pub fn std.rt.wasi_p1_remove_tree(path: str) fails { std.os.Errno } {
+    let st = std.rt.wasi_p1_stat(path, false)?
+    if st.kind is std.sys.FileKind.Dir {
+        let entries = std.rt.wasi_p1_list(path)?
+        for e in entries {
+            let child = if path.ends_with("/") { "${path}${e.name}" } else { "${path}/${e.name}" }
+            std.rt.wasi_p1_remove_tree(child)?
+        }
+        std.rt.wasi_p1_rmdir(path)?
+    } else {
+        std.rt.wasi_p1_unlink(path)?
+    }
+}
+
+/// Read up to `want` bytes from `fd` into `into`.
+pub fn std.rt.wasi_p1_read_into_bytes(fd: i32, want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if want == 0u64 { return 0u64 }
+    let buf: Vec<u8> = Vec.filled(want, 0u8)
+    let n = std.rt.wasi_p1_fd_read(fd, mut buf[..])?
+    if n > 0u64 { into.push_bytes(buf[0..n]) }
+    n
+}
+
+/// Positional read of up to `len` bytes from `fd` at `at` into `into`.
+pub fn std.rt.wasi_p1_read_at_into(fd: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if len == 0u64 { return 0u64 }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let total: u64 = 0u64
+    while total < len {
+        let n = std.rt.wasi_p1_fd_pread(fd, mut buf[total..len], at + total)?
+        if n == 0u64 { break }
+        total += n
+    }
+    if total > 0u64 { into.push_bytes(buf[0..total]) }
+    total
+}

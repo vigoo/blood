@@ -1,0 +1,135 @@
+/// WASI Preview 1 preopened directory table and path resolution.
+/// Pure matching (`wasi_p1_match_preopen`) is testable on every host.
+namespace std;
+
+/// Normalize a WASI mount or path by stripping leading `./` and trailing `/` (keeping `/` or `.`).
+pub fn wasi_p1_norm_mount(raw: str) -> str {
+    let s: str = raw.clone()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..(s.len() - 1)].clone()
+    }
+    if s == "" { return "." }
+    s
+}
+
+/// Whether relative path `rel` traverses above its mount root via `..` components.
+pub fn wasi_p1_rel_escapes(rel: str) -> bool {
+    let depth: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == '/' {
+            if i > start {
+                let seg = rel[start..i]
+                if seg == ".." {
+                    depth -= 1i64
+                    if depth < 0i64 { return true }
+                } else if seg != "." {
+                    depth += 1i64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Match `path` against a list of normalized preopen mount paths (`mounts`), returning the
+/// longest matching mount index and the relative sub-path (`.` when equal to the mount).
+pub fn wasi_p1_match_preopen(mounts: [str], path: str) -> Option<(u64, str)> {
+    if path.len() == 0 { return Option.None }
+    let norm_path: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        wasi_p1_norm_mount(path)
+    }
+    let best_idx: Option<u64> = Option.None
+    let best_len: u64 = 0u64
+    let best_rel: str = ""
+    let is_abs = norm_path.starts_with("/")
+    for i in 0..mounts.len() {
+        let m = wasi_p1_norm_mount(mounts[i])
+        if is_abs {
+            if !m.starts_with("/") { continue }
+            if m == "/" {
+                let rel = norm_path[1..norm_path.len()].clone()
+                while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+                if rel.len() == 0 { rel = "." }
+                if best_idx is Option.None || 1u64 > best_len {
+                    best_idx = Option.Some(i); best_len = 1u64; best_rel = rel
+                }
+            } else if norm_path == m {
+                if best_idx is Option.None || m.len() > best_len {
+                    best_idx = Option.Some(i); best_len = m.len(); best_rel = "."
+                }
+            } else if norm_path.starts_with(m) && norm_path.len() > m.len() && norm_path.byte(m.len()) == '/' {
+                let rel = norm_path[(m.len() + 1)..norm_path.len()].clone()
+                while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+                if rel.len() == 0 { rel = "." }
+                if best_idx is Option.None || m.len() > best_len {
+                    best_idx = Option.Some(i); best_len = m.len(); best_rel = rel
+                }
+            }
+        } else {
+            // Relative path: match `.` or explicit relative mount prefix
+            if m == "." {
+                if best_idx is Option.None || 1u64 > best_len {
+                    best_idx = Option.Some(i); best_len = 1u64; best_rel = norm_path.clone()
+                }
+            } else if norm_path == m {
+                if best_idx is Option.None || m.len() > best_len {
+                    best_idx = Option.Some(i); best_len = m.len(); best_rel = "."
+                }
+            } else if norm_path.starts_with(m) && norm_path.len() > m.len() && norm_path.byte(m.len()) == '/' {
+                let rel = norm_path[(m.len() + 1)..norm_path.len()].clone()
+                while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+                if rel.len() == 0 { rel = "." }
+                if best_idx is Option.None || m.len() > best_len {
+                    best_idx = Option.Some(i); best_len = m.len(); best_rel = rel
+                }
+            }
+        }
+    }
+    let Option.Some(idx) = best_idx else { return Option.None }
+    Option.Some((idx, best_rel))
+}
+
+/// Probe WASI Preview 1 preopened directories (`fd = 3, 4, ...`) and resolve `path` to
+/// `(preopen_fd, relative_path)`. Fails `ENOENT` when no preopen covers `path`, or `EACCES`
+/// when a relative path escapes its matched preopen root via `..`.
+pub fn std.rt.wasi_p1_resolve_path(path: str) -> (u32, str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let fds: Vec<u32> = []
+    let mounts: Vec<str> = []
+    provide { WasiP1Sys } {
+        loop (fd: u32 = 3u32) {
+            let pre = WasiPrestat { tag: 0u8, _pad: [0u8; 3], pr_name_len: 0u32 }
+            let err = WasiP1Sys.fd_prestat_get(fd, mut pre)
+            if err != 0u32 { break }
+            if pre.tag == WASI_PREOPENTYPE_DIR {
+                let n = pre.pr_name_len.to_u64()
+                let buf: Vec<u8> = Vec.filled(n, 0u8)
+                let derr = WasiP1Sys.fd_prestat_dir_name(fd, mut buf[..])
+                if derr == 0u32 {
+                    // Trim optional trailing NUL that some WASI hosts include in pr_name_len.
+                    let end = if buf.len() > 0 && buf[buf.len() - 1] == 0u8 { buf.len() - 1 } else { buf.len() }
+                    let name = std.text.from_utf8_lossy(buf[0..end])
+                    fds.push(fd)
+                    mounts.push(name)
+                }
+            }
+            continue(fd + 1u32)
+        }
+    }
+    match wasi_p1_match_preopen(mounts.view_of(), path) {
+        Option.Some((idx, rel)) => {
+            if wasi_p1_rel_escapes(rel) { fail std.os.Errno { code: std.os.EACCES } }
+            (fds[idx], rel)
+        }
+        Option.None => fail std.os.Errno { code: std.os.ENOENT },
+    }
+}

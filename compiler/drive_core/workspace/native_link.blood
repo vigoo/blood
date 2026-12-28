@@ -372,6 +372,11 @@ priv fn pkg_binding_symbol(name: str) -> str {
     let kind = blood.ffi_binding(name)
     if kind is blood.FfiBinding.Indirect { return INDIRECT_SYMBOL_TOKEN }
     if kind is blood.FfiBinding.ObjcBlock { return "_Block_copy" }
+    if kind is blood.FfiBinding.WasmImport {
+        if blood.wasm_import_parts(name) is Option.Some((mod_name, imp_name)) {
+            return "${mod_name}#${imp_name}"
+        }
+    }
     blood.ffi_binding_name(name, kind)
 }
 

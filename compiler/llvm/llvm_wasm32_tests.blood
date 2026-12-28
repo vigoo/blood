@@ -1385,18 +1385,17 @@ test "wasm32 read and write meet WASI libc's 32-bit size_t at the declare, the c
             assert u_ir.contains("sext i32 ") && u_ir.contains(" to i64")
             assert !u_ir.contains("i64 @read(") && !u_ir.contains("i64 @write(") && !u_ir.contains("_bitcast_invalid")
 
-            // Both runtimes define the same prototype. Only WASI imports host I/O.
+            // Only WASI imports host stderr I/O (`fd_write` inside `@__blood_rt_write_err`),
+            // without defining legacy POSIX `@read`/`@write` shims.
             let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
             if triple == "wasm32-unknown-unknown" {
                 assert rt_ir.contains("define hidden i32 @write(i32 %fd, ptr %buf, i32 %n)")
                 assert !rt_ir.contains("wasi_snapshot_preview1")
             } else {
-                for op in ["read", "write"] {
-                    assert rt_ir.contains("define weak i32 @${op}(i32 %fd, ptr %buf, i32 %n)")
-                    assert rt_ir.contains("\"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_${op}\"")
-                }
-                assert rt_ir.contains("%c32 = trunc i64 %len to i32")
-                assert rt_ir.contains("call i32 @write(i32 2, ptr %buf, i32 %c32)")
+                assert !rt_ir.contains("define weak i32 @read(")
+                assert !rt_ir.contains("define weak i32 @write(")
+                assert rt_ir.contains("\"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_write\"")
+                assert rt_ir.contains("call i32 @__wasi_fd_write(i32 2, ptr nonnull %iov, i32 1, ptr nonnull %nwritten)")
             }
             assert !rt_ir.contains("i64 @write(")
 
@@ -1413,53 +1412,44 @@ test "wasm32 read and write meet WASI libc's 32-bit size_t at the declare, the c
     }
 }
 
-test "WASI stdio links without libc and returns Preview 1 counts and errors" {
+test "WASI runtime stderr writer links without libc and loops on short fd_write" {
     provide { std.os.Libc } {
         let ld = wasm_find_ld()
         if std.os.linux() { assert ld != "" }
         if ld == "" { return }
-        let dir = std.os.temp_dir("/tmp", "blood-wasi-stdio")?
+        let dir = std.os.temp_dir("/tmp", "blood-wasi-stderr")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let ir = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false })?
         shard_test_write("$dir/rt.ll", ir)?
         let _ = w32_run_out(ir_judge_cc(), ["--target=wasm32-wasip1", "-x", "ir", "-Wno-override-module", "-O2", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
-        // Root both calls so section GC cannot hide an unresolved symbol.
-        let _ = w32_run_out(ld, ["--no-entry", "--export=read", "--export=write", "--export=__errno_location", "$dir/rt.o", "-o", "$dir/stdio.wasm"])?
+        // Root `@__blood_rt_write_err` so section GC keeps it and its `fd_write` import.
+        let _ = w32_run_out(ld, ["--no-entry", "--export=__blood_rt_write_err", "$dir/rt.o", "-o", "$dir/stderr.wasm"])?
         let js = wasm_find_js_runner()
         if js == "" { return }
         shard_test_write("$dir/check.cjs", """
 const assert = require('node:assert/strict');
 const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));
-let error = 0, bytes = 1, expectedFd = 1;
-function transfer(iov, n, count) {
-  assert.equal(n, 1);
-  assert.equal(mem.getUint32(iov, true), buf);
-  assert.equal(mem.getUint32(iov + 4, true), 3);
-  if (error) return error;
-  mem.setUint32(count, bytes, true);
-  return 0;
-}
+let chunks = [];
 const e = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {
-  fd_read(fd, ...args) { assert.equal(fd, 0); return transfer(...args); },
-  fd_write(fd, ...args) { assert.equal(fd, expectedFd); return transfer(...args); }
+  fd_write(fd, iov, n, count) {
+    assert.equal(fd, 2);
+    assert.equal(n, 1);
+    const ptr = mem.getUint32(iov, true);
+    const len = mem.getUint32(iov + 4, true);
+    const take = Math.min(len, 2);
+    chunks.push(Buffer.from(e.memory.buffer, ptr, take).toString('utf8'));
+    mem.setUint32(count, take, true);
+    return 0;
+  }
 }}).exports;
 const buf = e.memory.grow(1) * 65536;
 const mem = new DataView(e.memory.buffer);
-assert.equal(e.read(0, buf, 3), 1);
-assert.equal(e.write(1, buf, 3), 1);
-expectedFd = 2;
-assert.equal(e.write(2, buf, 3), 1);
-bytes = 0;
-assert.equal(e.read(0, buf, 3), 0);
-for (const [wasi, errno] of [[6, 35], [8, 9], [27, 4], [28, 22], [64, 32]]) {
-  error = wasi;
-  assert.equal(e.read(0, buf, 3), -1);
-  assert.equal(mem.getInt32(e.__errno_location(), true), errno);
-  assert.equal(e.write(2, buf, 3), -1);
-  assert.equal(mem.getInt32(e.__errno_location(), true), errno);
-}
+new Uint8Array(e.memory.buffer, buf, 5).set(Buffer.from('hello'));
+e.__blood_rt_write_err(buf, 5n);
+assert.equal(chunks.join(''), 'hello');
+assert.equal(chunks.length, 3);
 """)?
-        let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/stdio.wasm"])?
+        let _ = w32_run_out(js, ["$dir/check.cjs", "$dir/stderr.wasm"])?
     }
 }
 
@@ -2256,5 +2246,38 @@ test "wasm32 CB32Arg.Ptr allows 0 through u32::MAX and traps above u32::MAX" {
                 assert out.contains("WASM_PTR_NARROW_OK")
             }
         }
+    }
+}
+
+test "LLVM emits collision-free @wasm_import declarations accepted by clang and rejects non-wasm targets" {
+    let m = empty_module()
+    m.refs = [tcallee(0xD10)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U32)]
+    let sig_a = CSignature { symbol: blood.wasm_import_spell("mod_a", "ping"), kind: FfiKind.WasmImport, params: [CParam.Int { scalar: BirScalar.U32 }], ret: CRet.Int { scalar: BirScalar.U32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_b = CSignature { symbol: blood.wasm_import_spell("mod_b", "ping"), kind: FfiKind.WasmImport, params: [CParam.Int { scalar: BirScalar.U32 }], ret: CRet.Int { scalar: BirScalar.U32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let f = ir_probe_fn(0, [], [], 1, [1, 1, 1], [
+        ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 7 }),
+        ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_a, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: sig_b, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] }),
+    ], 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w_p1 = BirWire { target: "wasm32-wasip1", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+    let ir_p1 = emit_fn_unit(ir_probe_unit(w_p1, [])?)?
+    let sym_a = wasm_import_llvm_sym("mod_a", "ping")
+    let sym_b = wasm_import_llvm_sym("mod_b", "ping")
+    assert sym_a != sym_b
+    assert ir_p1.contains("@${sym_a}(i32) nounwind \"wasm-import-module\"=\"mod_a\" \"wasm-import-name\"=\"ping\"")
+    assert ir_p1.contains("@${sym_b}(i32) nounwind \"wasm-import-module\"=\"mod_b\" \"wasm-import-name\"=\"ping\"")
+    // Non-wasm target must reject FfiKind.WasmImport with BodyGap.
+    let w_lin = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let u_lin = ir_probe_unit(w_lin, [])?
+    let rejected = try { let _ = emit_fn_unit(u_lin)?; false } catch { BodyGap { reason } => reason.contains("@wasm_import"), std.Malformed { .. } => false }
+    assert rejected
+    // Outside-judge check with real clang --target=wasm32-wasip1.
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let judge = "target datalayout = \"${shard_layout(LlvmTarget.Wasm32Wasi)}\"\ntarget triple = \"wasm32-wasip1\"\n${ir_p1}"
+        ir_judge(cc, "wasm_import_multi_mod", judge)?
     }
 }

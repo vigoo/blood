@@ -317,7 +317,7 @@ priv fn bir_no_write(op: compiler.BirOp) -> bool {
         | compiler.BirOp.TraceFail | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs
         | compiler.BirOp.PerfCounter { counter: compiler.PerfCounter.HeapAllocs | compiler.PerfCounter.HeapBytes | compiler.PerfCounter.BufferCopies | compiler.PerfCounter.Steps, .. }
         | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.TypeSize | compiler.BirOp.SiteHere | compiler.BirOp.MakeStruct
-        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee
+        | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.TargetWasmEnv | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee
         | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.MakeEnum
         | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField | compiler.BirOp.ConstructRec
         | compiler.BirOp.ReadRecTag | compiler.BirOp.LoadPlace | compiler.BirOp.CheckBounds
@@ -1195,7 +1195,7 @@ priv fn vb_op_bails_slot_isolation(op: compiler.BirOp) -> bool {
         | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtStateGet
         | compiler.BirOp.RtTrap | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr | compiler.BirOp.SwapPlaces | compiler.BirOp.LendPlace
         | compiler.BirOp.BufIntoStr | compiler.BirOp.VolatileZero | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.TypeSize | compiler.BirOp.CurrentTid
-        | compiler.BirOp.TargetOs | compiler.BirOp.Crc32Ieee | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks
+        | compiler.BirOp.TargetOs | compiler.BirOp.TargetWasmEnv | compiler.BirOp.Crc32Ieee | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks
         | compiler.BirOp.RtBindBorrow | compiler.BirOp.CarryArith | compiler.BirOp.InterruptTake | compiler.BirOp.CpuHas => false
     }
 }

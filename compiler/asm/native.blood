@@ -538,6 +538,10 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
             c.imm(.Acc, if op is .TargetOs { tag } else if tag == 0 { 1 } else { 0 })
             c.put(b, dst, .Acc)?
         }
+        .TargetWasmEnv { dst } => {
+            c.imm(.Acc, target_profile(c.on).wasm_env_tag().to_u64())
+            c.put(b, dst, .Acc)?
+        }
         .LoadPlace { dst, place } => {
             let loc = b.promoted_place(place)
             if loc is .Gp | .Fp { c.callee_to_dst(b, loc, dst)? }

@@ -1,0 +1,235 @@
+/// Raw `wasi_snapshot_preview1` ABI structs, constants, and `@wasm_import` declarations
+/// (`@target(os = "wasip1")`).
+///
+/// Every call is guarded by `std.os.wasm_env() is .WasiP1` so `prune_target_blocks` strips all
+/// WASI Preview 1 imports on freestanding `wasm32-unknown-unknown` and native targets.
+namespace std;
+
+pub const WASI_CLOCKID_REALTIME: u32 = 0u32;
+pub const WASI_CLOCKID_MONOTONIC: u32 = 1u32;
+
+pub const WASI_WHENCE_SET: u8 = 0u8;
+pub const WASI_WHENCE_CUR: u8 = 1u8;
+pub const WASI_WHENCE_END: u8 = 2u8;
+
+pub const WASI_LOOKUP_SYMLINK_FOLLOW: u32 = 1u32;
+
+pub const WASI_OFLAGS_CREAT: u16 = 1u16;
+pub const WASI_OFLAGS_DIRECTORY: u16 = 2u16;
+pub const WASI_OFLAGS_EXCL: u16 = 4u16;
+pub const WASI_OFLAGS_TRUNC: u16 = 8u16;
+
+pub const WASI_FDFLAGS_APPEND: u16 = 1u16;
+pub const WASI_FDFLAGS_DSYNC: u16 = 2u16;
+pub const WASI_FDFLAGS_NONBLOCK: u16 = 4u16;
+pub const WASI_FDFLAGS_RSYNC: u16 = 8u16;
+pub const WASI_FDFLAGS_SYNC: u16 = 16u16;
+
+pub const WASI_FSTFLAGS_ATIM: u16 = 1u16;
+pub const WASI_FSTFLAGS_ATIM_NOW: u16 = 2u16;
+pub const WASI_FSTFLAGS_MTIM: u16 = 4u16;
+pub const WASI_FSTFLAGS_MTIM_NOW: u16 = 8u16;
+
+pub const WASI_PREOPENTYPE_DIR: u8 = 0u8;
+
+pub const WASI_FILETYPE_UNKNOWN: u8 = 0u8;
+pub const WASI_FILETYPE_BLOCK_DEVICE: u8 = 1u8;
+pub const WASI_FILETYPE_CHARACTER_DEVICE: u8 = 2u8;
+pub const WASI_FILETYPE_DIRECTORY: u8 = 3u8;
+pub const WASI_FILETYPE_REGULAR_FILE: u8 = 4u8;
+pub const WASI_FILETYPE_SOCKET_DGRAM: u8 = 5u8;
+pub const WASI_FILETYPE_SOCKET_STREAM: u8 = 6u8;
+pub const WASI_FILETYPE_SYMBOLIC_LINK: u8 = 7u8;
+
+pub const WASI_EVENTTYPE_CLOCK: u8 = 0u8;
+pub const WASI_EVENTTYPE_FD_READ: u8 = 1u8;
+pub const WASI_EVENTTYPE_FD_WRITE: u8 = 2u8;
+
+pub const WASI_SUBCLOCKFLAGS_ABSTIME: u16 = 1u16;
+
+/// All standard WASI Preview 1 file/directory rights (bits 0..=29).
+pub const WASI_RIGHTS_ALL: u64 = 0x3fff_ffffu64;
+/// Rights needed for read-only file/dir opens (never includes write/create bits).
+pub const WASI_RIGHTS_READ: u64 =
+    (1u64 << 1) | (1u64 << 2) | (1u64 << 3) | (1u64 << 5) | (1u64 << 7)
+    | (1u64 << 13) | (1u64 << 14) | (1u64 << 15) | (1u64 << 18) | (1u64 << 21) | (1u64 << 27);
+/// Rights needed for write-only file opens.
+pub const WASI_RIGHTS_WRITE: u64 =
+    (1u64 << 0) | (1u64 << 2) | (1u64 << 3) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6)
+    | (1u64 << 7) | (1u64 << 8) | (1u64 << 21) | (1u64 << 22) | (1u64 << 23) | (1u64 << 27);
+
+/// 32-bit WASI Preview 1 `ciovec` / `iovec` (`{ buf_ptr: u32, buf_len: u32 }`).
+@derive(Copy)
+@repr(C)
+pub struct WasiIovec {
+    pub buf: u32,
+    pub buf_len: u32,
+}
+
+/// WASI Preview 1 `fdstat` (24 bytes, align 8).
+@derive(Copy)
+@repr(C)
+pub struct WasiFdstat {
+    pub filetype: u8,
+    pub _pad0: u8,
+    pub flags: u16,
+    pub _pad1: u32,
+    pub rights_base: u64,
+    pub rights_inheriting: u64,
+}
+
+/// WASI Preview 1 `filestat` (64 bytes, align 8).
+@derive(Copy)
+@repr(C)
+pub struct WasiFilestat {
+    pub dev: u64,
+    pub ino: u64,
+    pub filetype: u8,
+    pub _pad0: [u8; 7],
+    pub nlink: u64,
+    pub size: u64,
+    pub atim: u64,
+    pub mtim: u64,
+    pub ctim: u64,
+}
+
+/// WASI Preview 1 `prestat` (8 bytes, align 4).
+@derive(Copy)
+@repr(C)
+pub struct WasiPrestat {
+    pub tag: u8,
+    pub _pad: [u8; 3],
+    pub pr_name_len: u32,
+}
+
+/// WASI Preview 1 `subscription` (48 bytes, align 8).
+/// For `tag == WASI_EVENTTYPE_CLOCK`: `u0` low 32 bits = clock_id, `u1` = timeout, `u2` = precision, `u3` low 16 bits = flags.
+/// For `tag == WASI_EVENTTYPE_FD_READ | FD_WRITE`: `u0` low 32 bits = fd.
+@derive(Copy)
+@repr(C)
+pub struct WasiSubscription {
+    pub userdata: u64,
+    pub tag: u8,
+    pub _pad: [u8; 7],
+    pub u0: u64,
+    pub u1: u64,
+    pub u2: u64,
+    pub u3: u64,
+}
+
+/// WASI Preview 1 `event` (32 bytes, align 8).
+@derive(Copy)
+@repr(C)
+pub struct WasiEvent {
+    pub userdata: u64,
+    pub error: u16,
+    pub ev_type: u8,
+    pub _pad0: [u8; 5],
+    pub nbytes: u64,
+    pub flags: u16,
+    pub _pad1: [u16; 3],
+}
+
+pub fn wasi_empty_fdstat() -> WasiFdstat {
+    WasiFdstat { filetype: 0, _pad0: 0, flags: 0, _pad1: 0, rights_base: 0, rights_inheriting: 0 }
+}
+
+pub fn wasi_empty_filestat() -> WasiFilestat {
+    WasiFilestat { dev: 0, ino: 0, filetype: 0, _pad0: [0u8; 7], nlink: 0, size: 0, atim: 0, mtim: 0, ctim: 0 }
+}
+
+pub fn wasi_empty_event() -> WasiEvent {
+    WasiEvent { userdata: 0, error: 0, ev_type: 0, _pad0: [0u8; 5], nbytes: 0, flags: 0, _pad1: [0u16; 3] }
+}
+
+@target(os = "wasip1")
+priv shareable extern service WasiP1Sys {
+    @wasm_import("wasi_snapshot_preview1", "args_sizes_get")
+    fn args_sizes_get(mut argc: u32, mut argv_buf_size: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "args_get")
+    fn args_get(@ptr mut argv: [u32], @ptr mut argv_buf: [u8]) -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "environ_sizes_get")
+    fn environ_sizes_get(mut environc: u32, mut environ_buf_size: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "environ_get")
+    fn environ_get(@ptr mut environ: [u32], @ptr mut environ_buf: [u8]) -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "clock_res_get")
+    fn clock_res_get(id: u32, mut resolution: u64) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "clock_time_get")
+    fn clock_time_get(id: u32, precision: u64, mut time: u64) -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "fd_close")
+    fn fd_close(fd: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_datasync")
+    fn fd_datasync(fd: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_fdstat_get")
+    fn fd_fdstat_get(fd: u32, mut stat: WasiFdstat) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_fdstat_set_flags")
+    fn fd_fdstat_set_flags(fd: u32, flags: u16) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_filestat_get")
+    fn fd_filestat_get(fd: u32, mut stat: WasiFilestat) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_filestat_set_size")
+    fn fd_filestat_set_size(fd: u32, size: u64) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_filestat_set_times")
+    fn fd_filestat_set_times(fd: u32, atim: u64, mtim: u64, fst_flags: u16) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_pread")
+    fn fd_pread(fd: u32, iovs: [WasiIovec], offset: u64, mut nread: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_prestat_get")
+    fn fd_prestat_get(fd: u32, mut buf: WasiPrestat) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_prestat_dir_name")
+    fn fd_prestat_dir_name(fd: u32, mut path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_pwrite")
+    fn fd_pwrite(fd: u32, iovs: [WasiIovec], offset: u64, mut nwritten: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_read")
+    fn fd_read(fd: u32, iovs: [WasiIovec], mut nread: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_readdir")
+    fn fd_readdir(fd: u32, mut buf: [u8], cookie: u64, mut bufused: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_seek")
+    fn fd_seek(fd: u32, offset: i64, whence: u8, mut newoffset: u64) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_sync")
+    fn fd_sync(fd: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_tell")
+    fn fd_tell(fd: u32, mut offset: u64) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "fd_write")
+    fn fd_write(fd: u32, iovs: [WasiIovec], mut nwritten: u32) -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "path_create_directory")
+    fn path_create_directory(fd: u32, path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_filestat_get")
+    fn path_filestat_get(fd: u32, flags: u32, path: [u8], mut buf: WasiFilestat) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_filestat_set_times")
+    fn path_filestat_set_times(fd: u32, flags: u32, path: [u8], atim: u64, mtim: u64, fst_flags: u16) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_link")
+    fn path_link(old_fd: u32, old_flags: u32, old_path: [u8], new_fd: u32, new_path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_open")
+    fn path_open(fd: u32, dirflags: u32, path: [u8], oflags: u16, fs_rights_base: u64, fs_rights_inheriting: u64, fdflags: u16, mut opened_fd: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_readlink")
+    fn path_readlink(fd: u32, path: [u8], mut buf: [u8], mut bufused: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_remove_directory")
+    fn path_remove_directory(fd: u32, path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_rename")
+    fn path_rename(fd: u32, old_path: [u8], new_fd: u32, new_path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_symlink")
+    fn path_symlink(old_path: [u8], fd: u32, new_path: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "path_unlink_file")
+    fn path_unlink_file(fd: u32, path: [u8]) -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "poll_oneoff")
+    fn poll_oneoff(@ptr in_subs: [WasiSubscription], @ptr mut out_events: [WasiEvent], nsubscriptions: u32, mut nevents: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "proc_exit")
+    fn proc_exit(rval: u32);
+    @wasm_import("wasi_snapshot_preview1", "random_get")
+    fn random_get(mut buf: [u8]) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "sched_yield")
+    fn sched_yield() -> u32;
+
+    @wasm_import("wasi_snapshot_preview1", "sock_accept")
+    fn sock_accept(fd: u32, flags: u16, mut conn_fd: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "sock_recv")
+    fn sock_recv(fd: u32, ri_data: [WasiIovec], ri_flags: u16, mut ro_datalen: u32, mut ro_flags: u16) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "sock_send")
+    fn sock_send(fd: u32, si_data: [WasiIovec], si_flags: u16, mut so_datalen: u32) -> u32;
+    @wasm_import("wasi_snapshot_preview1", "sock_shutdown")
+    fn sock_shutdown(fd: u32, how: u8) -> u32;
+}

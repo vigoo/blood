@@ -894,7 +894,9 @@ pub fn std.sys.Waker.signal_count(w: std.sys.Waker) -> u64 {
 /// The machine's readiness queue. See [[std.sys.Poll]].
 pub layer std.sys.Poll.Live: std.sys.Poll {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
-        if std.os.target() is .Windows {
+        if std.os.target() is .Wasm {
+            wasi_poll_open()?
+        } else if std.os.target() is .Windows {
             win_poll_open()?
         } else {
             let batch: Option<std.Box<std.os.EpollEvents512>> =
@@ -906,14 +908,17 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     }
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.target() is .Wasm { wasi_poll_register(mut p, fd, token, interest)?; return }
         system_register(mut p, fd, token, interest)?
     }
     fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.target() is .Wasm { wasi_poll_modify(mut p, fd, token, interest)?; return }
         system_modify(mut p, fd, token, interest)?
     }
     fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.target() is .Wasm { wasi_poll_deregister(mut p, fd)?; return }
         system_deregister(mut p, fd)?
     }
     /// A blocking wait inside a task scope also ends, early and like `EINTR` with whatever is
@@ -923,6 +928,7 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
         out.clear();
         p.timed_out_ns = .None
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
+        if std.os.target() is .Wasm { return wasi_poll_wait(mut p, mut out, timeout_ns)? }
         let blocks: bool = match timeout_ns {
             std.Option.Some { value: ns } => ns != 0u64,
             std.Option.None {} => true,
@@ -947,7 +953,9 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
             p.fd = std.sys.CLOSED_QUEUE;
             p.wake_cell = 0u64;
             poll_clear_wait_status(mut p)
-            if std.os.target() is .Windows {
+            if std.os.target() is .Wasm {
+                p.regs.clear()
+            } else if std.os.target() is .Windows {
                 p.win_fds.clear();
                 p.win_meta.clear();
                 p.win_cursor = 0u64;

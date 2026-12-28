@@ -209,7 +209,7 @@ priv fn pinned_target_ptr_width<R: blood_core.Reads>(mut ctx: R) -> Option<compi
 priv fn pinned_target_os_mask<R: blood_core.Reads>(mut ctx: R) -> u8 fails { blood_core.ReadFault } {
     let .Some(host) = pinned_host_triple(mut ctx)? else { return 255 }
     let .Some(llvm) = compiler.target_from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
-    let bit = blood.target_os_bit(compiler.target_profile(llvm).os_tag())
+    let bit = compiler.target_profile(llvm).mask_bit()
     if bit != 0 { bit } else { 255 }
 }
 

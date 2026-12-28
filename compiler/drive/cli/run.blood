@@ -534,6 +534,27 @@ priv fn run_spawn_and_render_as(
     explicit_env: Option<Vec<str>>,
     opts: std.sys.SpawnOptions,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
+    if display_path.ends_with(".wasm") {
+        let Option.Some(wt) = blood.drive_core.find_wasmtime() else {
+            return blood.diag.Rendered {
+                text: "error: cannot run '$display_path': ${blood.drive_core.wasmtime_missing_hint()}\n",
+                code: 127u8,
+            }
+        }
+        let wt_args = blood.drive_core.wasmtime_run_args(display_path, args.view_of())
+        return try {
+            provide { std.sys.SystemProcess, std.sys.ProcSys } {
+                let exit = run_child_with(wt, wt_args, explicit_env, opts)?
+                blood.diag.Rendered { text: "", code: run_exit_to_code(exit).to_u8() }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let shown: str = if path == wt { wt.clone() } else { path }
+                let code: u8 = if kind is .NotFound { 127 } else { 126 }
+                blood.diag.Rendered { text: "error: failed to run '$shown': ${kind.message()}\n", code }
+            }
+        }
+    }
     try {
         provide { std.sys.SystemProcess, std.sys.ProcSys } {
             let exit = run_child_with(program, args, explicit_env, opts)?
@@ -1672,7 +1693,7 @@ priv fn run_spawn_pinned(
         return run_spawn_and_render(shown, args, explicit_env, opts)
     }
     defer std.os.close_quiet(move fd)
-    if std.os.linux() {
+    if std.os.linux() && !shown.ends_with(".wasm") {
         let is_shebang: bool = match (try run_fd_is_shebang(fd.borrow())) {
             .Ok(value) => value
             .Err(std.os.Errno { code }) => {

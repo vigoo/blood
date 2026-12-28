@@ -1,0 +1,42 @@
+/// Wasmtime runtime discovery and argument construction for `blood run --target wasm32-wasip1`.
+namespace blood.drive_core;
+
+/// Environment variable overriding the `wasmtime` executable path.
+pub const WASMTIME_ENV: str = "BLOOD_WASMTIME"
+
+/// Locate the `wasmtime` binary: `BLOOD_WASMTIME` when set, else `wasmtime` on `PATH`, else
+/// standard user install directories (`$HOME/.wasmtime/bin`, `$HOME/.cargo/bin`).
+pub fn find_wasmtime() -> Option<str> needs { std.os.Libc } {
+    let ov = env_text(WASMTIME_ENV)
+    if ov != "" { return .Some(ov) }
+    if link_on_path("wasmtime") is .Some(found) { return .Some(found) }
+    let home = if std.os.target() is .Windows { env_text("USERPROFILE") } else { env_text("HOME") }
+    if home == "" { return .None }
+    let style = host_path_style()
+    let extra_dirs: Vec<str> = [
+        path_join_sep(path_join_sep(home, ".wasmtime"), "bin"),
+        path_join_sep(path_join_sep(home, ".cargo"), "bin"),
+    ]
+    link_first_in_dirs_style(extra_dirs, "wasmtime", style)
+}
+
+/// Build `wasmtime` CLI arguments (excluding argv[0]) to execute WASI Preview 1 module `wasm_path`
+/// with current directory preopened, inherited environment, and `user_args` forwarded verbatim.
+pub fn wasmtime_run_args(wasm_path: str, user_args: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(6u64 + user_args.len())
+    out.push("run")
+    out.push("-S")
+    out.push("inherit-env")
+    out.push("--dir=.")
+    out.push("--")
+    out.push(wasm_path.clone())
+    for a in user_args {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Actionable diagnostic hint when `wasmtime` is not installed or not found.
+pub fn wasmtime_missing_hint() -> str {
+    "`wasmtime` was not found on PATH. Install Wasmtime (https://wasmtime.dev/) or set `BLOOD_WASMTIME=/path/to/wasmtime`."
+}

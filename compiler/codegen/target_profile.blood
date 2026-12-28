@@ -426,6 +426,35 @@ pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
     }
 }
 
+/// The `std.os.WasmEnv` tag: `0` non-WASM (native), `1` freestanding `wasm32-unknown-unknown`,
+/// `2` WASI Preview 1 (`wasm32-wasip1`). Exhaustive over `TargetOsKind`.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.wasm_env_tag(p: TargetProfile) -> u8 {
+    match p.os {
+        .Unknown => 1,
+        .Wasi => 2,
+        .Linux | .Android | .MacOs | .Windows
+        | .Ios | .IosSimulator | .MacCatalyst
+        | .Tvos | .TvosSimulator | .VisionOs | .VisionOsSimulator
+        | .WatchOs | .WatchOsSimulator => 0,
+    }
+}
+
+/// The `@target(os = ...)` bit for `p`: `1` Linux, `2` Darwin, `4` Windows, `8` freestanding WASM,
+/// `16` WASI Preview 1.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.mask_bit(p: TargetProfile) -> u8 {
+    match p.os {
+        .Linux | .Android => 1u8,
+        .MacOs | .Ios | .IosSimulator | .MacCatalyst
+        | .Tvos | .TvosSimulator | .VisionOs | .VisionOsSimulator
+        | .WatchOs | .WatchOsSimulator => 2u8,
+        .Windows => 4u8,
+        .Unknown => 8u8,
+        .Wasi => 16u8,
+    }
+}
+
 /// Whether this target is Darwin's (macOS or any Apple app destination).
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_darwin(p: TargetProfile) -> bool { p.os_tag() == 1u8 }
@@ -1097,4 +1126,16 @@ pub fn compiler.target_ptr_width(t: LlvmTarget) -> PtrWidth {
 @budget(max_heap_allocs: 0)
 pub fn target_os_tag(t: LlvmTarget) -> u8 {
     target_profile(t).os_tag()
+}
+
+/// `std.os.WasmEnv`'s tag for `t`: `0` non-WASM, `1` freestanding `wasm32`, `2` `wasm32-wasip1`.
+@budget(max_heap_allocs: 0)
+pub fn target_wasm_env_tag(t: LlvmTarget) -> u8 {
+    target_profile(t).wasm_env_tag()
+}
+
+/// The `@target(os = ...)` bit for `t` (`1` Linux, `2` Darwin, `4` Windows, `8` freestanding WASM, `16` WASI P1).
+@budget(max_heap_allocs: 0)
+pub fn target_mask_bit(t: LlvmTarget) -> u8 {
+    target_profile(t).mask_bit()
 }

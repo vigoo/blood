@@ -489,7 +489,7 @@ pub fn surface_binding(s: blood.Surface, it: blood.SurfaceItem) -> str {
 /// parse, check, print and LLVM classify and strip through here, so no stage spells, accepts or
 /// re-parses a prefix on its own.
 @derive(Eq, Copy)
-pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock }
+pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock, WasmImport }
 
 /// The binding `symbol` carries, read from its prefix: `Plain` for a bare C name.
 pub fn ffi_binding(symbol: str) -> FfiBinding {
@@ -499,6 +499,7 @@ pub fn ffi_binding(symbol: str) -> FfiBinding {
     else if symbol.starts_with("objc:") { FfiBinding.ObjcMsg }
     else if symbol.starts_with("c_symbol:") { FfiBinding.Address }
     else if symbol.starts_with("indirect:") { FfiBinding.Indirect }
+    else if symbol.starts_with("wasm_import:") { FfiBinding.WasmImport }
     else { FfiBinding.Plain }
 }
 
@@ -512,6 +513,7 @@ pub fn ffi_binding_prefix(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super:",
         FfiBinding.ObjcClass => "objc_class:",
         FfiBinding.ObjcBlock => "objc_block:",
+        FfiBinding.WasmImport => "wasm_import:",
     }
 }
 
@@ -525,6 +527,7 @@ pub fn ffi_binding_attr(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super",
         FfiBinding.ObjcClass => "objc_class",
         FfiBinding.ObjcBlock => "objc_block",
+        FfiBinding.WasmImport => "wasm_import",
     }
 }
 
@@ -536,7 +539,38 @@ pub fn ffi_binding_of_attr(attr: str) -> Option<FfiBinding> {
     else if attr == "objc_super" { Option.Some(FfiBinding.ObjcSuper) }
     else if attr == "objc_class" { Option.Some(FfiBinding.ObjcClass) }
     else if attr == "objc_block" { Option.Some(FfiBinding.ObjcBlock) }
+    else if attr == "wasm_import" { Option.Some(FfiBinding.WasmImport) }
     else { Option.None }
+}
+
+/// Whether `s` is a valid WebAssembly import module or name string: non-empty, no ASCII control
+/// bytes (`< 0x20` or `0x7f`).
+pub fn wasm_import_part_ok(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Encode a `@wasm_import(module, name)` pair into its stored symbol spelling.
+pub fn wasm_import_spell(mod_name: str, imp_name: str) -> str {
+    "wasm_import:${mod_name}\n${imp_name}"
+}
+
+/// Decode a stored `@wasm_import` symbol into `(module, name)`, or `None` if malformed.
+pub fn wasm_import_parts(symbol: str) -> Option<(str, str)> {
+    if !(ffi_binding(symbol) is FfiBinding.WasmImport) { return Option.None }
+    let body = ffi_binding_name(symbol, FfiBinding.WasmImport)
+    let nl: Option<u64> = for i in 0..body.len {
+        if body.byte(i) == 10u8 { break Option.Some(i) }
+    } else { Option.None }
+    let Option.Some(at) = nl else { return Option.None }
+    let mod_name = body[0..at].clone()
+    let imp_name = body[(at + 1)..body.len].clone()
+    if !wasm_import_part_ok(mod_name) || !wasm_import_part_ok(imp_name) { return Option.None }
+    Option.Some((mod_name, imp_name))
 }
 
 /// The stored symbol of `kind` over `name`: its prefix and the C name, selector or class it binds.

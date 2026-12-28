@@ -211,6 +211,7 @@ priv const RAND_MAX_ENTROPY: u64 = 256;
 /// `getentropy` in steps of at most 256 bytes on POSIX.
 pub layer std.sys.Random.Live: std.sys.Random {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if std.os.target() is .Wasm { return wasi_random_bytes(n)? }
         let out: Vec<u8> = Vec.with_capacity<u8>(n)
         if std.os.target_os() == 2u8 {
             win_random_into(n, mut out)?

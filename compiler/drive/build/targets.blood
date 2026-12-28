@@ -236,7 +236,7 @@ priv fn qv2_finish_library_scope(move scope: LibraryScope, target: str) -> Libra
 /// emit_ir_close instead resolves an explicit entry directly.
 fn qv2_library_exports(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, target: str, emit_ir: bool, triple: str) -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
     let llvm = compiler.target_from_triple(triple) ?? fail HostRefusal { text: "invalid target: $triple" }
-    let os_bit = blood.target_os_bit(compiler.target_os_tag(llvm))
+    let os_bit = compiler.target_mask_bit(llvm)
     // Complete verbatim resolution (package/member dir, exact def, namespace) before normalized
     // fallback so a normalized symbol can never shadow a verbatim member directory or quoted def.
     let verbatim_pkg = qv2_target_package(program, target)
