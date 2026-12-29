@@ -872,8 +872,17 @@ pub fn resolve_wit(src: str) -> WitResolve fails { WitError } {
     resolve_wit_docs([doc][..])?
 }
 
+/// Parse and resolve a single `.wit` file or a WIT package directory (including `deps/`).
+pub fn resolve_wit_path(path: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+    if path.ends_with(".wit") {
+        let src = std.sys.Fs.read_text(path)?
+        return resolve_wit(src)?
+    }
+    resolve_wit_dir(path)?
+}
+
 /// Parse and resolve all `.wit` files in a WIT package directory (including `deps/` subdirectories).
-priv fn resolve_wit_dir(dir: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+pub fn resolve_wit_dir(dir: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
     let docs: Vec<WitDocument> = []
     collect_wit_docs_in_dir(dir, mut docs)?
     let deps_dir = "${dir}/deps"

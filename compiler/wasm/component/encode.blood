@@ -151,32 +151,34 @@ pub fn encode_component(
     let direct_core_funcs: Map<str, u32> = Map.new()
     let shim_slots: Vec<PendingShim> = []
 
-    // 4a. Import world-level freestanding functions (`$root#<name>`).
+    // 4a. Import world-level freestanding functions (`$root#<name>` or `$root#[async-lower]<name>`).
     for (ikey, entry) in world.imports {
         let blood.wit.ResolvedWorldEntry.Func { func: wfunc } = entry else { continue }
         let root_imps: Vec<CoreImport> = core_imp_by_mod.get_cloned("$$root") ?? []
-        let matched: Option<CoreImport> = for ci in root_imps {
-            if ci.name == ikey { break Option.Some(ci.clone()) }
+        let async_lower_name = "[async-lower]${ikey}"
+        let matched: Option<(CoreImport, bool)> = for ci in root_imps {
+            if ci.name == ikey { break Option.Some((ci.clone(), false)) }
+            if wfunc.is_async && ci.name == async_lower_name { break Option.Some((ci.clone(), true)) }
         } else { Option.None }
-        let Option.Some(cimp) = matched else { continue }
+        let Option.Some((cimp, is_async_lower)) = matched else { continue }
 
         let fscope = TypeScope { count: cb.next_comp_type, outer_types: outer_comp_types.clone() }
         let ft_idx = encode_func_type(res, mut fscope, wfunc, false)?
         cb.add_types_batch(fscope.entries[..])
         let cf_idx = cb.import_func(ikey, ft_idx)
-        let key = "$$root\n${ikey}"
-        if !func_needs_memory(res, wfunc, blood.wit.AbiDirection.GuestImport) {
+        let key = "$$root\n${cimp.name}"
+        if !is_async_lower && !func_needs_memory(res, wfunc, blood.wit.AbiDirection.GuestImport) {
             direct_core_funcs.insert(key, cb.canon_lower(cf_idx, no_opts[..]))
         } else {
             let Option.Some(csig) = core_info.import_func_type(cimp) else {
-                fail ComponentError { message: "missing core func type for '$$root#${ikey}'" }
+                fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
             }
             let needs_realloc = wfunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
             shim_slots.push(PendingShim {
                 mod_name: "$$root",
-                func_name: ikey.clone(),
+                func_name: cimp.name.clone(),
                 core_sig: csig,
-                kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: false, needs_realloc },
+                kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: is_async_lower, needs_realloc },
             })
         }
     }
@@ -430,6 +432,13 @@ pub fn encode_component(
                 let iface = res.interfaces[iid.to_u64()]
                 let inst_exports: Vec<(str, CompSort, u32)> = []
                 for (tname, tid) in iface.types.entries() {
+                    // Types imported via `use other.{t};` are already exported by their defining
+                    // instance; re-exporting the raw outer type index would duplicate the nominal type.
+                    if res.types[tid.to_u64()].iface != Option.Some(iid)
+                        || res.types[tid.to_u64()].kind is blood.wit.ResolvedTypeDefKind.Alias { .. }
+                    {
+                        continue
+                    }
                     let before = top_scope.entries.len()
                     let ty_idx = encode_wit_typedef(res, mut top_scope, tid, false)?
                     if top_scope.entries.len() > before {

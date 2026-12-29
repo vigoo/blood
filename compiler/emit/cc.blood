@@ -702,6 +702,8 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         macos_minos: plan.macos_minos,
         output_mode: plan.output_mode,
         header: plan.header.clone(),
+        wit_path: plan.wit_path.clone(),
+        wit_world: plan.wit_world.clone(),
     }
 }
 

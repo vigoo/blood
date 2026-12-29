@@ -1,65 +1,56 @@
 /// WASI 0.2.6 (`wasm32-wasip2`) filesystem backend (`wasi:filesystem/preopens` + `types`).
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_p2` (`wit_p2.blood`).
 namespace std;
 
-// WASI 0.2.6 `path-flags` bits
-priv const WASI_P2_PATH_SYMLINK_FOLLOW: u32 = 1u32
-// WASI 0.2.6 `open-flags` bits
-priv const WASI_P2_OPEN_CREATE: u32 = 1u32
-priv const WASI_P2_OPEN_DIRECTORY: u32 = 2u32
-priv const WASI_P2_OPEN_TRUNCATE: u32 = 8u32
-// WASI 0.2.6 `descriptor-flags` bits
-priv const WASI_P2_DESC_READ: u32 = 1u32
-priv const WASI_P2_DESC_WRITE: u32 = 2u32
-
-/// Map WASI 0.2.6 `error-code` discriminant (`0..=36`) to POSIX `Errno`.
-pub fn wasi_p2_err_to_errno(code: u8) -> i32 {
+/// Map WASI 0.2.6 `FilesystemTypesErrorCode` to POSIX `Errno`.
+priv fn wasi_p2_fs_err_to_errno(code: std.wasi_p2.FilesystemTypesErrorCode) -> i32 {
     match code {
-        0u8 => std.os.EACCES        // access
-        1u8 => std.os.EAGAIN        // would-block
-        2u8 => std.os.EALREADY      // already
-        3u8 => std.os.EBADF         // bad-descriptor
-        4u8 => std.os.EBUSY         // busy
-        5u8 => std.os.EIO           // deadlock
-        6u8 => std.os.ENOSPC        // quota
-        7u8 => std.os.EEXIST        // exist
-        8u8 => std.os.EFBIG         // file-too-large
-        9u8 => std.os.EINVAL        // illegal-byte-sequence
-        10u8 => std.os.EINPROGRESS  // in-progress
-        11u8 => std.os.EINTR        // interrupted
-        12u8 => std.os.EINVAL       // invalid
-        13u8 => std.os.EIO          // io
-        14u8 => std.os.EISDIR       // is-directory
-        15u8 => std.os.ELOOP        // loop
-        16u8 => std.os.EIO          // too-many-links
-        17u8 => std.os.EMSGSIZE     // message-size
-        18u8 => std.os.ENAMETOOLONG // name-too-long
-        19u8 => std.os.ENOENT       // no-device
-        20u8 => std.os.ENOENT       // no-entry
-        21u8 => std.os.EIO          // no-lock
-        22u8 => std.os.ENOMEM       // insufficient-memory
-        23u8 => std.os.ENOSPC       // insufficient-space
-        24u8 => std.os.ENOTDIR      // not-directory
-        25u8 => std.os.ENOTEMPTY    // not-empty
-        26u8 => std.os.EIO          // not-recoverable
-        27u8 => std.os.ENOSYS       // unsupported
-        28u8 => std.os.EINVAL       // no-tty
-        29u8 => std.os.ENOENT       // no-such-device
-        30u8 => std.os.EINVAL       // overflow
-        31u8 => std.os.EPERM        // not-permitted
-        32u8 => std.os.EPIPE        // pipe
-        33u8 => std.os.EROFS        // read-only
-        34u8 => std.os.ESPIPE       // invalid-seek
-        35u8 => std.os.EBUSY        // text-file-busy
-        36u8 => std.os.EXDEV        // cross-device
-        _ => std.os.EIO
+        .Access => std.os.EACCES
+        .WouldBlock => std.os.EAGAIN
+        .Already => std.os.EALREADY
+        .BadDescriptor => std.os.EBADF
+        .Busy => std.os.EBUSY
+        .Deadlock => std.os.EIO
+        .Quota => std.os.ENOSPC
+        .Exist => std.os.EEXIST
+        .FileTooLarge => std.os.EFBIG
+        .IllegalByteSequence => std.os.EINVAL
+        .InProgress => std.os.EINPROGRESS
+        .Interrupted => std.os.EINTR
+        .Invalid => std.os.EINVAL
+        .Io => std.os.EIO
+        .IsDirectory => std.os.EISDIR
+        .Loop => std.os.ELOOP
+        .TooManyLinks => std.os.EIO
+        .MessageSize => std.os.EMSGSIZE
+        .NameTooLong => std.os.ENAMETOOLONG
+        .NoDevice => std.os.ENOENT
+        .NoEntry => std.os.ENOENT
+        .NoLock => std.os.EIO
+        .InsufficientMemory => std.os.ENOMEM
+        .InsufficientSpace => std.os.ENOSPC
+        .NotDirectory => std.os.ENOTDIR
+        .NotEmpty => std.os.ENOTEMPTY
+        .NotRecoverable => std.os.EIO
+        .Unsupported => std.os.ENOSYS
+        .NoTty => std.os.EINVAL
+        .NoSuchDevice => std.os.ENOENT
+        .Overflow => std.os.EINVAL
+        .NotPermitted => std.os.EPERM
+        .Pipe => std.os.EPIPE
+        .ReadOnly => std.os.EROFS
+        .InvalidSeek => std.os.ESPIPE
+        .TextFileBusy => std.os.EBUSY
+        .CrossDevice => std.os.EXDEV
     }
 }
 
-priv fn wasi_p2_file_kind(dtype: u8) -> std.sys.FileKind {
-    match dtype {
-        3u8 => std.sys.FileKind.Dir
-        5u8 => std.sys.FileKind.Symlink
-        6u8 => std.sys.FileKind.File
+priv fn wasi_p2_file_kind(dt: std.wasi_p2.DescriptorType) -> std.sys.FileKind {
+    match dt {
+        .Directory => std.sys.FileKind.Dir
+        .SymbolicLink => std.sys.FileKind.Symlink
+        .RegularFile => std.sys.FileKind.File
         _ => std.sys.FileKind.Other
     }
 }
@@ -71,31 +62,16 @@ priv fn wasi_p2_strip_leading_slashes(s: str) -> str {
 }
 
 /// Resolve `path` against WASI 0.2 preopened directories (`wasi:filesystem/preopens#get-directories`).
-/// Returns `(preopen_descriptor_handle, relative_path)` — caller must drop the returned descriptor handle
-/// (or keep it; note we drop all non-selected preopen descriptors immediately).
-priv fn wasi_p2_resolve_preopen(path: str) -> (WasiP2Descriptor, str) fails { std.os.Errno } {
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
-    provide { WasiP2FsPreopens } { WasiP2FsPreopens.get_directories(ret.ptr32()) }
-    let list_ptr = wasi_p2_r_u32(ret.slice(), 0u64)?
-    let list_len = wasi_p2_r_u32(ret.slice(), 4u64)?
-    if list_len == 0u32 { fail std.os.Errno { code: std.os.ENOENT } }
-
-    let elem_bytes = list_len.to_u64() * 12u64
-    let sl = std.wasm.cabi.Slice.from_raw32(list_ptr, elem_bytes.to_u32())
-    let handles: Vec<u32> = []
-    let mounts: Vec<str> = []
-    for i in 0..list_len.to_u64() {
-        let base = i * 12u64
-        let h = (try sl.read_u32_le(base)).ok() ?? 0u32
-        let mp = (try sl.read_u32_le(base + 4u64)).ok() ?? 0u32
-        let mn = (try sl.read_u32_le(base + 8u64)).ok() ?? 0u32
-        let ms = (try std.wasm.cabi.lift_str(mp, mn)).ok() ?? ""
-        std.wasm.cabi.free_raw32(mp, mn)
-        handles.push(h)
-        mounts.push(ms)
+/// Returns `(preopen_descriptor, relative_path)` and closes all non-selected preopen descriptors.
+priv fn wasi_p2_resolve_preopen(path: str) -> (std.wasi_p2.Descriptor, str) fails { std.os.Errno } {
+    let dirs = std.wasi_p2.preopens_get_directories()
+    let handles: Vec<u32> = Vec.with_capacity(dirs.len())
+    let mounts: Vec<str> = Vec.with_capacity(dirs.len())
+    for (desc, mount) in move dirs {
+        handles.push(std.wasi_p2.Descriptor.into_raw_handle(move desc))
+        mounts.push(mount)
     }
-    std.wasm.cabi.free_raw32(list_ptr, elem_bytes.to_u32())
+    if handles.len() == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
 
     let best_idx: Option<u64> = Option.None
     let best_len: u64 = 0u64
@@ -139,15 +115,21 @@ priv fn wasi_p2_resolve_preopen(path: str) -> (WasiP2Descriptor, str) fails { st
     }
 
     let Option.Some(chosen) = best_idx else {
-        for h in handles { let d = WasiP2Descriptor { handle: h }; d.close() }
+        for h in handles {
+            let d = std.wasi_p2.Descriptor.from_raw_handle(h)
+            d.close()
+        }
         fail std.os.Errno { code: std.os.ENOENT }
     }
     let chosen_h = handles[chosen]
     for i in 0..handles.len() {
-        if i != chosen { let d = WasiP2Descriptor { handle: handles[i] }; d.close() }
+        if i != chosen {
+            let d = std.wasi_p2.Descriptor.from_raw_handle(handles[i])
+            d.close()
+        }
     }
     if best_rel == "" { best_rel = "." }
-    (WasiP2Descriptor { handle: chosen_h }, best_rel)
+    (std.wasi_p2.Descriptor.from_raw_handle(chosen_h), best_rel)
 }
 
 /// Read the entire file at `path` into `into`.
@@ -155,34 +137,24 @@ pub fn std.rt.wasi_p2_read_file(path: str, mut into: std.bytes.Bytes) fails { st
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let oret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer oret.free()
-    provide { WasiP2FsTypes } {
-        WasiP2FsTypes.open_at(dir.raw(), WASI_P2_PATH_SYMLINK_FOLLOW, pblk.ptr32(), rel.len().to_u32(), 0u32, WASI_P2_DESC_READ, oret.ptr32())
+    let fd = match std.wasi_p2.Descriptor.open_at(
+        dir,
+        std.wasi_p2.PathFlags { bits: std.wasi_p2.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p2.OpenFlags { bits: 0u8 },
+        std.wasi_p2.DescriptorFlags { bits: std.wasi_p2.DescriptorFlags.READ },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    pblk.free()
-    let otag = wasi_p2_r_u8(oret.slice(), 0u64)?
-    let oval = wasi_p2_r_u32(oret.slice(), 4u64)?
-    if otag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(oval.to_u8()) } }
-    let fd = WasiP2Descriptor.wrap(oval)
     defer fd.close()
 
-    let rret = std.wasm.cabi.Block.alloc_zeroed(16u64, 4u64)
-    defer rret.free()
     let off: u64 = 0u64
     loop {
-        provide { WasiP2FsTypes } { WasiP2FsTypes.read(fd.raw(), 65536u64, off, rret.ptr32()) }
-        let tag = wasi_p2_r_u8(rret.slice(), 0u64)?
-        if tag != 0u8 {
-            let ec = wasi_p2_r_u8(rret.slice(), 4u64)?
-            fail std.os.Errno { code: wasi_p2_err_to_errno(ec) }
+        let (chunk, eof) = match std.wasi_p2.Descriptor.read(fd, 65536u64, off) {
+            Result.Ok(pair) => pair
+            Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
         }
-        let dptr = wasi_p2_r_u32(rret.slice(), 4u64)?
-        let dlen = wasi_p2_r_u32(rret.slice(), 8u64)?
-        let eof = wasi_p2_r_bool(rret.slice(), 12u64)?
-        let chunk = std.wasm.cabi.lift_bytes(dptr, dlen)
-        std.wasm.cabi.free_raw32(dptr, dlen)
         if chunk.len() > 0u64 {
             into.push_bytes(chunk[..])
             off += chunk.len()
@@ -196,32 +168,26 @@ pub fn std.rt.wasi_p2_write_file(path: str, bytes: [u8]) fails { std.os.Errno } 
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let oret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer oret.free()
-    provide { WasiP2FsTypes } {
-        WasiP2FsTypes.open_at(dir.raw(), WASI_P2_PATH_SYMLINK_FOLLOW, pblk.ptr32(), rel.len().to_u32(), WASI_P2_OPEN_CREATE | WASI_P2_OPEN_TRUNCATE, WASI_P2_DESC_WRITE, oret.ptr32())
+    let fd = match std.wasi_p2.Descriptor.open_at(
+        dir,
+        std.wasi_p2.PathFlags { bits: std.wasi_p2.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p2.OpenFlags { bits: std.wasi_p2.OpenFlags.CREATE | std.wasi_p2.OpenFlags.TRUNCATE },
+        std.wasi_p2.DescriptorFlags { bits: std.wasi_p2.DescriptorFlags.WRITE },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    pblk.free()
-    let otag = wasi_p2_r_u8(oret.slice(), 0u64)?
-    let oval = wasi_p2_r_u32(oret.slice(), 4u64)?
-    if otag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(oval.to_u8()) } }
-    let fd = WasiP2Descriptor.wrap(oval)
     defer fd.close()
 
-    let wret = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
-    defer wret.free()
     let off: u64 = 0u64
     while off < bytes.len() {
-        let chunk = std.wasm.cabi.lower_bytes(bytes[off..bytes.len()])
-        provide { WasiP2FsTypes } { WasiP2FsTypes.write(fd.raw(), chunk.ptr32(), (bytes.len() - off).to_u32(), off, wret.ptr32()) }
-        chunk.free()
-        let tag = wasi_p2_r_u8(wret.slice(), 0u64)?
-        if tag != 0u8 {
-            let ec = wasi_p2_r_u8(wret.slice(), 8u64)?
-            fail std.os.Errno { code: wasi_p2_err_to_errno(ec) }
+        let chunk: Vec<u8> = Vec.with_capacity(bytes.len() - off)
+        for i in off..bytes.len() { chunk.push(bytes[i]) }
+        let nw = match std.wasi_p2.Descriptor.write(fd, chunk, off) {
+            Result.Ok(n) => n
+            Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
         }
-        let nw = wasi_p2_r_u64(wret.slice(), 8u64)?
         if nw == 0u64 { fail std.os.Errno { code: std.os.EIO } }
         off += nw
     }
@@ -232,34 +198,23 @@ pub fn std.rt.wasi_p2_stat(path: str, follow: bool) -> std.sys.Stat fails { std.
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(104u64, 8u64)
-    defer ret.free()
-    let pflags = if follow { WASI_P2_PATH_SYMLINK_FOLLOW } else { 0u32 }
-    provide { WasiP2FsTypes } { WasiP2FsTypes.stat_at(dir.raw(), pflags, pblk.ptr32(), rel.len().to_u32(), ret.ptr32()) }
-    pblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    if tag != 0u8 {
-        let ec = wasi_p2_r_u8(ret.slice(), 8u64)?
-        fail std.os.Errno { code: wasi_p2_err_to_errno(ec) }
+    let pflags = std.wasi_p2.PathFlags { bits: if follow { std.wasi_p2.PathFlags.SYMLINK_FOLLOW } else { 0u8 } }
+    let st = match std.wasi_p2.Descriptor.stat_at(dir, pflags, rel) {
+        Result.Ok(v) => v
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    let dtype = wasi_p2_r_u8(ret.slice(), 8u64)?
-    let nlink = wasi_p2_r_u64(ret.slice(), 16u64)?
-    let sz = wasi_p2_r_u64(ret.slice(), 24u64)?
-    let has_mtime = wasi_p2_r_u8(ret.slice(), 56u64)?
-    let mtime: i64 = if has_mtime != 0u8 {
-        let secs = wasi_p2_r_u64(ret.slice(), 64u64)?
-        let nanos = wasi_p2_r_u32(ret.slice(), 72u64)?
-        (secs * 1000000000u64 + nanos.to_u64()).to_i64()
-    } else { 0i64 }
+    let mtime: i64 = match st.data_modification_timestamp {
+        Option.Some(dt) => (dt.seconds * 1_000_000_000u64 + dt.nanoseconds.to_u64()).to_i64()
+        Option.None => 0i64
+    }
     std.sys.Stat {
-        kind: wasi_p2_file_kind(dtype),
-        len: sz,
+        kind: wasi_p2_file_kind(st.r#type),
+        len: st.size,
         modified: std.time.Timestamp { ns: mtime },
         inode: 0u64,
         dev: 0u64,
         changed: std.time.Timestamp { ns: mtime },
-        nlink,
+        nlink: st.link_count,
     }
 }
 
@@ -268,48 +223,33 @@ pub fn std.rt.wasi_p2_list(dir_path: str) -> Vec<std.sys.DirEntry> fails { std.o
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (pre, rel) = wasi_p2_resolve_preopen(dir_path)?
     defer pre.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let oret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer oret.free()
-    provide { WasiP2FsTypes } {
-        WasiP2FsTypes.open_at(pre.raw(), WASI_P2_PATH_SYMLINK_FOLLOW, pblk.ptr32(), rel.len().to_u32(), WASI_P2_OPEN_DIRECTORY, WASI_P2_DESC_READ, oret.ptr32())
+    let dfd = match std.wasi_p2.Descriptor.open_at(
+        pre,
+        std.wasi_p2.PathFlags { bits: std.wasi_p2.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p2.OpenFlags { bits: std.wasi_p2.OpenFlags.DIRECTORY },
+        std.wasi_p2.DescriptorFlags { bits: std.wasi_p2.DescriptorFlags.READ },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    pblk.free()
-    let otag = wasi_p2_r_u8(oret.slice(), 0u64)?
-    let oval = wasi_p2_r_u32(oret.slice(), 4u64)?
-    if otag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(oval.to_u8()) } }
-    let dfd = WasiP2Descriptor.wrap(oval)
     defer dfd.close()
 
-    let sret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer sret.free()
-    provide { WasiP2FsTypes } { WasiP2FsTypes.read_directory(dfd.raw(), sret.ptr32()) }
-    let stag = wasi_p2_r_u8(sret.slice(), 0u64)?
-    let sval = wasi_p2_r_u32(sret.slice(), 4u64)?
-    if stag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(sval.to_u8()) } }
-    let stream = WasiP2DirStream.wrap(sval)
+    let stream = match std.wasi_p2.Descriptor.read_directory(dfd) {
+        Result.Ok(s) => move s
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
+    }
     defer stream.close()
 
     let out: Vec<std.sys.DirEntry> = []
-    let eret = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
-    defer eret.free()
     loop {
-        provide { WasiP2FsTypes } { WasiP2FsTypes.read_dir_entry(stream.raw(), eret.ptr32()) }
-        let tag = wasi_p2_r_u8(eret.slice(), 0u64)?
-        if tag != 0u8 {
-            let ec = wasi_p2_r_u8(eret.slice(), 4u64)?
-            fail std.os.Errno { code: wasi_p2_err_to_errno(ec) }
+        let entry_opt = match std.wasi_p2.DirectoryEntryStream.read_directory_entry(stream) {
+            Result.Ok(v) => v
+            Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
         }
-        let has = wasi_p2_r_u8(eret.slice(), 4u64)?
-        if has == 0u8 { break }
-        let dtype = wasi_p2_r_u8(eret.slice(), 8u64)?
-        let np = wasi_p2_r_u32(eret.slice(), 12u64)?
-        let nl = wasi_p2_r_u32(eret.slice(), 16u64)?
-        let name_res = try wasi_p2_r_str(np, nl)
-        std.wasm.cabi.free_raw32(np, nl)
-        let name = name_res?
-        if name != "." && name != ".." {
-            out.push(std.sys.DirEntry { name, kind: wasi_p2_file_kind(dtype) })
+        let Option.Some(entry) = entry_opt else { break }
+        if entry.name != "." && entry.name != ".." {
+            out.push(std.sys.DirEntry { name: entry.name, kind: wasi_p2_file_kind(entry.r#type) })
         }
     }
     out
@@ -320,14 +260,9 @@ pub fn std.rt.wasi_p2_mkdir(path: str) fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } { WasiP2FsTypes.create_directory_at(dir.raw(), pblk.ptr32(), rel.len().to_u32(), ret.ptr32()) }
-    pblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    let ec = wasi_p2_r_u8(ret.slice(), 1u64)?
-    if tag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(ec) } }
+    if std.wasi_p2.Descriptor.create_directory_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
+    }
 }
 
 /// Remove a file at `path`.
@@ -335,14 +270,9 @@ pub fn std.rt.wasi_p2_unlink(path: str) fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } { WasiP2FsTypes.unlink_file_at(dir.raw(), pblk.ptr32(), rel.len().to_u32(), ret.ptr32()) }
-    pblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    let ec = wasi_p2_r_u8(ret.slice(), 1u64)?
-    if tag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(ec) } }
+    if std.wasi_p2.Descriptor.unlink_file_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
+    }
 }
 
 /// Remove an empty directory at `path`.
@@ -350,14 +280,9 @@ pub fn std.rt.wasi_p2_rmdir(path: str) fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } { WasiP2FsTypes.remove_directory_at(dir.raw(), pblk.ptr32(), rel.len().to_u32(), ret.ptr32()) }
-    pblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    let ec = wasi_p2_r_u8(ret.slice(), 1u64)?
-    if tag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(ec) } }
+    if std.wasi_p2.Descriptor.remove_directory_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
+    }
 }
 
 /// Rename `from` to `to`.
@@ -367,18 +292,9 @@ pub fn std.rt.wasi_p2_rename(from: str, to: str) fails { std.os.Errno } {
     defer odir.close()
     let (ndir, nrel) = wasi_p2_resolve_preopen(to)?
     defer ndir.close()
-    let oblk = std.wasm.cabi.lower_str(orel)
-    let nblk = std.wasm.cabi.lower_str(nrel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } {
-        WasiP2FsTypes.rename_at(odir.raw(), oblk.ptr32(), orel.len().to_u32(), ndir.raw(), nblk.ptr32(), nrel.len().to_u32(), ret.ptr32())
+    if std.wasi_p2.Descriptor.rename_at(odir, orel, ndir, nrel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    oblk.free()
-    nblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    let ec = wasi_p2_r_u8(ret.slice(), 1u64)?
-    if tag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(ec) } }
 }
 
 /// Create a symbolic link at `link_path` pointing to `target`.
@@ -386,18 +302,9 @@ pub fn std.rt.wasi_p2_symlink(target: str, link_path: str) fails { std.os.Errno 
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(link_path)?
     defer dir.close()
-    let tblk = std.wasm.cabi.lower_str(target)
-    let lblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } {
-        WasiP2FsTypes.symlink_at(dir.raw(), tblk.ptr32(), target.len().to_u32(), lblk.ptr32(), rel.len().to_u32(), ret.ptr32())
+    if std.wasi_p2.Descriptor.symlink_at(dir, target, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    tblk.free()
-    lblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    let ec = wasi_p2_r_u8(ret.slice(), 1u64)?
-    if tag != 0u8 { fail std.os.Errno { code: wasi_p2_err_to_errno(ec) } }
 }
 
 /// Read the target of a symbolic link at `path`.
@@ -405,21 +312,10 @@ pub fn std.rt.wasi_p2_readlink(path: str) -> str fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let (dir, rel) = wasi_p2_resolve_preopen(path)?
     defer dir.close()
-    let pblk = std.wasm.cabi.lower_str(rel)
-    let ret = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
-    defer ret.free()
-    provide { WasiP2FsTypes } { WasiP2FsTypes.readlink_at(dir.raw(), pblk.ptr32(), rel.len().to_u32(), ret.ptr32()) }
-    pblk.free()
-    let tag = wasi_p2_r_u8(ret.slice(), 0u64)?
-    if tag != 0u8 {
-        let ec = wasi_p2_r_u8(ret.slice(), 4u64)?
-        fail std.os.Errno { code: wasi_p2_err_to_errno(ec) }
+    match std.wasi_p2.Descriptor.readlink_at(dir, rel) {
+        Result.Ok(s) => s
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_fs_err_to_errno(ec) }
     }
-    let sp = wasi_p2_r_u32(ret.slice(), 4u64)?
-    let sl = wasi_p2_r_u32(ret.slice(), 8u64)?
-    let out = wasi_p2_r_str(sp, sl)?
-    std.wasm.cabi.free_raw32(sp, sl)
-    out
 }
 
 /// Remove a file or empty directory at `path`.

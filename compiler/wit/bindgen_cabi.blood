@@ -1,0 +1,1447 @@
+/// Recursive Canonical ABI v2/v3 marshaling codegen for Blood WIT bindings.
+///
+/// Emits zero-`std.Unsafe` lowering, lifting, and `cabi_post_*` cleanup code using `std.wasm.cabi`
+/// for all WIT types (scalars, `string`, `list<T>`, `record`, `tuple`, `enum`, `flags`,
+/// `variant`, `option<T>`, `result<T, E>`, `own<R>`, `borrow<R>`, `future<T>`, `stream<T>`).
+namespace blood.wit;
+
+priv fn pad_indent(n: u32) -> str {
+    let s: str = ""
+    for _ in 0..n.to_u64() { s.push("    ") }
+    s
+}
+
+priv fn move_prefix(res: WitResolve, ty: ResolvedType) -> str {
+    if wit_is_linear(res, ty) { "move " } else { "" }
+}
+
+/// Convert a flat core-Wasm slot expression of type `from_wt` to joined slot type `to_wt`.
+priv fn flat_coerce_to_joined(expr: str, from_wt: WasmValType, to_wt: WasmValType) -> str {
+    if from_wt == to_wt { return expr.clone() }
+    match (from_wt, to_wt) {
+        (WasmValType.F32, WasmValType.I32) => "std.wasm.cabi.f32_to_u32(${expr}).to_i32()"
+        (WasmValType.I32, WasmValType.I64) => "(${expr}).to_u32().to_u64().to_i64()"
+        (WasmValType.F32, WasmValType.I64) => "std.wasm.cabi.f32_to_u32(${expr}).to_u64().to_i64()"
+        (WasmValType.F64, WasmValType.I64) => "std.wasm.cabi.f64_to_u64(${expr}).to_i64()"
+        _ => expr.clone()
+    }
+}
+
+/// Convert a joined flat slot expression of type `from_wt` back to case-specific type `to_wt`.
+priv fn flat_coerce_from_joined(expr: str, from_wt: WasmValType, to_wt: WasmValType) -> str {
+    if from_wt == to_wt { return expr.clone() }
+    match (from_wt, to_wt) {
+        (WasmValType.I32, WasmValType.F32) => "std.wasm.cabi.u32_to_f32((${expr}).to_u32())"
+        (WasmValType.I64, WasmValType.I32) => "(${expr}).to_u64().to_u32().to_i32()"
+        (WasmValType.I64, WasmValType.F32) => "std.wasm.cabi.u32_to_f32((${expr}).to_u64().to_u32())"
+        (WasmValType.I64, WasmValType.F64) => "std.wasm.cabi.u64_to_f64((${expr}).to_u64())"
+        _ => expr.clone()
+    }
+}
+
+priv fn emit_write_disc(sl: str, off: str, dsz: u32, val_expr: str, ind: str, mut out: str) {
+    if dsz == 1u32 {
+        out.push("${ind}let _ = (try ${sl}.write_u8(${off}, (${val_expr}).to_u8())).ok()\n")
+    } else if dsz == 2u32 {
+        out.push("${ind}let _ = (try ${sl}.write_u16(${off}, (${val_expr}).to_u16())).ok()\n")
+    } else {
+        out.push("${ind}let _ = (try ${sl}.write_u32(${off}, (${val_expr}).to_u32())).ok()\n")
+    }
+}
+
+priv fn emit_read_disc(mut ctx: GenCtx, sl: str, off: str, dsz: u32, ind: str, mut out: str) -> str {
+    let dv = gen_fresh(mut ctx, "disc")
+    if dsz == 1u32 {
+        out.push("${ind}let ${dv} = ((try ${sl}.read_u8(${off})).ok() ?? 0u8).to_u32()\n")
+    } else if dsz == 2u32 {
+        out.push("${ind}let ${dv} = ((try ${sl}.read_u16_le(${off})).ok() ?? 0u16).to_u32()\n")
+    } else {
+        out.push("${ind}let ${dv} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+    }
+    dv
+}
+
+/// Emit code storing Blood value `val` of WIT type `ty` into `sl` at byte offset `off`.
+/// If `keep_alive` is `false`, any linear-memory blocks allocated for nested strings/lists are
+/// pushed onto `cleanup_var` (`Vec<(u32, u32)>`) so the caller can free them after the host call.
+priv fn emit_mem_store(
+    mut ctx: GenCtx,
+    ty: ResolvedType,
+    val: str,
+    sl: str,
+    off: str,
+    cleanup_var: str,
+    keep_alive: bool,
+    depth: u32,
+    mut out: str,
+) {
+    let ind = pad_indent(depth)
+    let res = ctx.res
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.Bool => out.push("${ind}let _ = (try ${sl}.write_bool(${off}, ${val})).ok()\n")
+        ResolvedType.U8 => out.push("${ind}let _ = (try ${sl}.write_u8(${off}, ${val})).ok()\n")
+        ResolvedType.S8 => out.push("${ind}let _ = (try ${sl}.write_i8(${off}, ${val})).ok()\n")
+        ResolvedType.U16 => out.push("${ind}let _ = (try ${sl}.write_u16(${off}, ${val})).ok()\n")
+        ResolvedType.S16 => out.push("${ind}let _ = (try ${sl}.write_i16(${off}, ${val})).ok()\n")
+        ResolvedType.U32 | ResolvedType.ErrorContext => out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${val})).ok()\n")
+        ResolvedType.S32 => out.push("${ind}let _ = (try ${sl}.write_i32(${off}, ${val})).ok()\n")
+        ResolvedType.U64 => out.push("${ind}let _ = (try ${sl}.write_u64(${off}, ${val})).ok()\n")
+        ResolvedType.S64 => out.push("${ind}let _ = (try ${sl}.write_i64(${off}, ${val})).ok()\n")
+        ResolvedType.F32 => out.push("${ind}let _ = (try ${sl}.write_f32(${off}, ${val})).ok()\n")
+        ResolvedType.F64 => out.push("${ind}let _ = (try ${sl}.write_f64(${off}, ${val})).ok()\n")
+        ResolvedType.Char => out.push("${ind}let _ = (try ${sl}.write_char(${off}, ${val})).ok()\n")
+        ResolvedType.String => {
+            let blk = gen_fresh(mut ctx, "sblk")
+            let sp = gen_fresh(mut ctx, "sp")
+            let slen = gen_fresh(mut ctx, "sl")
+            out.push("${ind}let ${blk} = std.wasm.cabi.lower_str(${val})\n")
+            out.push("${ind}let (${sp}, ${slen}) = ${blk}.into_raw32()\n")
+            if !keep_alive { out.push("${ind}${cleanup_var}.push((${sp}, ${slen}))\n") }
+            out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${sp})).ok()\n")
+            out.push("${ind}let _ = (try ${sl}.write_u32((${off}) + 4u64, ${slen})).ok()\n")
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => {
+                    let elem_d = res.dealias(elem)
+                    let blk = gen_fresh(mut ctx, "lblk")
+                    let lp = gen_fresh(mut ctx, "lp")
+                    let ll = gen_fresh(mut ctx, "ll")
+                    if elem_d is ResolvedType.U8 {
+                        out.push("${ind}let ${blk} = std.wasm.cabi.lower_bytes(${val}[..])\n")
+                        out.push("${ind}let (${lp}, ${ll}) = ${blk}.into_raw32()\n")
+                        if !keep_alive { out.push("${ind}${cleanup_var}.push((${lp}, ${ll}))\n") }
+                        out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${lp})).ok()\n")
+                        out.push("${ind}let _ = (try ${sl}.write_u32((${off}) + 4u64, ${ll})).ok()\n")
+                    } else {
+                        let elay = cabi_layout(res, elem)
+                        let esz = elay.size.to_u64()
+                        let eal = elay.align.to_u64()
+                        let cnt = gen_fresh(mut ctx, "cnt")
+                        let idx = gen_fresh(mut ctx, "i")
+                        let esl = gen_fresh(mut ctx, "esl")
+                        out.push("${ind}let ${cnt} = ${val}.len()\n")
+                        out.push("${ind}let ${blk} = std.wasm.cabi.Block.alloc_zeroed(${cnt} * ${esz}u64, ${eal}u64)\n")
+                        out.push("${ind}let ${esl} = ${blk}.slice()\n")
+                        out.push("${ind}for ${idx} in 0..${cnt} {\n")
+                        emit_mem_store(mut ctx, elem, "${val}[${idx}]", esl, "${idx} * ${esz}u64", cleanup_var, keep_alive, depth + 1u32, mut out)
+                        out.push("${ind}}\n")
+                        out.push("${ind}let (${lp}, ${ll}) = ${blk}.into_raw32()\n")
+                        if !keep_alive { out.push("${ind}${cleanup_var}.push((${lp}, ${ll}))\n") }
+                        out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${lp})).ok()\n")
+                        out.push("${ind}let _ = (try ${sl}.write_u32((${off}) + 4u64, ${cnt}.to_u32())).ok()\n")
+                    }
+                }
+                ResolvedTypeDefKind.Record { fields } => {
+                    let ftys: Vec<ResolvedType> = [f.ty for f in fields]
+                    let (_, foffs) = cabi_record_layout(res, ftys[..])
+                    let bname = ctx_blood_type(ctx, ty)
+                    let lin = wit_is_linear(res, ty)
+                    if lin {
+                        let fvars: Vec<str> = [gen_fresh(mut ctx, "rf") for _ in fields]
+                        let pats: Vec<str> = ["${wit_to_snake(fields[fi].name)}: ${fvars[fi]}" for fi in 0..fields.len()]
+                        out.push("${ind}let ${bname} { ${std.text.join(pats, ", ")} } = move ${val}\n")
+                        for fi in 0..fields.len() {
+                            emit_mem_store(mut ctx, fields[fi].ty, fvars[fi], sl, "(${off}) + ${foffs[fi]}u64", cleanup_var, keep_alive, depth, mut out)
+                        }
+                    } else {
+                        for fi in 0..fields.len() {
+                            let fexpr = "${val}.${wit_to_snake(fields[fi].name)}"
+                            emit_mem_store(mut ctx, fields[fi].ty, fexpr, sl, "(${off}) + ${foffs[fi]}u64", cleanup_var, keep_alive, depth, mut out)
+                        }
+                    }
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let (_, eoffs) = cabi_record_layout(res, elems[..])
+                    let evars: Vec<str> = [gen_fresh(mut ctx, "te") for _ in elems]
+                    let mv = move_prefix(res, ty)
+                    out.push("${ind}let (${std.text.join(evars, ", ")}) = ${mv}${val}\n")
+                    for ei in 0..elems.len() {
+                        emit_mem_store(mut ctx, elems[ei], evars[ei], sl, "(${off}) + ${eoffs[ei]}u64", cleanup_var, keep_alive, depth, mut out)
+                    }
+                }
+                ResolvedTypeDefKind.Enum { cases } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let dsz = discriminant_size(cases.len())
+                    let dv = gen_fresh(mut ctx, "ed")
+                    out.push("${ind}let ${dv}: u32 = match ${val} {\n")
+                    for ci in 0..cases.len() {
+                        out.push("${ind}    ${bname}.${wit_to_pascal(cases[ci])} => ${ci}u32\n")
+                    }
+                    out.push("${ind}}\n")
+                    emit_write_disc(sl, off, dsz, dv, ind, mut out)
+                }
+                ResolvedTypeDefKind.Flags { flags } => {
+                    let n = flags.len()
+                    if n == 0u64 {
+                    } else if n <= 8u64 {
+                        out.push("${ind}let _ = (try ${sl}.write_u8(${off}, (${val}).bits)).ok()\n")
+                    } else if n <= 16u64 {
+                        out.push("${ind}let _ = (try ${sl}.write_u16(${off}, (${val}).bits)).ok()\n")
+                    } else if n <= 32u64 {
+                        out.push("${ind}let _ = (try ${sl}.write_u32(${off}, (${val}).bits)).ok()\n")
+                    } else {
+                        out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ((${val}).bits & 0xFFFFFFFFu64).to_u32())).ok()\n")
+                        out.push("${ind}let _ = (try ${sl}.write_u32((${off}) + 4u64, ((${val}).bits >> 32u64).to_u32())).ok()\n")
+                    }
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let ctys: [Option<ResolvedType>; 2] = [Option.None, Option.Some(elem)]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let mv = move_prefix(res, ty)
+                    let pv = gen_fresh(mut ctx, "optv")
+                    out.push("${ind}match ${mv}${val} {\n")
+                    out.push("${ind}    Option.None => {\n")
+                    out.push("${ind}        let _ = (try ${sl}.write_u8(${off}, 0u8)).ok()\n")
+                    out.push("${ind}    }\n")
+                    out.push("${ind}    Option.Some(${pv}) => {\n")
+                    out.push("${ind}        let _ = (try ${sl}.write_u8(${off}, 1u8)).ok()\n")
+                    emit_mem_store(mut ctx, elem, pv, sl, "(${off}) + ${poff}u64", cleanup_var, keep_alive, depth + 2u32, mut out)
+                    out.push("${ind}    }\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ctys: [Option<ResolvedType>; 2] = [ok, err]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let mv = move_prefix(res, ty)
+                    let okv = gen_fresh(mut ctx, "okv")
+                    let errv = gen_fresh(mut ctx, "errv")
+                    out.push("${ind}match ${mv}${val} {\n")
+                    out.push("${ind}    Result.Ok(${okv}) => {\n")
+                    out.push("${ind}        let _ = (try ${sl}.write_u8(${off}, 0u8)).ok()\n")
+                    if ok is Option.Some(ot) {
+                        emit_mem_store(mut ctx, ot, okv, sl, "(${off}) + ${poff}u64", cleanup_var, keep_alive, depth + 2u32, mut out)
+                    } else {
+                        out.push("${ind}        let _ = ${okv}\n")
+                    }
+                    out.push("${ind}    }\n")
+                    out.push("${ind}    Result.Err(${errv}) => {\n")
+                    out.push("${ind}        let _ = (try ${sl}.write_u8(${off}, 1u8)).ok()\n")
+                    if err is Option.Some(et) {
+                        emit_mem_store(mut ctx, et, errv, sl, "(${off}) + ${poff}u64", cleanup_var, keep_alive, depth + 2u32, mut out)
+                    } else {
+                        out.push("${ind}        let _ = ${errv}\n")
+                    }
+                    out.push("${ind}    }\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let ctys: Vec<Option<ResolvedType>> = [c.ty for c in cases]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let dsz = discriminant_size(cases.len())
+                    let bname = ctx_blood_type(ctx, ty)
+                    let mv = move_prefix(res, ty)
+                    out.push("${ind}match ${mv}${val} {\n")
+                    for ci in 0..cases.len() {
+                        let cname = wit_to_pascal(cases[ci].name)
+                        match cases[ci].ty {
+                            Option.Some(ct) => {
+                                let pv = gen_fresh(mut ctx, "vp")
+                                out.push("${ind}    ${bname}.${cname} { value: ${pv} } => {\n")
+                                emit_write_disc(sl, off, dsz, "${ci}u32", pad_indent(depth + 2u32), mut out)
+                                emit_mem_store(mut ctx, ct, pv, sl, "(${off}) + ${poff}u64", cleanup_var, keep_alive, depth + 2u32, mut out)
+                                out.push("${ind}    }\n")
+                            }
+                            Option.None => {
+                                out.push("${ind}    ${bname}.${cname} => {\n")
+                                emit_write_disc(sl, off, dsz, "${ci}u32", pad_indent(depth + 2u32), mut out)
+                                out.push("${ind}    }\n")
+                            }
+                        }
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${rname}.into_raw_handle(move ${val}))).ok()\n")
+                }
+                ResolvedTypeDefKind.Borrow { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${rname}.raw_handle(${val}))).ok()\n")
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => {
+                    out.push("${ind}let _ = (try ${sl}.write_u32(${off}, ${val})).ok()\n")
+                }
+                ResolvedTypeDefKind.Alias { target } => {
+                    emit_mem_store(mut ctx, target, val, sl, off, cleanup_var, keep_alive, depth, mut out)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Emit code loading a Blood value of WIT type `ty` from `sl` at byte offset `off`, returning
+/// the local variable name holding the lifted value. Frees child string/list allocations after lift.
+priv fn emit_mem_load(
+    mut ctx: GenCtx,
+    ty: ResolvedType,
+    sl: str,
+    off: str,
+    depth: u32,
+    mut out: str,
+) -> str {
+    let ind = pad_indent(depth)
+    let res = ctx.res
+    let d = res.dealias(ty)
+    let v = gen_fresh(mut ctx, "ld")
+    match d {
+        ResolvedType.Bool => out.push("${ind}let ${v} = (try ${sl}.read_bool(${off})).ok() ?? false\n")
+        ResolvedType.U8 => out.push("${ind}let ${v} = (try ${sl}.read_u8(${off})).ok() ?? 0u8\n")
+        ResolvedType.S8 => out.push("${ind}let ${v} = (try ${sl}.read_i8(${off})).ok() ?? 0i8\n")
+        ResolvedType.U16 => out.push("${ind}let ${v} = (try ${sl}.read_u16_le(${off})).ok() ?? 0u16\n")
+        ResolvedType.S16 => out.push("${ind}let ${v} = (try ${sl}.read_i16(${off})).ok() ?? 0i16\n")
+        ResolvedType.U32 | ResolvedType.ErrorContext => out.push("${ind}let ${v} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+        ResolvedType.S32 => out.push("${ind}let ${v} = (try ${sl}.read_i32(${off})).ok() ?? 0i32\n")
+        ResolvedType.U64 => out.push("${ind}let ${v} = (try ${sl}.read_u64_le(${off})).ok() ?? 0u64\n")
+        ResolvedType.S64 => out.push("${ind}let ${v} = (try ${sl}.read_i64(${off})).ok() ?? 0i64\n")
+        ResolvedType.F32 => out.push("${ind}let ${v} = (try ${sl}.read_f32(${off})).ok() ?? 0.0f32\n")
+        ResolvedType.F64 => out.push("${ind}let ${v} = (try ${sl}.read_f64(${off})).ok() ?? 0.0f64\n")
+        ResolvedType.Char => out.push("${ind}let ${v} = (try ${sl}.read_char(${off})).ok() ?? 0u32\n")
+        ResolvedType.String => {
+            let sp = gen_fresh(mut ctx, "sp")
+            let slen = gen_fresh(mut ctx, "sl")
+            out.push("${ind}let ${sp} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+            out.push("${ind}let ${slen} = (try ${sl}.read_u32_le((${off}) + 4u64)).ok() ?? 0u32\n")
+            out.push("${ind}let ${v} = (try std.wasm.cabi.lift_str(${sp}, ${slen})).ok() ?? \"\"\n")
+            out.push("${ind}std.wasm.cabi.free_raw32(${sp}, ${slen})\n")
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => {
+                    let elem_d = res.dealias(elem)
+                    let lp = gen_fresh(mut ctx, "lp")
+                    let ll = gen_fresh(mut ctx, "ll")
+                    out.push("${ind}let ${lp} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+                    out.push("${ind}let ${ll} = (try ${sl}.read_u32_le((${off}) + 4u64)).ok() ?? 0u32\n")
+                    if elem_d is ResolvedType.U8 {
+                        out.push("${ind}let ${v} = std.wasm.cabi.lift_bytes(${lp}, ${ll})\n")
+                        out.push("${ind}std.wasm.cabi.free_raw32(${lp}, ${ll})\n")
+                    } else {
+                        let elay = cabi_layout(res, elem)
+                        let esz = elay.size.to_u64()
+                        let ebty = ctx_blood_type(ctx, elem)
+                        let esl = gen_fresh(mut ctx, "esl")
+                        let idx = gen_fresh(mut ctx, "i")
+                        out.push("${ind}let ${v}: Vec<${ebty}> = Vec.with_capacity(${ll}.to_u64())\n")
+                        out.push("${ind}let ${esl} = std.wasm.cabi.Slice.from_raw32(${lp}, ${ll} * ${elay.size}u32)\n")
+                        out.push("${ind}for ${idx} in 0..${ll}.to_u64() {\n")
+                        let ev = emit_mem_load(mut ctx, elem, esl, "${idx} * ${esz}u64", depth + 1u32, mut out)
+                        let mv = move_prefix(res, elem)
+                        out.push("${ind}    ${v}.push(${mv}${ev})\n")
+                        out.push("${ind}}\n")
+                        out.push("${ind}std.wasm.cabi.free_raw32(${lp}, ${ll} * ${elay.size}u32)\n")
+                    }
+                }
+                ResolvedTypeDefKind.Record { fields } => {
+                    let ftys: Vec<ResolvedType> = [f.ty for f in fields]
+                    let (_, foffs) = cabi_record_layout(res, ftys[..])
+                    let bname = ctx_blood_type(ctx, ty)
+                    let inits: Vec<str> = []
+                    for fi in 0..fields.len() {
+                        let fv = emit_mem_load(mut ctx, fields[fi].ty, sl, "(${off}) + ${foffs[fi]}u64", depth, mut out)
+                        let mv = move_prefix(res, fields[fi].ty)
+                        inits.push("${wit_to_snake(fields[fi].name)}: ${mv}${fv}")
+                    }
+                    out.push("${ind}let ${v} = ${bname} { ${std.text.join(inits, ", ")} }\n")
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let (_, eoffs) = cabi_record_layout(res, elems[..])
+                    let evs: Vec<str> = []
+                    for ei in 0..elems.len() {
+                        let ev = emit_mem_load(mut ctx, elems[ei], sl, "(${off}) + ${eoffs[ei]}u64", depth, mut out)
+                        let mv = move_prefix(res, elems[ei])
+                        evs.push("${mv}${ev}")
+                    }
+                    out.push("${ind}let ${v} = (${std.text.join(evs, ", ")})\n")
+                }
+                ResolvedTypeDefKind.Enum { cases } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let dsz = discriminant_size(cases.len())
+                    let dv = emit_read_disc(mut ctx, sl, off, dsz, ind, mut out)
+                    out.push("${ind}let ${v} = match ${dv} {\n")
+                    for ci in 0..cases.len() {
+                        out.push("${ind}    ${ci}u32 => ${bname}.${wit_to_pascal(cases[ci])}\n")
+                    }
+                    out.push("${ind}    _ => ${bname}.${wit_to_pascal(cases[0])}\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Flags { flags } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let n = flags.len()
+                    if n == 0u64 {
+                        out.push("${ind}let ${v} = ${bname} { bits: 0u8 }\n")
+                    } else if n <= 8u64 {
+                        out.push("${ind}let ${v} = ${bname} { bits: (try ${sl}.read_u8(${off})).ok() ?? 0u8 }\n")
+                    } else if n <= 16u64 {
+                        out.push("${ind}let ${v} = ${bname} { bits: (try ${sl}.read_u16_le(${off})).ok() ?? 0u16 }\n")
+                    } else if n <= 32u64 {
+                        out.push("${ind}let ${v} = ${bname} { bits: (try ${sl}.read_u32_le(${off})).ok() ?? 0u32 }\n")
+                    } else {
+                        let lo = gen_fresh(mut ctx, "flo")
+                        let hi = gen_fresh(mut ctx, "fhi")
+                        out.push("${ind}let ${lo} = ((try ${sl}.read_u32_le(${off})).ok() ?? 0u32).to_u64()\n")
+                        out.push("${ind}let ${hi} = ((try ${sl}.read_u32_le((${off}) + 4u64)).ok() ?? 0u32).to_u64()\n")
+                        out.push("${ind}let ${v} = ${bname} { bits: ${lo} | (${hi} << 32u64) }\n")
+                    }
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let ctys: [Option<ResolvedType>; 2] = [Option.None, Option.Some(elem)]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let bty = ctx_blood_type(ctx, ty)
+                    let dv = emit_read_disc(mut ctx, sl, off, 1u32, ind, mut out)
+                    out.push("${ind}let ${v}: ${bty} = if ${dv} == 0u32 {\n")
+                    out.push("${ind}    Option.None\n")
+                    out.push("${ind}} else {\n")
+                    let pv = emit_mem_load(mut ctx, elem, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                    let mv = move_prefix(res, elem)
+                    out.push("${ind}    Option.Some(${mv}${pv})\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ctys: [Option<ResolvedType>; 2] = [ok, err]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let bty = ctx_blood_type(ctx, ty)
+                    let dv = emit_read_disc(mut ctx, sl, off, 1u32, ind, mut out)
+                    out.push("${ind}let ${v}: ${bty} = if ${dv} == 0u32 {\n")
+                    match ok {
+                        Option.Some(ot) => {
+                            let ov = emit_mem_load(mut ctx, ot, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                            let mv = move_prefix(res, ot)
+                            out.push("${ind}    Result.Ok(${mv}${ov})\n")
+                        }
+                        Option.None => out.push("${ind}    Result.Ok(())\n")
+                    }
+                    out.push("${ind}} else {\n")
+                    match err {
+                        Option.Some(et) => {
+                            let ev = emit_mem_load(mut ctx, et, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                            let mv = move_prefix(res, et)
+                            out.push("${ind}    Result.Err(${mv}${ev})\n")
+                        }
+                        Option.None => out.push("${ind}    Result.Err(())\n")
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let ctys: Vec<Option<ResolvedType>> = [c.ty for c in cases]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let dsz = discriminant_size(cases.len())
+                    let bname = ctx_blood_type(ctx, ty)
+                    let dv = emit_read_disc(mut ctx, sl, off, dsz, ind, mut out)
+                    out.push("${ind}let ${v}: ${bname} = match ${dv} {\n")
+                    for ci in 0..cases.len() {
+                        let cname = wit_to_pascal(cases[ci].name)
+                        match cases[ci].ty {
+                            Option.Some(ct) => {
+                                out.push("${ind}    ${ci}u32 => {\n")
+                                let pv = emit_mem_load(mut ctx, ct, sl, "(${off}) + ${poff}u64", depth + 2u32, mut out)
+                                let mv = move_prefix(res, ct)
+                                out.push("${ind}        ${bname}.${cname} { value: ${mv}${pv} }\n")
+                                out.push("${ind}    }\n")
+                            }
+                            Option.None => {
+                                out.push("${ind}    ${ci}u32 => ${bname}.${cname}\n")
+                            }
+                        }
+                    }
+                    // Fallback arm for exhaustiveness on u32 discriminant.
+                    let c0 = wit_to_pascal(cases[0].name)
+                    match cases[0].ty {
+                        Option.Some(ct) => {
+                            out.push("${ind}    _ => {\n")
+                            let pv = emit_mem_load(mut ctx, ct, sl, "(${off}) + ${poff}u64", depth + 2u32, mut out)
+                            let mv = move_prefix(res, ct)
+                            out.push("${ind}        ${bname}.${c0} { value: ${mv}${pv} }\n")
+                            out.push("${ind}    }\n")
+                        }
+                        Option.None => out.push("${ind}    _ => ${bname}.${c0}\n")
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } | ResolvedTypeDefKind.Borrow { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let ${v} = ${rname}.from_raw_handle((try ${sl}.read_u32_le(${off})).ok() ?? 0u32)\n")
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => {
+                    out.push("${ind}let ${v} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+                }
+                ResolvedTypeDefKind.Alias { target } => {
+                    return emit_mem_load(mut ctx, target, sl, off, depth, mut out)
+                }
+                _ => out.push("${ind}let ${v} = 0u32\n")
+            }
+        }
+    }
+    v
+}
+
+/// Emit `cabi_post_*` recursive cleanup for any strings/lists owned inside `sl` at `off`.
+priv fn emit_mem_free(
+    mut ctx: GenCtx,
+    ty: ResolvedType,
+    sl: str,
+    off: str,
+    depth: u32,
+    mut out: str,
+) {
+    let res = ctx.res
+    if !cabi_owns_memory(res, ty) { return }
+    let ind = pad_indent(depth)
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.String => {
+            let sp = gen_fresh(mut ctx, "fp")
+            let slen = gen_fresh(mut ctx, "fl")
+            out.push("${ind}let ${sp} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+            out.push("${ind}let ${slen} = (try ${sl}.read_u32_le((${off}) + 4u64)).ok() ?? 0u32\n")
+            out.push("${ind}std.wasm.cabi.free_raw32(${sp}, ${slen})\n")
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => {
+                    let elay = cabi_layout(res, elem)
+                    let esz = elay.size.to_u64()
+                    let lp = gen_fresh(mut ctx, "fp")
+                    let ll = gen_fresh(mut ctx, "fl")
+                    out.push("${ind}let ${lp} = (try ${sl}.read_u32_le(${off})).ok() ?? 0u32\n")
+                    out.push("${ind}let ${ll} = (try ${sl}.read_u32_le((${off}) + 4u64)).ok() ?? 0u32\n")
+                    if cabi_owns_memory(res, elem) {
+                        let esl = gen_fresh(mut ctx, "fsl")
+                        let idx = gen_fresh(mut ctx, "fi")
+                        out.push("${ind}let ${esl} = std.wasm.cabi.Slice.from_raw32(${lp}, ${ll} * ${elay.size}u32)\n")
+                        out.push("${ind}for ${idx} in 0..${ll}.to_u64() {\n")
+                        emit_mem_free(mut ctx, elem, esl, "${idx} * ${esz}u64", depth + 1u32, mut out)
+                        out.push("${ind}}\n")
+                    }
+                    out.push("${ind}std.wasm.cabi.free_raw32(${lp}, ${ll} * ${elay.size}u32)\n")
+                }
+                ResolvedTypeDefKind.Record { fields } => {
+                    let ftys: Vec<ResolvedType> = [f.ty for f in fields]
+                    let (_, foffs) = cabi_record_layout(res, ftys[..])
+                    for fi in 0..fields.len() {
+                        if cabi_owns_memory(res, fields[fi].ty) {
+                            emit_mem_free(mut ctx, fields[fi].ty, sl, "(${off}) + ${foffs[fi]}u64", depth, mut out)
+                        }
+                    }
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let (_, eoffs) = cabi_record_layout(res, elems[..])
+                    for ei in 0..elems.len() {
+                        if cabi_owns_memory(res, elems[ei]) {
+                            emit_mem_free(mut ctx, elems[ei], sl, "(${off}) + ${eoffs[ei]}u64", depth, mut out)
+                        }
+                    }
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let ctys: [Option<ResolvedType>; 2] = [Option.None, Option.Some(elem)]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let dv = emit_read_disc(mut ctx, sl, off, 1u32, ind, mut out)
+                    out.push("${ind}if ${dv} != 0u32 {\n")
+                    emit_mem_free(mut ctx, elem, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ctys: [Option<ResolvedType>; 2] = [ok, err]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let dv = emit_read_disc(mut ctx, sl, off, 1u32, ind, mut out)
+                    out.push("${ind}if ${dv} == 0u32 {\n")
+                    if ok is Option.Some(ot) {
+                        emit_mem_free(mut ctx, ot, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                    }
+                    out.push("${ind}} else {\n")
+                    if err is Option.Some(et) {
+                        emit_mem_free(mut ctx, et, sl, "(${off}) + ${poff}u64", depth + 1u32, mut out)
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let ctys: Vec<Option<ResolvedType>> = [c.ty for c in cases]
+                    let (_, poff) = cabi_variant_layout(res, ctys[..])
+                    let dsz = discriminant_size(cases.len())
+                    let dv = emit_read_disc(mut ctx, sl, off, dsz, ind, mut out)
+                    out.push("${ind}match ${dv} {\n")
+                    for ci in 0..cases.len() {
+                        if cases[ci].ty is Option.Some(ct) && cabi_owns_memory(res, ct) {
+                            out.push("${ind}    ${ci}u32 => {\n")
+                            emit_mem_free(mut ctx, ct, sl, "(${off}) + ${poff}u64", depth + 2u32, mut out)
+                            out.push("${ind}    }\n")
+                        }
+                    }
+                    out.push("${ind}    _ => ()\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Alias { target } => emit_mem_free(mut ctx, target, sl, off, depth, mut out)
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Lower a Blood expression `val` of WIT type `ty` into flat core-Wasm scalar expressions,
+/// appending the expressions to `slots`. Any temporary linear-memory blocks are recorded in
+/// `cleanup_var` when `keep_alive == false`.
+priv fn emit_flat_lower(
+    mut ctx: GenCtx,
+    ty: ResolvedType,
+    val: str,
+    cleanup_var: str,
+    keep_alive: bool,
+    depth: u32,
+    mut slots: Vec<str>,
+    mut out: str,
+) {
+    let ind = pad_indent(depth)
+    let res = ctx.res
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.Bool => slots.push("if ${val} { 1i32 } else { 0i32 }")
+        ResolvedType.U8 | ResolvedType.U16 | ResolvedType.U32 | ResolvedType.Char | ResolvedType.ErrorContext => {
+            slots.push("(${val}).to_i32()")
+        }
+        ResolvedType.S8 | ResolvedType.S16 => slots.push("(${val}).to_i32()")
+        ResolvedType.S32 => slots.push(val.clone())
+        ResolvedType.U64 => slots.push("(${val}).to_i64()")
+        ResolvedType.S64 => slots.push(val.clone())
+        ResolvedType.F32 => slots.push(val.clone())
+        ResolvedType.F64 => slots.push(val.clone())
+        ResolvedType.String => {
+            let blk = gen_fresh(mut ctx, "sblk")
+            let sp = gen_fresh(mut ctx, "sp")
+            let slen = gen_fresh(mut ctx, "sl")
+            out.push("${ind}let ${blk} = std.wasm.cabi.lower_str(${val})\n")
+            out.push("${ind}let (${sp}, ${slen}) = ${blk}.into_raw32()\n")
+            if !keep_alive { out.push("${ind}${cleanup_var}.push((${sp}, ${slen}))\n") }
+            slots.push("${sp}.to_i32()")
+            slots.push("${slen}.to_i32()")
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => {
+                    let elem_d = res.dealias(elem)
+                    let blk = gen_fresh(mut ctx, "lblk")
+                    let lp = gen_fresh(mut ctx, "lp")
+                    let ll = gen_fresh(mut ctx, "ll")
+                    if elem_d is ResolvedType.U8 {
+                        out.push("${ind}let ${blk} = std.wasm.cabi.lower_bytes(${val}[..])\n")
+                        out.push("${ind}let (${lp}, ${ll}) = ${blk}.into_raw32()\n")
+                        if !keep_alive { out.push("${ind}${cleanup_var}.push((${lp}, ${ll}))\n") }
+                        slots.push("${lp}.to_i32()")
+                        slots.push("${ll}.to_i32()")
+                    } else {
+                        let elay = cabi_layout(res, elem)
+                        let esz = elay.size.to_u64()
+                        let eal = elay.align.to_u64()
+                        let cnt = gen_fresh(mut ctx, "cnt")
+                        let idx = gen_fresh(mut ctx, "i")
+                        let esl = gen_fresh(mut ctx, "esl")
+                        out.push("${ind}let ${cnt} = ${val}.len()\n")
+                        out.push("${ind}let ${blk} = std.wasm.cabi.Block.alloc_zeroed(${cnt} * ${esz}u64, ${eal}u64)\n")
+                        out.push("${ind}let ${esl} = ${blk}.slice()\n")
+                        out.push("${ind}for ${idx} in 0..${cnt} {\n")
+                        emit_mem_store(mut ctx, elem, "${val}[${idx}]", esl, "${idx} * ${esz}u64", cleanup_var, keep_alive, depth + 1u32, mut out)
+                        out.push("${ind}}\n")
+                        out.push("${ind}let (${lp}, ${ll}) = ${blk}.into_raw32()\n")
+                        if !keep_alive { out.push("${ind}${cleanup_var}.push((${lp}, ${ll}))\n") }
+                        slots.push("${lp}.to_i32()")
+                        slots.push("${cnt}.to_u32().to_i32()")
+                    }
+                }
+                ResolvedTypeDefKind.Record { fields } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    if wit_is_linear(res, ty) {
+                        let fvars: Vec<str> = [gen_fresh(mut ctx, "rf") for _ in fields]
+                        let pats: Vec<str> = ["${wit_to_snake(fields[fi].name)}: ${fvars[fi]}" for fi in 0..fields.len()]
+                        out.push("${ind}let ${bname} { ${std.text.join(pats, ", ")} } = move ${val}\n")
+                        for fi in 0..fields.len() {
+                            emit_flat_lower(mut ctx, fields[fi].ty, fvars[fi], cleanup_var, keep_alive, depth, mut slots, mut out)
+                        }
+                    } else {
+                        for f in fields {
+                            emit_flat_lower(mut ctx, f.ty, "${val}.${wit_to_snake(f.name)}", cleanup_var, keep_alive, depth, mut slots, mut out)
+                        }
+                    }
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let evars: Vec<str> = [gen_fresh(mut ctx, "te") for _ in elems]
+                    let mv = move_prefix(res, ty)
+                    out.push("${ind}let (${std.text.join(evars, ", ")}) = ${mv}${val}\n")
+                    for ei in 0..elems.len() {
+                        emit_flat_lower(mut ctx, elems[ei], evars[ei], cleanup_var, keep_alive, depth, mut slots, mut out)
+                    }
+                }
+                ResolvedTypeDefKind.Enum { cases } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let dv = gen_fresh(mut ctx, "ed")
+                    out.push("${ind}let ${dv}: i32 = match ${val} {\n")
+                    for ci in 0..cases.len() {
+                        out.push("${ind}    ${bname}.${wit_to_pascal(cases[ci])} => ${ci}i32\n")
+                    }
+                    out.push("${ind}}\n")
+                    slots.push(dv)
+                }
+                ResolvedTypeDefKind.Flags { flags } => {
+                    let n = flags.len()
+                    if n == 0u64 {
+                    } else if n <= 32u64 {
+                        slots.push("(${val}).bits.to_i32()")
+                    } else {
+                        slots.push("((${val}).bits & 0xFFFFFFFFu64).to_u32().to_i32()")
+                        slots.push("((${val}).bits >> 32u64).to_u32().to_i32()")
+                    }
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let svars: Vec<str> = []
+                    for si in 0..flat_tys.len() {
+                        let sv = gen_fresh(mut ctx, "os")
+                        out.push("${ind}let ${sv}: ${wasm_val_blood_ty(flat_tys[si])} = ${wasm_val_zero(flat_tys[si])}\n")
+                        svars.push(sv)
+                    }
+                    let mv = move_prefix(res, ty)
+                    let pv = gen_fresh(mut ctx, "ov")
+                    let p_flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, elem, mut p_flat_tys)
+                    out.push("${ind}match ${mv}${val} {\n")
+                    out.push("${ind}    Option.None => { ${svars[0]} = 0i32 }\n")
+                    out.push("${ind}    Option.Some(${pv}) => {\n")
+                    out.push("${ind}        ${svars[0]} = 1i32\n")
+                    let pslots: Vec<str> = []
+                    emit_flat_lower(mut ctx, elem, pv, cleanup_var, keep_alive, depth + 2u32, mut pslots, mut out)
+                    for pi in 0..pslots.len() {
+                        let coerced = flat_coerce_to_joined(pslots[pi], p_flat_tys[pi], flat_tys[pi + 1u64])
+                        out.push("${ind}        ${svars[pi + 1u64]} = ${coerced}\n")
+                    }
+                    out.push("${ind}    }\n")
+                    out.push("${ind}}\n")
+                    for sv in svars { slots.push(sv.clone()) }
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let svars: Vec<str> = []
+                    for si in 0..flat_tys.len() {
+                        let sv = gen_fresh(mut ctx, "rs")
+                        out.push("${ind}let ${sv}: ${wasm_val_blood_ty(flat_tys[si])} = ${wasm_val_zero(flat_tys[si])}\n")
+                        svars.push(sv)
+                    }
+                    let mv = move_prefix(res, ty)
+                    let okv = gen_fresh(mut ctx, "okv")
+                    let errv = gen_fresh(mut ctx, "errv")
+                    out.push("${ind}match ${mv}${val} {\n")
+                    out.push("${ind}    Result.Ok(${okv}) => {\n")
+                    out.push("${ind}        ${svars[0]} = 0i32\n")
+                    if ok is Option.Some(ot) {
+                        let o_tys: Vec<WasmValType> = []
+                        cabi_flatten_type(res, ot, mut o_tys)
+                        let oslots: Vec<str> = []
+                        emit_flat_lower(mut ctx, ot, okv, cleanup_var, keep_alive, depth + 2u32, mut oslots, mut out)
+                        for pi in 0..oslots.len() {
+                            let coerced = flat_coerce_to_joined(oslots[pi], o_tys[pi], flat_tys[pi + 1u64])
+                            out.push("${ind}        ${svars[pi + 1u64]} = ${coerced}\n")
+                        }
+                    } else {
+                        out.push("${ind}        let _ = ${okv}\n")
+                    }
+                    out.push("${ind}    }\n")
+                    out.push("${ind}    Result.Err(${errv}) => {\n")
+                    out.push("${ind}        ${svars[0]} = 1i32\n")
+                    if err is Option.Some(et) {
+                        let e_tys: Vec<WasmValType> = []
+                        cabi_flatten_type(res, et, mut e_tys)
+                        let eslots: Vec<str> = []
+                        emit_flat_lower(mut ctx, et, errv, cleanup_var, keep_alive, depth + 2u32, mut eslots, mut out)
+                        for pi in 0..eslots.len() {
+                            let coerced = flat_coerce_to_joined(eslots[pi], e_tys[pi], flat_tys[pi + 1u64])
+                            out.push("${ind}        ${svars[pi + 1u64]} = ${coerced}\n")
+                        }
+                    } else {
+                        out.push("${ind}        let _ = ${errv}\n")
+                    }
+                    out.push("${ind}    }\n")
+                    out.push("${ind}}\n")
+                    for sv in svars { slots.push(sv.clone()) }
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let svars: Vec<str> = []
+                    for si in 0..flat_tys.len() {
+                        let sv = gen_fresh(mut ctx, "vs")
+                        out.push("${ind}let ${sv}: ${wasm_val_blood_ty(flat_tys[si])} = ${wasm_val_zero(flat_tys[si])}\n")
+                        svars.push(sv)
+                    }
+                    let bname = ctx_blood_type(ctx, ty)
+                    let mv = move_prefix(res, ty)
+                    out.push("${ind}match ${mv}${val} {\n")
+                    for ci in 0..cases.len() {
+                        let cname = wit_to_pascal(cases[ci].name)
+                        match cases[ci].ty {
+                            Option.Some(ct) => {
+                                let pv = gen_fresh(mut ctx, "vp")
+                                let c_tys: Vec<WasmValType> = []
+                                cabi_flatten_type(res, ct, mut c_tys)
+                                out.push("${ind}    ${bname}.${cname} { value: ${pv} } => {\n")
+                                out.push("${ind}        ${svars[0]} = ${ci}i32\n")
+                                let cslots: Vec<str> = []
+                                emit_flat_lower(mut ctx, ct, pv, cleanup_var, keep_alive, depth + 2u32, mut cslots, mut out)
+                                for pi in 0..cslots.len() {
+                                    let coerced = flat_coerce_to_joined(cslots[pi], c_tys[pi], flat_tys[pi + 1u64])
+                                    out.push("${ind}        ${svars[pi + 1u64]} = ${coerced}\n")
+                                }
+                                out.push("${ind}    }\n")
+                            }
+                            Option.None => {
+                                out.push("${ind}    ${bname}.${cname} => { ${svars[0]} = ${ci}i32 }\n")
+                            }
+                        }
+                    }
+                    out.push("${ind}}\n")
+                    for sv in svars { slots.push(sv.clone()) }
+                }
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    slots.push("${rname}.into_raw_handle(move ${val}).to_i32()")
+                }
+                ResolvedTypeDefKind.Borrow { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    slots.push("${rname}.raw_handle(${val}).to_i32()")
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => {
+                    slots.push("(${val}).to_i32()")
+                }
+                ResolvedTypeDefKind.Alias { target } => {
+                    emit_flat_lower(mut ctx, target, val, cleanup_var, keep_alive, depth, mut slots, mut out)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Lift a Blood value of WIT type `ty` from flat core-Wasm scalar expressions `slots[cursor..]`,
+/// advancing `cursor` and returning the local variable name holding the lifted Blood value.
+priv fn emit_flat_lift(
+    mut ctx: GenCtx,
+    ty: ResolvedType,
+    slots: [str],
+    mut cursor: u64,
+    depth: u32,
+    mut out: str,
+) -> str {
+    let ind = pad_indent(depth)
+    let res = ctx.res
+    let d = res.dealias(ty)
+    let v = gen_fresh(mut ctx, "lf")
+    match d {
+        ResolvedType.Bool => {
+            let s = slots[cursor]
+            cursor += 1u64
+            out.push("${ind}let ${v} = (${s}) != 0i32\n")
+        }
+        ResolvedType.U8 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_u8()\n") }
+        ResolvedType.S8 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_i8()\n") }
+        ResolvedType.U16 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_u16()\n") }
+        ResolvedType.S16 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_i16()\n") }
+        ResolvedType.U32 | ResolvedType.ErrorContext => {
+            let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_u32()\n")
+        }
+        ResolvedType.Char => {
+            let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (try std.wasm.cabi.validate_char((${s}).to_u32())).ok() ?? 0u32\n")
+        }
+        ResolvedType.S32 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = ${s}\n") }
+        ResolvedType.U64 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = (${s}).to_u64()\n") }
+        ResolvedType.S64 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = ${s}\n") }
+        ResolvedType.F32 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = ${s}\n") }
+        ResolvedType.F64 => { let s = slots[cursor]; cursor += 1u64; out.push("${ind}let ${v} = ${s}\n") }
+        ResolvedType.String => {
+            let sp = slots[cursor]
+            let slen = slots[cursor + 1u64]
+            cursor += 2u64
+            out.push("${ind}let ${v} = (try std.wasm.cabi.lift_str((${sp}).to_u32(), (${slen}).to_u32())).ok() ?? \"\"\n")
+            out.push("${ind}std.wasm.cabi.free_raw32((${sp}).to_u32(), (${slen}).to_u32())\n")
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => {
+                    let lp = slots[cursor]
+                    let ll = slots[cursor + 1u64]
+                    cursor += 2u64
+                    let elem_d = res.dealias(elem)
+                    if elem_d is ResolvedType.U8 {
+                        out.push("${ind}let ${v} = std.wasm.cabi.lift_bytes((${lp}).to_u32(), (${ll}).to_u32())\n")
+                        out.push("${ind}std.wasm.cabi.free_raw32((${lp}).to_u32(), (${ll}).to_u32())\n")
+                    } else {
+                        let elay = cabi_layout(res, elem)
+                        let esz = elay.size.to_u64()
+                        let ebty = ctx_blood_type(ctx, elem)
+                        let esl = gen_fresh(mut ctx, "esl")
+                        let idx = gen_fresh(mut ctx, "i")
+                        let lpu = gen_fresh(mut ctx, "lpu")
+                        let llu = gen_fresh(mut ctx, "llu")
+                        out.push("${ind}let ${lpu} = (${lp}).to_u32()\n")
+                        out.push("${ind}let ${llu} = (${ll}).to_u32()\n")
+                        out.push("${ind}let ${v}: Vec<${ebty}> = Vec.with_capacity(${llu}.to_u64())\n")
+                        out.push("${ind}let ${esl} = std.wasm.cabi.Slice.from_raw32(${lpu}, ${llu} * ${elay.size}u32)\n")
+                        out.push("${ind}for ${idx} in 0..${llu}.to_u64() {\n")
+                        let ev = emit_mem_load(mut ctx, elem, esl, "${idx} * ${esz}u64", depth + 1u32, mut out)
+                        let mv = move_prefix(res, elem)
+                        out.push("${ind}    ${v}.push(${mv}${ev})\n")
+                        out.push("${ind}}\n")
+                        out.push("${ind}std.wasm.cabi.free_raw32(${lpu}, ${llu} * ${elay.size}u32)\n")
+                    }
+                }
+                ResolvedTypeDefKind.Record { fields } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let inits: Vec<str> = []
+                    for f in fields {
+                        let fv = emit_flat_lift(mut ctx, f.ty, slots, mut cursor, depth, mut out)
+                        let mv = move_prefix(res, f.ty)
+                        inits.push("${wit_to_snake(f.name)}: ${mv}${fv}")
+                    }
+                    out.push("${ind}let ${v} = ${bname} { ${std.text.join(inits, ", ")} }\n")
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let evs: Vec<str> = []
+                    for e in elems {
+                        let ev = emit_flat_lift(mut ctx, e, slots, mut cursor, depth, mut out)
+                        let mv = move_prefix(res, e)
+                        evs.push("${mv}${ev}")
+                    }
+                    out.push("${ind}let ${v} = (${std.text.join(evs, ", ")})\n")
+                }
+                ResolvedTypeDefKind.Enum { cases } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let ds = slots[cursor]
+                    cursor += 1u64
+                    out.push("${ind}let ${v} = match (${ds}).to_u32() {\n")
+                    for ci in 0..cases.len() {
+                        out.push("${ind}    ${ci}u32 => ${bname}.${wit_to_pascal(cases[ci])}\n")
+                    }
+                    out.push("${ind}    _ => ${bname}.${wit_to_pascal(cases[0])}\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Flags { flags } => {
+                    let bname = ctx_blood_type(ctx, ty)
+                    let n = flags.len()
+                    if n == 0u64 {
+                        out.push("${ind}let ${v} = ${bname} { bits: 0u8 }\n")
+                    } else if n <= 8u64 {
+                        let s = slots[cursor]; cursor += 1u64
+                        out.push("${ind}let ${v} = ${bname} { bits: (${s}).to_u8() }\n")
+                    } else if n <= 16u64 {
+                        let s = slots[cursor]; cursor += 1u64
+                        out.push("${ind}let ${v} = ${bname} { bits: (${s}).to_u16() }\n")
+                    } else if n <= 32u64 {
+                        let s = slots[cursor]; cursor += 1u64
+                        out.push("${ind}let ${v} = ${bname} { bits: (${s}).to_u32() }\n")
+                    } else {
+                        let lo = slots[cursor]; let hi = slots[cursor + 1u64]; cursor += 2u64
+                        out.push("${ind}let ${v} = ${bname} { bits: (${lo}).to_u32().to_u64() | ((${hi}).to_u32().to_u64() << 32u64) }\n")
+                    }
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let p_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, elem, mut p_tys)
+                    let ds = slots[cursor]
+                    let p_coerced: Vec<str> = []
+                    for pi in 0..p_tys.len() {
+                        p_coerced.push(flat_coerce_from_joined(slots[cursor + 1u64 + pi], flat_tys[pi + 1u64], p_tys[pi]))
+                    }
+                    cursor += flat_tys.len()
+                    let bty = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let ${v}: ${bty} = if (${ds}) == 0i32 {\n")
+                    out.push("${ind}    Option.None\n")
+                    out.push("${ind}} else {\n")
+                    let pc: u64 = 0u64
+                    let pv = emit_flat_lift(mut ctx, elem, p_coerced[..], mut pc, depth + 1u32, mut out)
+                    let mv = move_prefix(res, elem)
+                    out.push("${ind}    Option.Some(${mv}${pv})\n")
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let ds = slots[cursor]
+                    let base_c = cursor
+                    cursor += flat_tys.len()
+                    let bty = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let ${v}: ${bty} = if (${ds}) == 0i32 {\n")
+                    match ok {
+                        Option.Some(ot) => {
+                            let o_tys: Vec<WasmValType> = []
+                            cabi_flatten_type(res, ot, mut o_tys)
+                            let o_coerced: Vec<str> = []
+                            for pi in 0..o_tys.len() {
+                                o_coerced.push(flat_coerce_from_joined(slots[base_c + 1u64 + pi], flat_tys[pi + 1u64], o_tys[pi]))
+                            }
+                            let oc: u64 = 0u64
+                            let ov = emit_flat_lift(mut ctx, ot, o_coerced[..], mut oc, depth + 1u32, mut out)
+                            let mv = move_prefix(res, ot)
+                            out.push("${ind}    Result.Ok(${mv}${ov})\n")
+                        }
+                        Option.None => out.push("${ind}    Result.Ok(())\n")
+                    }
+                    out.push("${ind}} else {\n")
+                    match err {
+                        Option.Some(et) => {
+                            let e_tys: Vec<WasmValType> = []
+                            cabi_flatten_type(res, et, mut e_tys)
+                            let e_coerced: Vec<str> = []
+                            for pi in 0..e_tys.len() {
+                                e_coerced.push(flat_coerce_from_joined(slots[base_c + 1u64 + pi], flat_tys[pi + 1u64], e_tys[pi]))
+                            }
+                            let ec: u64 = 0u64
+                            let ev = emit_flat_lift(mut ctx, et, e_coerced[..], mut ec, depth + 1u32, mut out)
+                            let mv = move_prefix(res, et)
+                            out.push("${ind}    Result.Err(${mv}${ev})\n")
+                        }
+                        Option.None => out.push("${ind}    Result.Err(())\n")
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let flat_tys: Vec<WasmValType> = []
+                    cabi_flatten_type(res, ty, mut flat_tys)
+                    let ds = slots[cursor]
+                    let base_c = cursor
+                    cursor += flat_tys.len()
+                    let bname = ctx_blood_type(ctx, ty)
+                    out.push("${ind}let ${v}: ${bname} = match (${ds}).to_u32() {\n")
+                    for ci in 0..cases.len() {
+                        let cname = wit_to_pascal(cases[ci].name)
+                        match cases[ci].ty {
+                            Option.Some(ct) => {
+                                let c_tys: Vec<WasmValType> = []
+                                cabi_flatten_type(res, ct, mut c_tys)
+                                let c_coerced: Vec<str> = []
+                                for pi in 0..c_tys.len() {
+                                    c_coerced.push(flat_coerce_from_joined(slots[base_c + 1u64 + pi], flat_tys[pi + 1u64], c_tys[pi]))
+                                }
+                                out.push("${ind}    ${ci}u32 => {\n")
+                                let cc: u64 = 0u64
+                                let pv = emit_flat_lift(mut ctx, ct, c_coerced[..], mut cc, depth + 2u32, mut out)
+                                let mv = move_prefix(res, ct)
+                                out.push("${ind}        ${bname}.${cname} { value: ${mv}${pv} }\n")
+                                out.push("${ind}    }\n")
+                            }
+                            Option.None => out.push("${ind}    ${ci}u32 => ${bname}.${cname}\n")
+                        }
+                    }
+                    let c0 = wit_to_pascal(cases[0].name)
+                    match cases[0].ty {
+                        Option.Some(ct) => {
+                            let c_tys: Vec<WasmValType> = []
+                            cabi_flatten_type(res, ct, mut c_tys)
+                            let c_coerced: Vec<str> = []
+                            for pi in 0..c_tys.len() {
+                                c_coerced.push(flat_coerce_from_joined(slots[base_c + 1u64 + pi], flat_tys[pi + 1u64], c_tys[pi]))
+                            }
+                            out.push("${ind}    _ => {\n")
+                            let cc: u64 = 0u64
+                            let pv = emit_flat_lift(mut ctx, ct, c_coerced[..], mut cc, depth + 2u32, mut out)
+                            let mv = move_prefix(res, ct)
+                            out.push("${ind}        ${bname}.${c0} { value: ${mv}${pv} }\n")
+                            out.push("${ind}    }\n")
+                        }
+                        Option.None => out.push("${ind}    _ => ${bname}.${c0}\n")
+                    }
+                    out.push("${ind}}\n")
+                }
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } | ResolvedTypeDefKind.Borrow { .. } => {
+                    let rname = ctx_blood_type(ctx, ty)
+                    let s = slots[cursor]; cursor += 1u64
+                    out.push("${ind}let ${v} = ${rname}.from_raw_handle((${s}).to_u32())\n")
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => {
+                    let s = slots[cursor]; cursor += 1u64
+                    out.push("${ind}let ${v} = (${s}).to_u32()\n")
+                }
+                ResolvedTypeDefKind.Alias { target } => {
+                    return emit_flat_lift(mut ctx, target, slots, mut cursor, depth, mut out)
+                }
+                _ => out.push("${ind}let ${v} = 0u32\n")
+            }
+        }
+    }
+    v
+}
+
+priv fn raw_import_fn_name(res: WitResolve, f: ResolvedFunc) -> str {
+    wit_to_snake(match f.kind {
+        WitFuncKind.Freestanding => f.name.clone()
+        WitFuncKind.Constructor => "${resource_name_of_id(res, f.resource)}_new"
+        WitFuncKind.Method => "${resource_name_of_id(res, f.resource)}_${f.name}"
+        WitFuncKind.Static => "${resource_name_of_id(res, f.resource)}_${f.name}"
+        WitFuncKind.Getter => "get_${f.name}"
+        WitFuncKind.Setter => "set_${f.name}"
+        WitFuncKind.MethodGetter | WitFuncKind.StaticGetter => "${resource_name_of_id(res, f.resource)}_get_${f.name}"
+        WitFuncKind.MethodSetter | WitFuncKind.StaticSetter => "${resource_name_of_id(res, f.resource)}_set_${f.name}"
+    })
+}
+
+/// Emit the body of one high-level typed import wrapper calling `raw_svc.raw_fn(...)`.
+priv fn emit_import_wrapper_body(
+    mut ctx: GenCtx,
+    f: ResolvedFunc,
+    raw_svc: str,
+    raw_fn: str,
+    param_names: [str],
+    mut out: str,
+) {
+    let res = ctx.res
+    let sig = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+    let cleanup = gen_fresh(mut ctx, "cleanup")
+    let needs_cleanup = false
+    for p in f.params {
+        if cabi_owns_memory(res, p.ty) { needs_cleanup = true }
+    }
+    if needs_cleanup {
+        out.push("    let ${cleanup}: Vec<(u32, u32)> = []\n")
+    }
+
+    let call_args: Vec<str> = []
+    let params_blk = gen_fresh(mut ctx, "pblk")
+    if sig.indirect_params {
+        let ptys: Vec<ResolvedType> = [p.ty for p in f.params]
+        let (play, poffs) = cabi_record_layout(res, ptys[..])
+        out.push("    let ${params_blk} = std.wasm.cabi.Block.alloc_zeroed(${play.size}u64, ${play.align}u64)\n")
+        out.push("    defer ${params_blk}.free()\n")
+        let psl = gen_fresh(mut ctx, "psl")
+        out.push("    let ${psl} = ${params_blk}.slice()\n")
+        for pi in 0..f.params.len() {
+            emit_mem_store(mut ctx, f.params[pi].ty, param_names[pi], psl, "${poffs[pi]}u64", cleanup, false, 1u32, mut out)
+        }
+        call_args.push("${params_blk}.ptr32().to_i32()")
+    } else {
+        for pi in 0..f.params.len() {
+            emit_flat_lower(mut ctx, f.params[pi].ty, param_names[pi], cleanup, false, 1u32, mut call_args, mut out)
+        }
+    }
+
+    let ret_blk = gen_fresh(mut ctx, "ret")
+    if sig.retptr {
+        out.push("    let ${ret_blk} = std.wasm.cabi.Block.alloc_zeroed(${sig.result_area.size}u64, ${sig.result_area.align}u64)\n")
+        out.push("    defer ${ret_blk}.free()\n")
+        call_args.push("${ret_blk}.ptr32().to_i32()")
+    }
+
+    let call_str = "${raw_svc}.${raw_fn}(${std.text.join(call_args, ", ")})"
+    if sig.results.len() == 1u64 {
+        let rv = gen_fresh(mut ctx, "raw_ret")
+        out.push("    let ${rv} = provide { ${raw_svc} } { ${call_str} }\n")
+        if needs_cleanup {
+            out.push("    for (cp, cl) in ${cleanup} { std.wasm.cabi.free_raw32(cp, cl) }\n")
+        }
+        if f.result is Option.Some(rt) {
+            let rslots: [str; 1] = [rv]
+            let rc: u64 = 0u64
+            let lv = emit_flat_lift(mut ctx, rt, rslots[..], mut rc, 1u32, mut out)
+            let mv = move_prefix(res, rt)
+            out.push("    ${mv}${lv}\n")
+        }
+    } else {
+        out.push("    provide { ${raw_svc} } { ${call_str} }\n")
+        if needs_cleanup {
+            out.push("    for (cp, cl) in ${cleanup} { std.wasm.cabi.free_raw32(cp, cl) }\n")
+        }
+        if sig.retptr {
+            if f.result is Option.Some(rt) {
+                let rsl = gen_fresh(mut ctx, "rsl")
+                out.push("    let ${rsl} = ${ret_blk}.slice()\n")
+                let lv = emit_mem_load(mut ctx, rt, rsl, "0u64", 1u32, mut out)
+                let mv = move_prefix(res, rt)
+                out.push("    ${mv}${lv}\n")
+            }
+        }
+    }
+}
+
+/// Emit raw `@wasm_import` `extern service` + typed Blood wrappers (`service` + `Live` layer
+/// + `linear struct` resource methods) for an imported WIT interface.
+priv fn emit_imported_interface(
+    mut ctx: GenCtx,
+    iface_id: u32,
+    iface_full: str,
+    raw_svc: str,
+    mut out: str,
+) {
+    let res = ctx.res
+    let iface = res.interfaces[iface_id.to_u64()]
+    let has_resources = false
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if td.iface == Option.Some(iface_id) && td.kind is ResolvedTypeDefKind.Resource {
+            has_resources = true
+        }
+    }
+    if iface.funcs.len() == 0u64 && !has_resources { return }
+
+    // 1. Private raw `@wasm_import` `extern service`.
+    let raw_vis = if ctx.opts.priv_raw { "priv " } else { "pub " }
+    out.push("@target(os: \"${ctx.opts.target_os}\")\n${raw_vis}shareable extern service ${raw_svc} {\n")
+    for f in iface.funcs {
+        let core_name = cabi_core_func_name(res, f)
+        let sig = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+        let fn_ident = raw_import_fn_name(res, f)
+        let plist: Vec<str> = ["p${pi}: ${wasm_val_blood_ty(sig.params[pi])}" for pi in 0..sig.params.len()]
+        let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+        out.push("    @wasm_import(\"${iface_full}\", \"${core_name}\")\n")
+        out.push("    fn ${fn_ident}(${std.text.join(plist, ", ")})${ret_s};\n")
+    }
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if td.iface == Option.Some(iface_id) && td.kind is ResolvedTypeDefKind.Resource {
+            if td.name is Option.Some(rname) {
+                out.push("    @wasm_import(\"${iface_full}\", \"[resource-drop]${rname}\")\n")
+                out.push("    fn drop_${wit_to_snake_raw(rname)}(handle: u32);\n")
+            }
+        }
+    }
+    out.push("}\n\n")
+
+    // 2. Resource methods (`Constructor`, `Method`, `Static`) attached to `pub linear struct R`.
+    let freestanding: Vec<ResolvedFunc> = []
+    for f in iface.funcs {
+        match f.kind {
+            WitFuncKind.Constructor | WitFuncKind.Method | WitFuncKind.Static => {
+                let rname = resource_blood_name(ctx, f.resource)
+                let raw_mname = if f.kind is WitFuncKind.Constructor { "new" } else { wit_to_snake(f.name) }
+                let mname = if raw_mname == "clone" { "duplicate" } else if raw_mname == "copy" { "copy_value" } else if raw_mname == "to_owned" { "to_owned_value" } else { raw_mname }
+                let raw_fn = raw_import_fn_name(res, f)
+                let sig_params: Vec<str> = []
+                let pnames: Vec<str> = []
+                for pi in 0..f.params.len() {
+                    let p = f.params[pi]
+                    let pn = if f.kind is WitFuncKind.Method && pi == 0u64 { "self_res" } else { wit_to_snake(p.name) }
+                    let mv = move_prefix(res, p.ty)
+                    sig_params.push("${mv}${pn}: ${ctx_blood_type(ctx, p.ty)}")
+                    pnames.push(pn)
+                }
+                let ret_s = match f.result {
+                    Option.Some(rt) => " -> ${ctx_blood_type(ctx, rt)}"
+                    Option.None => ""
+                }
+                out.push("pub fn ${rname}.${mname}(${std.text.join(sig_params, ", ")})${ret_s} {\n")
+                emit_import_wrapper_body(mut ctx, f, raw_svc, raw_fn, pnames[..], mut out)
+                out.push("}\n\n")
+            }
+            _ => freestanding.push(f.clone())
+        }
+    }
+
+    // 3. Freestanding interface functions -> idiomatic Blood `service` + `Live` layer + direct helpers.
+    if freestanding.len() > 0u64 {
+        let svc_name = ctx.iface_svc_names.get_cloned(iface_id) ?? wit_to_pascal(iface.name)
+        let fn_prefix = ctx.iface_fn_prefixes.get_cloned(iface_id) ?? wit_to_snake_raw(iface.name)
+        out.push("pub service ${svc_name} {\n")
+        for f in freestanding {
+            let fn_name = wit_to_snake(f.name)
+            let sig_params: Vec<str> = []
+            for p in f.params {
+                let mv = move_prefix(res, p.ty)
+                sig_params.push("${mv}${wit_to_snake(p.name)}: ${ctx_blood_type(ctx, p.ty)}")
+            }
+            let ret_s = match f.result {
+                Option.Some(rt) => " -> ${ctx_blood_type(ctx, rt)}"
+                Option.None => ""
+            }
+            out.push("    fn ${fn_name}(${std.text.join(sig_params, ", ")})${ret_s};\n")
+        }
+        out.push("}\n\n")
+
+        out.push("pub layer ${svc_name}Live: ${svc_name} {\n")
+        for f in freestanding {
+            let fn_name = wit_to_snake(f.name)
+            let raw_fn = raw_import_fn_name(res, f)
+            let sig_params: Vec<str> = []
+            let pnames: Vec<str> = []
+            for p in f.params {
+                let pn = wit_to_snake(p.name)
+                let mv = move_prefix(res, p.ty)
+                sig_params.push("${mv}${pn}: ${ctx_blood_type(ctx, p.ty)}")
+                pnames.push(pn)
+            }
+            let ret_s = match f.result {
+                Option.Some(rt) => " -> ${ctx_blood_type(ctx, rt)}"
+                Option.None => ""
+            }
+            out.push("    fn ${fn_name}(${std.text.join(sig_params, ", ")})${ret_s} {\n")
+            emit_import_wrapper_body(mut ctx, f, raw_svc, raw_fn, pnames[..], mut out)
+            out.push("    }\n")
+        }
+        out.push("}\n\n")
+
+        for f in freestanding {
+            let fn_name = wit_to_snake(f.name)
+            let helper_name = "${fn_prefix}_${wit_to_snake_raw(f.name)}"
+            let sig_params: Vec<str> = []
+            let call_args: Vec<str> = []
+            for p in f.params {
+                let pn = wit_to_snake(p.name)
+                let mv = move_prefix(res, p.ty)
+                sig_params.push("${mv}${pn}: ${ctx_blood_type(ctx, p.ty)}")
+                call_args.push("${mv}${pn}")
+            }
+            let ret_s = match f.result {
+                Option.Some(rt) => " -> ${ctx_blood_type(ctx, rt)}"
+                Option.None => ""
+            }
+            out.push("pub fn ${helper_name}(${std.text.join(sig_params, ", ")})${ret_s} {\n")
+            out.push("    provide { ${svc_name}Live } { ${svc_name}.${fn_name}(${std.text.join(call_args, ", ")}) }\n")
+            out.push("}\n\n")
+        }
+    }
+}
+
+/// Emit raw `@wasm_import("$root", ...)` service + typed Blood wrappers for world-level imports.
+priv fn emit_imported_root_funcs(mut ctx: GenCtx, funcs: [ResolvedFunc], mut out: str) {
+    let res = ctx.res
+    let raw_svc = "RawWorldImports"
+    let raw_vis = if ctx.opts.priv_raw { "priv " } else { "pub " }
+    out.push("@target(os: \"${ctx.opts.target_os}\")\n${raw_vis}shareable extern service ${raw_svc} {\n")
+    for f in funcs {
+        let core_name = cabi_core_func_name(res, f)
+        let sig = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+        let fn_ident = wit_to_snake(f.name)
+        let plist: Vec<str> = ["p${pi}: ${wasm_val_blood_ty(sig.params[pi])}" for pi in 0..sig.params.len()]
+        let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+        out.push("    @wasm_import(\"$$root\", \"${core_name}\")\n")
+        out.push("    fn ${fn_ident}(${std.text.join(plist, ", ")})${ret_s};\n")
+    }
+    out.push("}\n\n")
+
+    for f in funcs {
+        let fn_name = wit_to_snake(f.name)
+        let sig_params: Vec<str> = []
+        let pnames: Vec<str> = []
+        for p in f.params {
+            let pn = wit_to_snake(p.name)
+            let mv = move_prefix(res, p.ty)
+            sig_params.push("${mv}${pn}: ${ctx_blood_type(ctx, p.ty)}")
+            pnames.push(pn)
+        }
+        let ret_s = match f.result {
+            Option.Some(rt) => " -> ${ctx_blood_type(ctx, rt)}"
+            Option.None => ""
+        }
+        out.push("pub fn ${fn_name}(${std.text.join(sig_params, ", ")})${ret_s} {\n")
+        emit_import_wrapper_body(mut ctx, f, raw_svc, fn_name, pnames[..], mut out)
+        out.push("}\n\n")
+    }
+}
+
+/// Emit `@wasm_export` + `cabi_post_*` adapters for every function in an exported WIT interface.
+priv fn emit_exported_interface(mut ctx: GenCtx, iface_id: u32, iface_full: str, mut out: str) {
+    let iface = ctx.res.interfaces[iface_id.to_u64()]
+    let pfx = ctx.iface_fn_prefixes.get_cloned(iface_id) ?? wit_to_snake_raw(iface.name)
+    let prefix = "${pfx}_"
+    for f in iface.funcs {
+        emit_exported_func(mut ctx, f, iface_full, prefix, mut out)
+    }
+}
+
+/// Emit `@wasm_export("<iface>#<core_name>")` + optional `cabi_post_*` calling user Blood function
+/// `<fn_prefix><fn_snake>(...)`.
+priv fn emit_exported_func(
+    mut ctx: GenCtx,
+    f: ResolvedFunc,
+    iface_full: str,
+    fn_prefix: str,
+    mut out: str,
+) {
+    let res = ctx.res
+    let core_name = cabi_core_func_name(res, f)
+    let exp_name = cabi_export_name(iface_full, core_name)
+    let sig = cabi_wasm_sig(res, f, AbiDirection.GuestExport)
+    let impl_fn = if fn_prefix.len() > 0u64 {
+        "${fn_prefix}${wit_to_snake_raw(f.name)}"
+    } else {
+        wit_to_snake(f.name)
+    }
+    let bridge_suffix = "${fn_prefix}${wit_to_snake_raw(f.name)}"
+
+    let plist: Vec<str> = ["p${pi}: ${wasm_val_blood_ty(sig.params[pi])}" for pi in 0..sig.params.len()]
+    let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+
+    out.push("@wasm_export(\"${exp_name}\")\n")
+    out.push("pub fn __wit_export_${bridge_suffix}(${std.text.join(plist, ", ")})${ret_s} {\n")
+
+    // 1. Lift params from host.
+    let call_args: Vec<str> = []
+    if sig.indirect_params {
+        let ptys: Vec<ResolvedType> = [p.ty for p in f.params]
+        let (play, poffs) = cabi_record_layout(res, ptys[..])
+        let psl = gen_fresh(mut ctx, "psl")
+        out.push("    let ${psl} = std.wasm.cabi.Slice.from_raw32(p0.to_u32(), ${play.size}u32)\n")
+        for pi in 0..f.params.len() {
+            let lv = emit_mem_load(mut ctx, f.params[pi].ty, psl, "${poffs[pi]}u64", 1u32, mut out)
+            let mv = move_prefix(res, f.params[pi].ty)
+            call_args.push("${mv}${lv}")
+        }
+        out.push("    std.wasm.cabi.free_raw32(p0.to_u32(), ${play.size}u32)\n")
+    } else {
+        let pslots: Vec<str> = ["p${pi}" for pi in 0..sig.params.len()]
+        let pc: u64 = 0u64
+        for pi in 0..f.params.len() {
+            let lv = emit_flat_lift(mut ctx, f.params[pi].ty, pslots[..], mut pc, 1u32, mut out)
+            let mv = move_prefix(res, f.params[pi].ty)
+            call_args.push("${mv}${lv}")
+        }
+    }
+
+    // 2. Call the user's typed Blood function.
+    let call_expr = "${impl_fn}(${std.text.join(call_args, ", ")})"
+    match f.result {
+        Option.None => {
+            out.push("    ${call_expr}\n")
+        }
+        Option.Some(rt) => {
+            let rv = gen_fresh(mut ctx, "res")
+            out.push("    let ${rv} = ${call_expr}\n")
+            if sig.retptr {
+                let rblk = gen_fresh(mut ctx, "ret")
+                let rsl = gen_fresh(mut ctx, "rsl")
+                let rptr = gen_fresh(mut ctx, "rptr")
+                out.push("    let ${rblk} = std.wasm.cabi.Block.alloc_zeroed(${sig.result_area.size}u64, ${sig.result_area.align}u64)\n")
+                out.push("    let ${rsl} = ${rblk}.slice()\n")
+                emit_mem_store(mut ctx, rt, rv, rsl, "0u64", "", true, 1u32, mut out)
+                out.push("    let (${rptr}, _) = ${rblk}.into_raw32()\n")
+                out.push("    ${rptr}.to_i32()\n")
+            } else {
+                let rslots: Vec<str> = []
+                emit_flat_lower(mut ctx, rt, rv, "", true, 1u32, mut rslots, mut out)
+                if rslots.len() == 1u64 {
+                    out.push("    ${rslots[0]}\n")
+                }
+            }
+        }
+    }
+    out.push("}\n\n")
+
+    // 3. Emit `cabi_post_*` whenever `retptr` was used so the return area & owned strings/lists are freed.
+    if sig.retptr {
+        if f.result is Option.Some(rt) {
+            let post_name = cabi_post_name(exp_name)
+            out.push("@wasm_export(\"${post_name}\")\n")
+            out.push("pub fn __wit_post_${bridge_suffix}(retptr: i32) {\n")
+            if cabi_owns_memory(res, rt) {
+                let psl = gen_fresh(mut ctx, "psl")
+                out.push("    let ${psl} = std.wasm.cabi.Slice.from_raw32(retptr.to_u32(), ${sig.result_area.size}u32)\n")
+                emit_mem_free(mut ctx, rt, psl, "0u64", 1u32, mut out)
+            }
+            out.push("    std.wasm.cabi.free_raw32(retptr.to_u32(), ${sig.result_area.size}u32)\n")
+            out.push("}\n\n")
+        }
+    }
+}

@@ -705,6 +705,8 @@ priv fn lp_stage_and_publish_output(
         macos_minos: plan.macos_minos,
         output_mode: plan.output_mode,
         header: .None,
+        wit_path: plan.wit_path.clone(),
+        wit_world: plan.wit_world.clone(),
     }
     let (staged_link, _) = link_package(staged_plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
 

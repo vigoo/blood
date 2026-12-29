@@ -42,6 +42,10 @@ pub struct LinkPlan {
     pub macos_minos: Option<u32> = .None
     pub output_mode: LinkOutputMode = .Default
     pub header: Option<StagedSidecar> = .None
+    /// Optional WIT file or package directory for Component Model packaging (`--wit PATH`).
+    pub wit_path: Option<str> = .None
+    /// Optional WIT world name inside `wit_path` (`--world NAME`; required when >1 world exists).
+    pub wit_world: Option<str> = .None
 }
 
 /// POSIX mode policy applied to the staged primary link output before publication.
@@ -2186,11 +2190,11 @@ priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-glob
 pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
     let out: Vec<str> = ["--gc-sections", "--stack-first", "-z", WASM_STACK_SIZE_ARG]
     let wasi_p1 = target.spec is compiler.TargetSpec.Wasm32(.WasiP1)
-    let wasi_p2 = target.spec is compiler.TargetSpec.Wasm32(.WasiP2)
+    let wasi_comp = target.spec is compiler.TargetSpec.Wasm32(.WasiP2) | compiler.TargetSpec.Wasm32(.WasiP3)
     if !(wasi_p1 && kind is LinkKind.Executable) { out.push("--no-entry") }
     out.push("--export-if-defined=__wasm_call_ctors")
-    if kind is LinkKind.Executable && !wasi_p1 && !wasi_p2 { out.push("--export-if-defined=main") }
-    if kind is LinkKind.CDylib || kind is LinkKind.Component || wasi_p2 { out.push("--export-memory") }
+    if kind is LinkKind.Executable && !wasi_p1 && !wasi_comp { out.push("--export-if-defined=main") }
+    if kind is LinkKind.CDylib || kind is LinkKind.Component || wasi_comp { out.push("--export-memory") }
     if purpose is EmitPurpose.Release {
         let level = opt ?? OptLevel.O3
         let opt_flag = opt_level_lld_flag(level)

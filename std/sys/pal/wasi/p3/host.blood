@@ -1,58 +1,34 @@
 /// WASI 0.3 (`wasm32-wasip3`) CLI environment/args/exit, clocks, and cryptographic random PAL.
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_p3`
+/// (`p3_wit.blood`), with zero raw `@wasm_import`s or manual `retptr` marshaling.
 namespace std;
 
 /// Read all CLI arguments (`argv[0..argc]`) via `wasi:cli/environment@0.3.0#get-arguments`.
 pub fn std.rt.wasi_p3_args() -> Vec<std.bytes.Bytes> {
     if !(std.os.wasm_env() is .WasiP3) { return [] }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
-    provide { WasiP3CliEnv } { WasiP3CliEnv.get_arguments(ret.ptr32()) }
-    let list_ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
-    let list_len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-    let out: Vec<std.bytes.Bytes> = []
-    let elem_bytes = list_len.to_u64() * 8u64
-    let sl = std.wasm.cabi.Slice.from_raw32(list_ptr, elem_bytes.to_u32())
-    for i in 0..list_len.to_u64() {
-        let sp = (try sl.read_u32_le(i * 8u64)).ok() ?? 0u32
-        let sn = (try sl.read_u32_le(i * 8u64 + 4u64)).ok() ?? 0u32
-        let bs = std.wasm.cabi.lift_bytes(sp, sn)
-        std.wasm.cabi.free_raw32(sp, sn)
+    let args = std.wasi_p3.environment_get_arguments()
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len())
+    for a in args {
         let b = std.bytes.Bytes.new()
-        if bs.len() > 0u64 { b.push_bytes(bs[..]) }
+        if a.len() > 0u64 { b.push_str(a) }
         out.push(b)
     }
-    std.wasm.cabi.free_raw32(list_ptr, elem_bytes.to_u32())
     out
 }
 
 /// Read all environment entries via `wasi:cli/environment@0.3.0#get-environment`.
 pub fn std.rt.wasi_p3_environ() -> Vec<std.sys.EnvEntryBytes> {
     if !(std.os.wasm_env() is .WasiP3) { return [] }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
-    provide { WasiP3CliEnv } { WasiP3CliEnv.get_environment(ret.ptr32()) }
-    let list_ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
-    let list_len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-    let out: Vec<std.sys.EnvEntryBytes> = []
-    let elem_bytes = list_len.to_u64() * 16u64
-    let sl = std.wasm.cabi.Slice.from_raw32(list_ptr, elem_bytes.to_u32())
-    for i in 0..list_len.to_u64() {
-        let base = i * 16u64
-        let kp = (try sl.read_u32_le(base)).ok() ?? 0u32
-        let kn = (try sl.read_u32_le(base + 4u64)).ok() ?? 0u32
-        let vp = (try sl.read_u32_le(base + 8u64)).ok() ?? 0u32
-        let vn = (try sl.read_u32_le(base + 12u64)).ok() ?? 0u32
-        let kb = std.wasm.cabi.lift_bytes(kp, kn)
-        let vb = std.wasm.cabi.lift_bytes(vp, vn)
-        std.wasm.cabi.free_raw32(kp, kn)
-        std.wasm.cabi.free_raw32(vp, vn)
+    let entries = std.wasi_p3.environment_get_environment()
+    let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(entries.len())
+    for (k, v) in entries {
         let key_b = std.bytes.Bytes.new()
-        if kb.len() > 0u64 { key_b.push_bytes(kb[..]) }
+        if k.len() > 0u64 { key_b.push_str(k) }
         let val_b = std.bytes.Bytes.new()
-        if vb.len() > 0u64 { val_b.push_bytes(vb[..]) }
+        if v.len() > 0u64 { val_b.push_str(v) }
         out.push(std.sys.EnvEntryBytes { key: key_b, value: val_b })
     }
-    std.wasm.cabi.free_raw32(list_ptr, elem_bytes.to_u32())
     out
 }
 
@@ -72,70 +48,55 @@ pub fn std.rt.wasi_p3_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
 /// Exit the WASI 0.3 component with `code`.
 pub fn std.rt.wasi_p3_exit(code: i32) {
     if !(std.os.wasm_env() is .WasiP3) { return }
-    provide { WasiP3CliExit } { WasiP3CliExit.exit(if code == 0i32 { 0i32 } else { 1i32 }) }
+    let status: Result<(), ()> = if code == 0i32 { Result.Ok(()) } else { Result.Err(()) }
+    std.wasi_p3.exit_exit(status)
 }
 
 /// Check whether stdin (`0`), stdout (`1`), or stderr (`2`) is a terminal via `wasi:cli/terminal-*@0.3.0`.
 pub fn std.rt.wasi_p3_is_tty(fd: i32) -> bool {
     if !(std.os.wasm_env() is .WasiP3) { return false }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
     if fd == 0i32 {
-        provide { WasiP3CliTerminalStdin } { WasiP3CliTerminalStdin.get_terminal_stdin(ret.ptr32()) }
-        if ((try ret.slice().read_u8(0u64)).ok() ?? 0u8) != 0u8 {
-            let h = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-            provide { WasiP3CliTerminalInput } { WasiP3CliTerminalInput.drop_terminal_input(h) }
-            return true
+        match std.wasi_p3.terminal_stdin_get_terminal_stdin() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
         }
-        return false
     } else if fd == 1i32 {
-        provide { WasiP3CliTerminalStdout } { WasiP3CliTerminalStdout.get_terminal_stdout(ret.ptr32()) }
+        match std.wasi_p3.terminal_stdout_get_terminal_stdout() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
+        }
     } else if fd == 2i32 {
-        provide { WasiP3CliTerminalStderr } { WasiP3CliTerminalStderr.get_terminal_stderr(ret.ptr32()) }
+        match std.wasi_p3.terminal_stderr_get_terminal_stderr() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
+        }
     } else {
-        return false
+        false
     }
-    if ((try ret.slice().read_u8(0u64)).ok() ?? 0u8) != 0u8 {
-        let h = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-        provide { WasiP3CliTerminalOutput } { WasiP3CliTerminalOutput.drop_terminal_output(h) }
-        return true
-    }
-    false
 }
 
 /// Sleep for `ns` nanoseconds via `wasi:clocks/monotonic-clock@0.3.0#wait-for`.
 pub fn std.rt.wasi_p3_sleep_ns(ns: u64) {
     if !(std.os.wasm_env() is .WasiP3) || ns == 0u64 { return }
-    provide { WasiP3MonotonicClock } { WasiP3MonotonicClock.wait_for(ns) }
+    std.wasi_p3.monotonic_clock_wait_for(ns)
 }
 
 /// Monotonic clock reading in nanoseconds (`wasi:clocks/monotonic-clock@0.3.0#now`).
 pub fn std.rt.wasi_p3_clock_monotonic_ns() -> u64 {
     if !(std.os.wasm_env() is .WasiP3) { return 0u64 }
-    provide { WasiP3MonotonicClock } { WasiP3MonotonicClock.now() }
+    std.wasi_p3.monotonic_clock_now()
 }
 
 /// Wall clock reading in Unix epoch nanoseconds (`wasi:clocks/system-clock@0.3.0#now`).
 pub fn std.rt.wasi_p3_clock_wall_ns() -> i64 {
     if !(std.os.wasm_env() is .WasiP3) { return 0i64 }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
-    defer ret.free()
-    provide { WasiP3SystemClock } { WasiP3SystemClock.now(ret.ptr32()) }
-    let secs = (try ret.slice().read_u64_le(0u64)).ok() ?? 0u64
-    let nanos = (try ret.slice().read_u32_le(8u64)).ok() ?? 0u32
-    secs.to_i64() * 1_000_000_000i64 + nanos.to_i64()
+    let inst = std.wasi_p3.system_clock_now()
+    inst.seconds * 1_000_000_000i64 + inst.nanoseconds.to_i64()
 }
 
 /// Generate `n` cryptographically secure random bytes (`wasi:random/random@0.3.0#get-random-bytes`).
 pub fn std.rt.wasi_p3_random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
     if n == 0u64 { return [] }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
-    provide { WasiP3Random } { WasiP3Random.get_random_bytes(n, ret.ptr32()) }
-    let ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
-    let len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-    let out = std.wasm.cabi.lift_bytes(ptr, len)
-    std.wasm.cabi.free_raw32(ptr, len)
-    out
+    std.wasi_p3.random_get_random_bytes(n)
 }

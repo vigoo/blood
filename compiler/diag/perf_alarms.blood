@@ -54,7 +54,9 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
     match tok {
         "--slot" => true
         "--db" | "--store-branch" | "--color" | "--format" | "--self-profile-trace" => true
-        "--emit" | "--opt" | "--lto" | "--pgo" | "--emit-header" | "--rt-prefix" | "--state-type" | "-o" | "--std-store" => verb == "build"
+        "--emit" | "--opt" | "--lto" | "--pgo" | "--emit-header" | "--rt-prefix" | "--state-type" | "--std-store" | "--wit" => verb == "build"
+        "-o" | "--world" => verb == "build" || verb == "wit"
+        "--namespace" => verb == "wit"
         "--timeout" | "--skip-tag" | "--seed" | "--seeds" | "--fuzz" | "--engine" | "--replay" | "--slowest" | "--trials" | "--shrink-probes" => verb == "test"
         "--tag" => verb == "test" || verb == "pkg"
         "--name" => verb == "pkg" || verb == "new"
@@ -66,7 +68,7 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
         "--file" => verb == "map"
         "--pass" | "--to" | "--from" => verb == "rewrite"
         "-k" => verb == "test" || verb == "bench"
-        "--target" => verb == "build" || verb == "run" || verb == "profile"
+        "--target" => verb == "build" || verb == "run" || verb == "profile" || verb == "wit"
         "--samples" | "--warmup-ms" | "--min-ms" | "--twin" => verb == "bench"
         "--save" | "--compare" | "--sums" => verb == "bench" || verb == "profile"
         "--limit" => verb == "profile" || verb == "map"

@@ -221,6 +221,56 @@ test "WIT bindgen generates valid Blood bindings with @wasm_import and linear re
     assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"[method]counter.inc\")")
     assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"[resource-drop]counter\")")
     assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"add\")")
+    assert code.contains("pub fn Counter.new(init: u32) -> Counter")
+    assert code.contains("pub fn Counter.inc(self_res: Counter, by: u32) -> u32")
+    assert code.contains("pub fn Counter.close(move r: Counter)")
+    assert code.contains("pub service Ops")
+    assert code.contains("pub layer OpsLive: Ops")
+    assert code.contains("pub fn ops_add(a: i32, b: i32) -> i32")
+}
+
+test "WIT world bindgen handles transitive use types, imports, exports, cabi_post, and reserved names" {
+    let src = "
+        package demo:app@0.1.0;
+        interface types {
+            record user { id: u64, name: string, tags: list<string>, active: bool }
+            enum role { guest, member, admin }
+            flags perms { read, write, exec }
+            variant status { ok(user), not-found, err(string) }
+        }
+        interface store {
+            use types.{user, status, perms};
+            resource bucket {
+                constructor(name: string);
+                get: func(key: string) -> option<list<u8>>;
+                clone: func() -> bucket;
+            }
+            lookup: func(id: u64, p: perms) -> status;
+        }
+        interface api {
+            use types.{user, role};
+            greet: func(u: user, r: role) -> result<string, string>;
+        }
+        world greeter {
+            import store;
+            export api;
+        }
+    "
+    let res = resolve_wit(src)?
+    let Option.Some(wid) = res.find_world("demo:app/greeter@0.1.0") else { assert false; return }
+    let code = generate_world_bindings(res, wid, "greeter")
+    // Transitive `use types.{...}` must be emitted before `store`/`api`.
+    assert code.contains("pub struct User")
+    assert code.contains("pub enum Role")
+    assert code.contains("pub struct Perms")
+    assert code.contains("pub enum Status")
+    // Reserved method name `clone` must be escaped to `duplicate`.
+    assert code.contains("pub fn Bucket.duplicate(self_res: Bucket) -> Bucket")
+    assert !code.contains("pub fn Bucket.clone(")
+    // Export bridge + `cabi_post_*` cleanup must be emitted calling typed `api_greet`.
+    assert code.contains("@wasm_export(\"demo:app/api@0.1.0#greet\")")
+    assert code.contains("@wasm_export(\"cabi_post_demo:app/api@0.1.0#greet\")")
+    assert code.contains("api_greet(")
 }
 
 test "Bytecode Alliance wit-parser UI test cases parse and resolve cleanly" {

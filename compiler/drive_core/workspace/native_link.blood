@@ -457,7 +457,12 @@ priv fn pkg_parse_where(source: str, diags: Vec<blood.Diag>) -> str {
 }
 
 priv fn pkg_item_symbols(mut out: Vec<str>, mut exports: Vec<str>, tree: blood.Surface, it: blood.SurfaceItem) {
-    if it.extern_binding is Option.Some(sym) { out.push(pkg_binding_symbol(sym.name)) }
+    if it.extern_binding is Option.Some(sym) {
+        // `@wasm_import` names a sandboxed WebAssembly/WIT import, not an unsandboxed native C symbol.
+        if !(blood.ffi_binding(sym.name) is blood.FfiBinding.WasmImport) {
+            out.push(pkg_binding_symbol(sym.name))
+        }
+    }
     // An `@export` const names a header `#define`, never a linked C symbol.
     if it.kind is blood.SurfaceItemKind.Const { return }
     for a in it.attrs {

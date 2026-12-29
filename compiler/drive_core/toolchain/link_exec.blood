@@ -1086,7 +1086,30 @@ priv fn link_objects_staged(
             IoFailed { code, .. } => fail std.os.Errno { code }
             std.NotFound { .. } => fail std.os.Errno { code: std.os.ENOENT }
         }
-        let encoded_opt: Option<Vec<u8>> = if target.spec is compiler.TargetSpec.Wasm32(.WasiP3) {
+        let encoded_opt: Option<Vec<u8>> = if plan.wit_path is Option.Some(wp) {
+            let wit_res = provide { std.sys.SystemFs } {
+                try { blood.wit.resolve_wit_path(wp)? } catch {
+                    blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: message }
+                    std.sys.IoError { path, .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "I/O error reading '${path}'" }
+                    std.Malformed { .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "invalid UTF-8 in '${wp}'" }
+                }
+            }
+            let world_id: u32 = match plan.wit_world {
+                Option.Some(wn) => match wit_res.find_world(wn) {
+                    Option.Some(wid) => wid
+                    Option.None => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "world '${wn}' not found in '${wp}'" }
+                }
+                Option.None => if wit_res.worlds.len() == 1u64 {
+                    0u32
+                } else {
+                    fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "'${wp}' defines ${wit_res.worlds.len()} worlds; pass --world NAME to select one" }
+                }
+            }
+            let comp_bytes = try { blood.wasm.encode_component(core_bytes.view_of(), wit_res, world_id)? } catch {
+                blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+            }
+            Option.Some(comp_bytes)
+        } else if target.spec is compiler.TargetSpec.Wasm32(.WasiP3) {
             if plan.kind is LinkKind.Executable {
                 let comp_bytes = try { blood.wasm.encode_wasi_p3_command_component(core_bytes.view_of())? } catch {
                     blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }

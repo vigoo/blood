@@ -271,6 +271,7 @@ pub fn provide_root_service_cost(origin: blood.NominalOrigin, cost: ServiceCost)
 priv fn provide_cost_sig(env: Env, sig: blood.Sig, path: blood.SlotPath, at: blood.Site) -> u32 fails { blood.Unsupported } {
     match sig.node {
         blood.SigNode.Service { origin, foreign, .. } => {
+            if foreign && provide_wasm_import_only_sig(sig) { return 0u32 }
             let indirect = provide_indirect(env, path, at)?
             let cost = if indirect { ServiceCost.Indirect } else if foreign { ServiceCost.Extern } else { ServiceCost.Blood }
             let root = provide_root_service_cost(origin, cost)
@@ -761,6 +762,18 @@ pub fn provide_indirect_sig(sig: blood.Sig) -> bool {
         blood.SigNode.Service { ops, foreign, .. } => foreign && for op in ops {
             if op.symbol is Option.Some(value) && blood.ffi_binding(value) is blood.FfiBinding.Indirect { break true }
         } else { false }
+        _ => false
+    }
+}
+
+/// Whether every op of a `foreign` service is a sandboxed `@wasm_import` (never native C FFI).
+pub fn provide_wasm_import_only_sig(sig: blood.Sig) -> bool {
+    match sig.node {
+        blood.SigNode.Service { ops, foreign, .. } => foreign && ops.len() > 0u64 && for op in ops {
+            if !(op.symbol is Option.Some(value) && blood.ffi_binding(value) is blood.FfiBinding.WasmImport) {
+                break false
+            }
+        } else { true }
         _ => false
     }
 }

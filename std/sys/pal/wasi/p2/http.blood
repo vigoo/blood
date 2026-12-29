@@ -1,142 +1,17 @@
 /// WASI 0.2.6 (`wasm32-wasip2`) HTTP PAL (`wasi:http/types@0.2.6` + `outgoing-handler@0.2.6`).
 ///
-/// Owns the trusted `@wasm_import` per-interface `extern service`s and `linear struct` resource
-/// handles inside `std`, exposing safe, zero-`Unsafe`, zero-`Ffi` primitives (`std.wasm.http_*`)
-/// to pure-Blood `pkg/http`.
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_http_p2`
+/// (`http_wit.blood`), exposing safe, zero-`Unsafe`, zero-`Ffi`, zero-raw-ABI primitives
+/// (`std.wasm.http_*`) to pure-Blood `pkg/http`.
 namespace std;
 
-@target(os: "wasip2")
-priv shareable extern service WasiP2HttpTypes {
-    @wasm_import("wasi:http/types@0.2.6", "[constructor]fields")
-    fn fields_new() -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]fields.append")
-    fn fields_append(h: u32, k_ptr: u32, k_len: u32, v_ptr: u32, v_len: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[method]fields.entries")
-    fn fields_entries(h: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]fields")
-    fn drop_fields(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[constructor]outgoing-request")
-    fn outgoing_request_new(headers_h: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-request.set-method")
-    fn outgoing_request_set_method(req: u32, disc: u32, ptr: u32, len: u32) -> i32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-request.set-path-with-query")
-    fn outgoing_request_set_path(req: u32, has: u32, ptr: u32, len: u32) -> i32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-request.set-scheme")
-    fn outgoing_request_set_scheme(req: u32, has: u32, disc: u32, ptr: u32, len: u32) -> i32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-request.set-authority")
-    fn outgoing_request_set_authority(req: u32, has: u32, ptr: u32, len: u32) -> i32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-request.body")
-    fn outgoing_request_body(req: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]outgoing-request")
-    fn drop_outgoing_request(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-body.write")
-    fn outgoing_body_write(body: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[static]outgoing-body.finish")
-    fn outgoing_body_finish(body: u32, has_trailers: u32, trailers_h: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]outgoing-body")
-    fn drop_outgoing_body(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[method]future-incoming-response.subscribe")
-    fn future_resp_subscribe(f: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]future-incoming-response.get")
-    fn future_resp_get(f: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]future-incoming-response")
-    fn drop_future_resp(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-response.status")
-    fn incoming_resp_status(r: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-response.headers")
-    fn incoming_resp_headers(r: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-response.consume")
-    fn incoming_resp_consume(r: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]incoming-response")
-    fn drop_incoming_resp(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-body.stream")
-    fn incoming_body_stream(b: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]incoming-body")
-    fn drop_incoming_body(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-request.method")
-    fn incoming_req_method(r: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-request.path-with-query")
-    fn incoming_req_path(r: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-request.headers")
-    fn incoming_req_headers(r: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]incoming-request.consume")
-    fn incoming_req_consume(r: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]incoming-request")
-    fn drop_incoming_req(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[constructor]outgoing-response")
-    fn outgoing_resp_new(headers_h: u32) -> u32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-response.set-status-code")
-    fn outgoing_resp_set_status(r: u32, code: u32) -> i32;
-    @wasm_import("wasi:http/types@0.2.6", "[method]outgoing-response.body")
-    fn outgoing_resp_body(r: u32, retptr: u32);
-    @wasm_import("wasi:http/types@0.2.6", "[resource-drop]outgoing-response")
-    fn drop_outgoing_resp(h: u32);
-
-    @wasm_import("wasi:http/types@0.2.6", "[static]response-outparam.set")
-    fn response_outparam_set(
-        param: u32,
-        res_disc: u32,
-        v0: u32, v1: u32, v2: u64, v3: u32, v4: u32, v5: u32, v6: u32,
-    );
-}
-
-@target(os: "wasip2")
-priv shareable extern service WasiP2HttpOutgoing {
-    @wasm_import("wasi:http/outgoing-handler@0.2.6", "handle")
-    fn handle(req: u32, has_opts: u32, opts: u32, retptr: u32);
-}
-
-priv linear struct WasiHttpFields { priv h: u32 }
-priv fn WasiHttpFields.wrap(h: u32) -> WasiHttpFields { WasiHttpFields { h } }
-priv fn WasiHttpFields.into_raw(move f: WasiHttpFields) -> u32 { let WasiHttpFields { h } = move f; h }
-priv fn WasiHttpFields.close(move f: WasiHttpFields) {
-    let WasiHttpFields { h } = move f
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_fields(h) }
-}
-
-priv linear struct WasiHttpOutgoingReq { priv h: u32 }
-priv fn WasiHttpOutgoingReq.wrap(h: u32) -> WasiHttpOutgoingReq { WasiHttpOutgoingReq { h } }
-priv fn WasiHttpOutgoingReq.into_raw(move r: WasiHttpOutgoingReq) -> u32 { let WasiHttpOutgoingReq { h } = move r; h }
-priv fn WasiHttpOutgoingReq.close(move r: WasiHttpOutgoingReq) {
-    let WasiHttpOutgoingReq { h } = move r
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_outgoing_request(h) }
-}
-
-priv linear struct WasiHttpFutureResp { priv h: u32 }
-priv fn WasiHttpFutureResp.wrap(h: u32) -> WasiHttpFutureResp { WasiHttpFutureResp { h } }
-priv fn WasiHttpFutureResp.close(move f: WasiHttpFutureResp) {
-    let WasiHttpFutureResp { h } = move f
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_future_resp(h) }
-}
-
-priv linear struct WasiHttpIncomingResp { priv h: u32 }
-priv fn WasiHttpIncomingResp.wrap(h: u32) -> WasiHttpIncomingResp { WasiHttpIncomingResp { h } }
-priv fn WasiHttpIncomingResp.close(move r: WasiHttpIncomingResp) {
-    let WasiHttpIncomingResp { h } = move r
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_incoming_resp(h) }
-}
-
-priv linear struct WasiHttpIncomingBody { priv h: u32 }
-priv fn WasiHttpIncomingBody.wrap(h: u32) -> WasiHttpIncomingBody { WasiHttpIncomingBody { h } }
-priv fn WasiHttpIncomingBody.close(move b: WasiHttpIncomingBody) {
-    let WasiHttpIncomingBody { h } = move b
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_incoming_body(h) }
-}
-
-/// Raw WASI HTTP header entry `(name, value_bytes)`.
+/// One HTTP header key-value pair passed across `std.wasm.http_*`.
 pub struct std.wasm.WasiHttpHeader {
     pub name: str,
     pub value: Vec<u8>,
 }
 
-/// Opened WASI HTTP outgoing response head + raw `(body_h, stream_h)` handles.
+/// Opened outgoing HTTP response head + open body/stream handles.
 pub struct std.wasm.WasiHttpOpened {
     pub status: u16,
     pub headers: Vec<std.wasm.WasiHttpHeader>,
@@ -144,7 +19,7 @@ pub struct std.wasm.WasiHttpOpened {
     pub stream_h: u32,
 }
 
-/// Lifted WASI HTTP incoming request.
+/// Lifted incoming HTTP request for `wasi:http/proxy@0.2.6` (`incoming-handler#handle`).
 pub struct std.wasm.WasiHttpIncomingReq {
     pub method_disc: u8,
     pub path: str,
@@ -152,45 +27,81 @@ pub struct std.wasm.WasiHttpIncomingReq {
     pub body: Vec<u8>,
 }
 
-priv fn build_wasi_http_fields(headers: [std.wasm.WasiHttpHeader]) -> WasiHttpFields {
-    let fh = provide { WasiP2HttpTypes } { WasiP2HttpTypes.fields_new() }
-    let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
-    defer ret.free()
-    for entry in headers {
-        let kb = std.wasm.cabi.lower_str(entry.name)
-        let vb = std.wasm.cabi.lower_bytes(entry.value[..])
-        provide { WasiP2HttpTypes } {
-            WasiP2HttpTypes.fields_append(fh, kb.ptr32(), entry.name.len().to_u32(), vb.ptr32(), entry.value.len().to_u32(), ret.ptr32())
-        }
-        kb.free()
-        vb.free()
+priv fn wit_method_from_disc(disc: u32) -> std.wasi_p2.Method {
+    match disc {
+        0u32 => std.wasi_p2.Method.Get
+        1u32 => std.wasi_p2.Method.Head
+        2u32 => std.wasi_p2.Method.Post
+        3u32 => std.wasi_p2.Method.Put
+        4u32 => std.wasi_p2.Method.Delete
+        5u32 => std.wasi_p2.Method.Connect
+        6u32 => std.wasi_p2.Method.Options
+        7u32 => std.wasi_p2.Method.Trace
+        8u32 => std.wasi_p2.Method.Patch
+        _ => std.wasi_p2.Method.Get
     }
-    WasiHttpFields.wrap(fh)
 }
 
-priv fn lift_wasi_http_fields(fh: u32) -> Vec<std.wasm.WasiHttpHeader> {
-    let out: Vec<std.wasm.WasiHttpHeader> = []
-    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer ret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.fields_entries(fh, ret.ptr32()) }
-    let ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
-    let len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
-    let elem_bytes = len.to_u64() * 16u64
-    let sl = std.wasm.cabi.Slice.from_raw32(ptr, elem_bytes.to_u32())
-    for i in 0..len.to_u64() {
-        let base = i * 16u64
-        let kp = (try sl.read_u32_le(base)).ok() ?? 0u32
-        let kl = (try sl.read_u32_le(base + 4u64)).ok() ?? 0u32
-        let vp = (try sl.read_u32_le(base + 8u64)).ok() ?? 0u32
-        let vl = (try sl.read_u32_le(base + 12u64)).ok() ?? 0u32
-        let name = (try std.wasm.cabi.lift_str(kp, kl)).ok() ?? ""
-        let value = std.wasm.cabi.lift_bytes(vp, vl)
-        std.wasm.cabi.free_raw32(kp, kl)
-        std.wasm.cabi.free_raw32(vp, vl)
-        out.push(std.wasm.WasiHttpHeader { name, value })
+priv fn wit_method_to_disc(m: std.wasi_p2.Method) -> u8 {
+    match m {
+        std.wasi_p2.Method.Get => 0u8
+        std.wasi_p2.Method.Head => 1u8
+        std.wasi_p2.Method.Post => 2u8
+        std.wasi_p2.Method.Put => 3u8
+        std.wasi_p2.Method.Delete => 4u8
+        std.wasi_p2.Method.Connect => 5u8
+        std.wasi_p2.Method.Options => 6u8
+        std.wasi_p2.Method.Trace => 7u8
+        std.wasi_p2.Method.Patch => 8u8
+        std.wasi_p2.Method.Other { .. } => 9u8
     }
-    std.wasm.cabi.free_raw32(ptr, elem_bytes.to_u32())
+}
+
+priv fn wit_scheme_from_disc(disc: u32) -> std.wasi_p2.Scheme {
+    match disc {
+        1u32 => std.wasi_p2.Scheme.HTTPS
+        _ => std.wasi_p2.Scheme.HTTP
+    }
+}
+
+priv fn build_wasi_http_fields(headers: [std.wasm.WasiHttpHeader]) -> std.wasi_p2.Fields {
+    let f = std.wasi_p2.Fields.new()
+    for entry in headers {
+        let _ = std.wasi_p2.Fields.append(f, entry.name, entry.value)
+    }
+    move f
+}
+
+priv fn lift_wasi_http_fields(f: std.wasi_p2.Fields) -> Vec<std.wasm.WasiHttpHeader> {
+    let entries = std.wasi_p2.Fields.entries(f)
+    let out: Vec<std.wasm.WasiHttpHeader> = Vec.with_capacity(entries.len())
+    for (name, value) in entries {
+        out.push(std.wasm.WasiHttpHeader { name: name.clone(), value: value.clone() })
+    }
     out
+}
+
+priv fn close_stream_error(move se: std.wasi_p2.StreamError) {
+    match move se {
+        std.wasi_p2.StreamError.LastOperationFailed { value } => value.close()
+        std.wasi_p2.StreamError.Closed => ()
+    }
+}
+
+priv fn write_all_http_stream(ost: std.wasi_p2.OutputStream, body: [u8]) {
+    let off: u64 = 0u64
+    while off < body.len() {
+        let end = if off + 4096u64 < body.len() { off + 4096u64 } else { body.len() }
+        let chunk: Vec<u8> = Vec.with_capacity(end - off)
+        for i in off..end { chunk.push(body[i]) }
+        match std.wasi_p2.OutputStream.blocking_write_and_flush(ost, chunk) {
+            Result.Ok(_) => { off = end }
+            Result.Err(se) => {
+                close_stream_error(move se)
+                break
+            }
+        }
+    }
 }
 
 /// Send an outgoing HTTP/HTTPS request via `wasi:http/outgoing-handler@0.2.6#handle` and return
@@ -205,154 +116,126 @@ pub fn std.wasm.http_open(
 ) -> std.wasm.WasiHttpOpened fails { std.os.Errno } {
     if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
     let fh = build_wasi_http_fields(headers)
-    let req = WasiHttpOutgoingReq.wrap(provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_new(fh.into_raw()) })
-    let m_err = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_set_method(req.h, method_disc, 0u32, 0u32) }
-    let s_err = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_set_scheme(req.h, 1u32, scheme_disc, 0u32, 0u32) }
-    let ablk = std.wasm.cabi.lower_str(authority)
-    let a_err = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_set_authority(req.h, 1u32, ablk.ptr32(), authority.len().to_u32()) }
-    ablk.free()
-    let pblk = std.wasm.cabi.lower_str(target)
-    let p_err = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_set_path(req.h, 1u32, pblk.ptr32(), target.len().to_u32()) }
-    pblk.free()
-    if m_err != 0i32 || s_err != 0i32 || a_err != 0i32 || p_err != 0i32 {
+    let req = std.wasi_p2.OutgoingRequest.new(move fh)
+    let m_ok = std.wasi_p2.OutgoingRequest.set_method(req, wit_method_from_disc(method_disc)) is Result.Ok(_)
+    let s_ok = std.wasi_p2.OutgoingRequest.set_scheme(req, Option.Some(wit_scheme_from_disc(scheme_disc))) is Result.Ok(_)
+    let a_ok = std.wasi_p2.OutgoingRequest.set_authority(req, Option.Some(authority.clone())) is Result.Ok(_)
+    let p_ok = std.wasi_p2.OutgoingRequest.set_path_with_query(req, Option.Some(target.clone())) is Result.Ok(_)
+    if !m_ok || !s_ok || !a_ok || !p_ok {
         req.close()
         fail std.os.Errno { code: std.os.EINVAL }
     }
 
     if body.len() > 0u64 {
-        let bret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-        defer bret.free()
-        provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_request_body(req.h, bret.ptr32()) }
-        if ((try bret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-            let obody_h = (try bret.slice().read_u32_le(4u64)).ok() ?? 0u32
-            let wret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-            defer wret.free()
-            provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_body_write(obody_h, wret.ptr32()) }
-            if ((try wret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-                let ost = WasiP2OutputStream.wrap((try wret.slice().read_u32_le(4u64)).ok() ?? 0u32)
-                let written: u64 = 0u64
-                let _ = (try wasi_p2_output_stream_write_all(ost.raw(), body, mut written)).ok()
+        if std.wasi_p2.OutgoingRequest.body(req) is Result.Ok(obody) {
+            if std.wasi_p2.OutgoingBody.write(obody) is Result.Ok(ost) {
+                write_all_http_stream(ost, body)
                 ost.close()
             }
-            let fret = std.wasm.cabi.Block.alloc_zeroed(64u64, 8u64)
-            defer fret.free()
-            provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_body_finish(obody_h, 0u32, 0u32, fret.ptr32()) }
+            let _ = std.wasi_p2.OutgoingBody.finish(move obody, Option.None)
         }
     }
 
-    let hret = std.wasm.cabi.Block.alloc_zeroed(64u64, 8u64)
-    defer hret.free()
-    provide { WasiP2HttpOutgoing } { WasiP2HttpOutgoing.handle(req.into_raw(), 0u32, 0u32, hret.ptr32()) }
-    if wasi_p2_r_u8(hret.slice(), 0u64)? != 0u8 { fail std.os.Errno { code: std.os.EIO } }
-    let fut = WasiHttpFutureResp.wrap(wasi_p2_r_u32(hret.slice(), 8u64)?)
+    let fut = match std.wasi_p2.outgoing_handler_handle(move req, Option.None) {
+        Result.Ok(f) => move f
+        Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+    }
     defer fut.close()
 
-    let gret = std.wasm.cabi.Block.alloc_zeroed(64u64, 8u64)
-    defer gret.free()
-    let resp_h: u32 = 0u32
-    loop {
-        provide { WasiP2HttpTypes } { WasiP2HttpTypes.future_resp_get(fut.h, gret.ptr32()) }
-        if wasi_p2_r_u8(gret.slice(), 0u64)? == 0u8 {
-            let p = WasiP2Pollable.wrap(provide { WasiP2HttpTypes } { WasiP2HttpTypes.future_resp_subscribe(fut.h) })
-            defer p.close()
-            p.block()
-            continue
+    let resp = loop {
+        match std.wasi_p2.FutureIncomingResponse.get(fut) {
+            Option.None => {
+                let p = std.wasi_p2.FutureIncomingResponse.subscribe(fut)
+                std.wasi_p2.Pollable.block(p)
+                p.close()
+                continue
+            }
+            Option.Some(outer) => match move outer {
+                Result.Ok(inner) => match move inner {
+                    Result.Ok(r) => break move r
+                    Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+                }
+                Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+            }
         }
-        if wasi_p2_r_u8(gret.slice(), 8u64)? != 0u8 || wasi_p2_r_u8(gret.slice(), 16u64)? != 0u8 {
-            fail std.os.Errno { code: std.os.EIO }
-        }
-        resp_h = wasi_p2_r_u32(gret.slice(), 24u64)?
-        break
     }
-    let resp = WasiHttpIncomingResp.wrap(resp_h)
     defer resp.close()
-    let status = (provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_resp_status(resp.h) }).to_u16()
-    let rfh = WasiHttpFields.wrap(provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_resp_headers(resp.h) })
-    let rheaders = lift_wasi_http_fields(rfh.h)
+
+    let status = std.wasi_p2.IncomingResponse.status(resp)
+    let rfh = std.wasi_p2.IncomingResponse.headers(resp)
+    let rheaders = lift_wasi_http_fields(rfh)
     rfh.close()
 
-    let cret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer cret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_resp_consume(resp.h, cret.ptr32()) }
-    if wasi_p2_r_u8(cret.slice(), 0u64)? != 0u8 { fail std.os.Errno { code: std.os.EIO } }
-    let body_h = wasi_p2_r_u32(cret.slice(), 4u64)?
-
-    let sret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer sret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_body_stream(body_h, sret.ptr32()) }
-    if wasi_p2_r_u8(sret.slice(), 0u64)? != 0u8 {
-        let ib = WasiHttpIncomingBody.wrap(body_h); ib.close()
-        fail std.os.Errno { code: std.os.EIO }
+    let ibody = match std.wasi_p2.IncomingResponse.consume(resp) {
+        Result.Ok(b) => move b
+        Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
     }
-    let stream_h = wasi_p2_r_u32(sret.slice(), 4u64)?
-    std.wasm.WasiHttpOpened { status, headers: rheaders, body_h, stream_h }
+    let ist = match std.wasi_p2.IncomingBody.stream(ibody) {
+        Result.Ok(s) => move s
+        Result.Err(_) => {
+            ibody.close()
+            fail std.os.Errno { code: std.os.EIO }
+        }
+    }
+    std.wasm.WasiHttpOpened {
+        status,
+        headers: rheaders,
+        body_h: std.wasi_p2.IncomingBody.into_raw_handle(move ibody),
+        stream_h: std.wasi_p2.InputStream.into_raw_handle(move ist),
+    }
 }
 
 /// Read up to `max_bytes` from an open WASI HTTP response body stream; returns `(chunk, done)`.
 pub fn std.wasm.http_read_chunk(stream_h: u32, max_bytes: u64) -> (Vec<u8>, bool) {
-    let into = std.bytes.Bytes.new()
-    match (try wasi_p2_input_stream_read(stream_h, max_bytes, mut into)) {
-        .Ok(n) => {
-            if n == 0u64 { ([], true) }
-            else {
-                let v: Vec<u8> = []
-                for b in into.view_of() { v.push(b) }
-                (v, false)
-            }
+    let s = std.wasi_p2.InputStream.from_raw_handle(stream_h)
+    let res: (Vec<u8>, bool) = match std.wasi_p2.InputStream.blocking_read(s, max_bytes) {
+        Result.Ok(bytes) => if bytes.len() == 0u64 { (Vec.new(), true) } else { (bytes, false) }
+        Result.Err(se) => {
+            close_stream_error(move se)
+            (Vec.new(), true)
         }
-        .Err(_) => ([], true)
     }
+    let _ = std.wasi_p2.InputStream.into_raw_handle(move s)
+    res
 }
 
 /// Close and drop an open WASI HTTP response body + stream.
 pub fn std.wasm.http_close_body(body_h: u32, stream_h: u32) {
-    let s = WasiP2InputStream.wrap(stream_h); s.close()
-    let b = WasiHttpIncomingBody.wrap(body_h); b.close()
+    let s = std.wasi_p2.InputStream.from_raw_handle(stream_h)
+    s.close()
+    let b = std.wasi_p2.IncomingBody.from_raw_handle(body_h)
+    b.close()
 }
 
 /// Lift a WASI 0.2.6 `incoming-request` handle into method, path, headers, and body, dropping `req_h`.
 pub fn std.wasm.http_lift_incoming(req_h: u32) -> std.wasm.WasiHttpIncomingReq {
-    let mret = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
-    defer mret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_req_method(req_h, mret.ptr32()) }
-    let method_disc = (try mret.slice().read_u8(0u64)).ok() ?? 0u8
-
-    let pret = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
-    defer pret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_req_path(req_h, pret.ptr32()) }
-    let path: str = if ((try pret.slice().read_u8(0u64)).ok() ?? 0u8) != 0u8 {
-        let pp = (try pret.slice().read_u32_le(4u64)).ok() ?? 0u32
-        let pl = (try pret.slice().read_u32_le(8u64)).ok() ?? 0u32
-        let s = (try std.wasm.cabi.lift_str(pp, pl)).ok() ?? "/"
-        std.wasm.cabi.free_raw32(pp, pl)
-        s
-    } else { "/" }
-
-    let rfh = WasiHttpFields.wrap(provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_req_headers(req_h) })
-    let headers = lift_wasi_http_fields(rfh.h)
+    let req = std.wasi_p2.IncomingRequest.from_raw_handle(req_h)
+    defer req.close()
+    let method_disc = wit_method_to_disc(std.wasi_p2.IncomingRequest.method(req))
+    let path = std.wasi_p2.IncomingRequest.path_with_query(req) ?? "/"
+    let rfh = std.wasi_p2.IncomingRequest.headers(req)
+    let headers = lift_wasi_http_fields(rfh)
     rfh.close()
 
     let body: Vec<u8> = []
-    let cret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer cret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_req_consume(req_h, cret.ptr32()) }
-    if ((try cret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-        let ib = WasiHttpIncomingBody.wrap((try cret.slice().read_u32_le(4u64)).ok() ?? 0u32)
+    if std.wasi_p2.IncomingRequest.consume(req) is Result.Ok(ib) {
         defer ib.close()
-        let sret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-        defer sret.free()
-        provide { WasiP2HttpTypes } { WasiP2HttpTypes.incoming_body_stream(ib.h, sret.ptr32()) }
-        if ((try sret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-            let ist = WasiP2InputStream.wrap((try sret.slice().read_u32_le(4u64)).ok() ?? 0u32)
+        if std.wasi_p2.IncomingBody.stream(ib) is Result.Ok(ist) {
             defer ist.close()
             loop {
-                let (chunk, done) = std.wasm.http_read_chunk(ist.raw(), 16384u64)
-                for b in chunk { body.push(b) }
-                if done { break }
+                match std.wasi_p2.InputStream.blocking_read(ist, 16384u64) {
+                    Result.Ok(chunk) => {
+                        if chunk.len() == 0u64 { break }
+                        for b in chunk { body.push(b) }
+                    }
+                    Result.Err(se) => {
+                        close_stream_error(move se)
+                        break
+                    }
+                }
             }
         }
     }
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.drop_incoming_req(req_h) }
     std.wasm.WasiHttpIncomingReq { method_disc, path, headers, body }
 }
 
@@ -364,33 +247,22 @@ pub fn std.wasm.http_send_outgoing_response(
     body: [u8],
 ) {
     let ofh = build_wasi_http_fields(headers)
-    let oresp_h = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_resp_new(ofh.into_raw()) }
-    let _ = provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_resp_set_status(oresp_h, status.to_u32()) }
-    let obret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-    defer obret.free()
-    provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_resp_body(oresp_h, obret.ptr32()) }
-    let obody_h = if ((try obret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-        (try obret.slice().read_u32_le(4u64)).ok() ?? 0u32
-    } else { 0u32 }
-
-    provide { WasiP2HttpTypes } {
-        WasiP2HttpTypes.response_outparam_set(response_out_h, 0u32, oresp_h, 0u32, 0u64, 0u32, 0u32, 0u32, 0u32)
+    let oresp = std.wasi_p2.OutgoingResponse.new(move ofh)
+    let _ = std.wasi_p2.OutgoingResponse.set_status_code(oresp, status)
+    let obody_opt: Option<std.wasi_p2.OutgoingBody> = match std.wasi_p2.OutgoingResponse.body(oresp) {
+        Result.Ok(b) => Option.Some(move b)
+        Result.Err(_) => Option.None
     }
+    let outparam = std.wasi_p2.ResponseOutparam.from_raw_handle(response_out_h)
+    std.wasi_p2.ResponseOutparam.set(move outparam, Result.Ok(move oresp))
 
-    if obody_h != 0u32 {
+    if move obody_opt is Option.Some(obody) {
         if body.len() > 0u64 {
-            let wret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
-            defer wret.free()
-            provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_body_write(obody_h, wret.ptr32()) }
-            if ((try wret.slice().read_u8(0u64)).ok() ?? 1u8) == 0u8 {
-                let ost = WasiP2OutputStream.wrap((try wret.slice().read_u32_le(4u64)).ok() ?? 0u32)
-                let written: u64 = 0u64
-                let _ = (try wasi_p2_output_stream_write_all(ost.raw(), body, mut written)).ok()
+            if std.wasi_p2.OutgoingBody.write(obody) is Result.Ok(ost) {
+                write_all_http_stream(ost, body)
                 ost.close()
             }
         }
-        let fret = std.wasm.cabi.Block.alloc_zeroed(64u64, 8u64)
-        defer fret.free()
-        provide { WasiP2HttpTypes } { WasiP2HttpTypes.outgoing_body_finish(obody_h, 0u32, 0u32, fret.ptr32()) }
+        let _ = std.wasi_p2.OutgoingBody.finish(move obody, Option.None)
     }
 }

@@ -133,6 +133,9 @@ priv fn exec_self_opening(
             let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_exec(args) }
             render_command_output("toolchain", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
         }
+        Command.Wit { args, world, namespace_name, out, target } => {
+            exec_wit(args, world, namespace_name, out, target, inv.format)
+        }
         Command.Update { check, offline } => {
             let (text, code) = provide { std.os.Libc } { blood.drive_core.toolchain_update_exec(check, offline) }
             render_command_output("update", text, code, cli_exit_is_non_error(inv.cmd, code), inv.format)
