@@ -24,6 +24,7 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         TargetSpecCase { target: WINDOWS_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Windows, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Windows, obj_format: compiler.ObjFormat.Coff, env: compiler.ParsedEnv.Msvc, short: "windows-arm64", triple: "aarch64-pc-windows-msvc" },
         TargetSpecCase { target: WASM32_UNKNOWN, llvm_target: compiler.LlvmTarget.Wasm32Unknown, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Unknown, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-unknown", triple: "wasm32-unknown-unknown" },
         TargetSpecCase { target: WASM32_WASI, llvm_target: compiler.LlvmTarget.Wasm32Wasi, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Wasi, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-wasi", triple: "wasm32-wasip1" },
+        TargetSpecCase { target: WASM32_WASIP2, llvm_target: compiler.LlvmTarget.Wasm32WasiP2, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Wasi, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-wasip2", triple: "wasm32-wasip2" },
         TargetSpecCase {
             target: IOS_ARM64, llvm_target: .Aarch64Ios,
             arch: .Aarch64, os: .Ios,
@@ -235,12 +236,19 @@ test "projects Linux, macOS, Windows and WebAssembly x64 and arm64 targets from 
         assert t.env() == compiler.ParsedEnv.Wasm && t.profile().ptr_width == compiler.PtrWidth.B32
         assert t.profile().exe_ext() == ".wasm" && t.triple() == "wasm32-unknown-unknown"
     }
-    for spell in ["wasm32-wasi", "wasi", "wasip1", "wasm32-wasip1", "wasm32-wasip2", "wasm32-unknown-wasi"] {
+    for spell in ["wasm32-wasi", "wasi", "wasip1", "wasm32-wasip1", "wasm32-unknown-wasi"] {
         let t = Target.parse(spell)?
         assert t == WASM32_WASI
         assert t.arch() == compiler.TargetArch.Wasm32 && t.os() == compiler.TargetOsKind.Wasi
         assert t.obj_format() == compiler.ObjFormat.Wasm && t.env() == compiler.ParsedEnv.Wasm
         assert t.profile().ptr_width == compiler.PtrWidth.B32 && t.triple() == "wasm32-wasip1"
+    }
+    for spell in ["wasip2", "wasm32-wasip2", "wasm32-unknown-wasip2"] {
+        let t = Target.parse(spell)?
+        assert t == WASM32_WASIP2
+        assert t.arch() == compiler.TargetArch.Wasm32 && t.os() == compiler.TargetOsKind.Wasi
+        assert t.obj_format() == compiler.ObjFormat.Wasm && t.env() == compiler.ParsedEnv.Wasm
+        assert t.profile().ptr_width == compiler.PtrWidth.B32 && t.triple() == "wasm32-wasip2"
     }
 }
 
@@ -316,7 +324,7 @@ test "parse takes LLVM triples with any vendor spelling, version suffix and unve
     assert Target.parse("wasm32-unknown-unknown")? == WASM32_UNKNOWN
     assert Target.parse("wasm32-wasi")? == WASM32_WASI
     assert Target.parse("wasm32-wasip1")? == WASM32_WASI
-    assert Target.parse("wasm32-wasip2")? == WASM32_WASI
+    assert Target.parse("wasm32-wasip2")? == WASM32_WASIP2
     assert Target.parse("wasm32-unknown-wasi")? == WASM32_WASI
 }
 
@@ -363,17 +371,17 @@ test "parse takes Linux distribution vendor triples from clang -dumpmachine and 
     }
 }
 
-/// The three bare WebAssembly spellings name the same two targets their triples do, and the
-/// canonical triple of WASI is the one every sysroot serves (`wasm32-wasip1`); the newer
-/// `wasm32-wasip2` spelling still parses, to that same target.
-test "parse takes the bare wasm32, wasi and wasip1 spellings" {
+/// The bare WebAssembly spellings name the same targets their triples do: `wasm32` -> freestanding,
+/// `wasi`/`wasip1` -> `wasm32-wasip1`, and `wasip2`/`wasm32-wasip2` -> `wasm32-wasip2`.
+test "parse takes the bare wasm32, wasi, wasip1 and wasip2 spellings" {
     assert Target.parse("wasm32")? == WASM32_UNKNOWN
     assert Target.parse("wasi")? == WASM32_WASI
     assert Target.parse("wasip1")? == WASM32_WASI
+    assert Target.parse("wasip2")? == WASM32_WASIP2
     assert Target.parse(" wasm32 ")? == WASM32_UNKNOWN
     assert WASM32_WASI.triple() == "wasm32-wasip1"
-    assert Target.parse("wasm32-wasip2")? == WASM32_WASI
-    assert Target.parse("wasm32-wasip2")?.triple() == "wasm32-wasip1"
+    assert Target.parse("wasm32-wasip2")? == WASM32_WASIP2
+    assert Target.parse("wasm32-wasip2")?.triple() == "wasm32-wasip2"
 }
 
 test "parse trims surrounding whitespace around a name or triple" {
@@ -469,7 +477,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all twenty-one canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -481,7 +489,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 20
+    assert all.len() == 21
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -500,7 +508,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
             assert !target_test_same(target_test_packed(ti), target_test_packed(tj))
         }
     }
-    assert target_test_same(target_test_packed(WASM32_WASI), target_test_packed(Target.parse("wasm32-wasip2")?))
+    assert target_test_same(target_test_packed(WASM32_WASIP2), target_test_packed(Target.parse("wasm32-wasip2")?))
     assert target_test_same(target_test_packed(LINUX_X64_MUSL), target_test_packed(Target.parse("x86_64-linux-musl")?))
     assert target_test_same(target_test_packed(LINUX_ARM64_MUSL), target_test_packed(Target.parse("arm64-unknown-linux-musl")?))
     assert target_test_unpacked(target_test_packed(MACCATALYST_ARM64))? == MACCATALYST_ARM64

@@ -6,36 +6,33 @@
 namespace std;
 
 pub fn std.rt.wasi_arg_at(index: u64) -> Option<str> {
-    match std.os.wasm_env() {
-        .WasiP1 => {
-            let args = std.rt.wasi_p1_args()
-            if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
-            .Some(std.text.from_utf8_lossy(args[index + 1u64].view_of()))
-        }
-        _ => .None,
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        _ => return .None,
     }
+    if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
+    .Some(std.text.from_utf8_lossy(args[index + 1u64].view_of()))
 }
 
 pub fn std.rt.wasi_arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
-    match std.os.wasm_env() {
-        .WasiP1 => {
-            let args = std.rt.wasi_p1_args()
-            if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
-            .Some(args[index + 1u64].clone())
-        }
-        _ => .None,
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        _ => return .None,
     }
+    if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
+    .Some(args[index + 1u64].clone())
 }
 
 pub fn std.rt.wasi_arg0_bytes() -> Option<std.bytes.Bytes> {
-    match std.os.wasm_env() {
-        .WasiP1 => {
-            let args = std.rt.wasi_p1_args()
-            if args.len() == 0u64 { return .None }
-            .Some(args[0u64].clone())
-        }
-        _ => .None,
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        _ => return .None,
     }
+    if args.len() == 0u64 { return .None }
+    .Some(args[0u64].clone())
 }
 
 pub fn std.rt.wasi_env_var(name: str) -> Option<str> {
@@ -46,6 +43,7 @@ pub fn std.rt.wasi_env_var(name: str) -> Option<str> {
 pub fn std.rt.wasi_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_env_var_bytes(name)
+        .WasiP2 => std.rt.wasi_p2_env_var_bytes(name)
         _ => .None,
     }
 }
@@ -53,6 +51,7 @@ pub fn std.rt.wasi_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
 pub fn std.rt.wasi_env_vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_environ()
+        .WasiP2 => std.rt.wasi_p2_environ()
         _ => [],
     }
 }
@@ -72,6 +71,11 @@ priv fn wasi_stdio_write(fd: i32, label: str, bytes: [u8], mut written: u64) fai
                 std.os.Errno { code } => fail std.sys.io_of(code, label),
             }
         }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_stdio_write(fd, bytes, mut written)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, label),
+            }
+        }
         _ => fail std.sys.io_of(std.os.ENOSYS, label),
     }
 }
@@ -88,6 +92,11 @@ priv fn wasi_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std
             if n > 0u64 { into.push_bytes(buf[0..n]) }
             n
         }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_stdio_read(want, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        }
         _ => fail std.sys.io_of(std.os.ENOSYS, "<stdin>"),
     }
 }
@@ -95,6 +104,7 @@ priv fn wasi_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std
 priv fn wasi_stdio_is_tty(fd: i32) -> bool {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_fd_is_tty(fd)
+        .WasiP2 => std.rt.wasi_p2_is_tty(fd)
         _ => false,
     }
 }

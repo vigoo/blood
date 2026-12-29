@@ -223,6 +223,29 @@ pub fn wasm_import_llvm_sym(mod_name: str, imp_name: str) -> str {
     out
 }
 
+/// Collision-free, bijective LLVM IR symbol name for `@wasm_export(wname)`.
+pub fn wasm_export_llvm_sym(wname: str) -> str {
+    let out: str = "__bwe_"
+    wasm_import_encode_part(mut out, wname)
+    out
+}
+
+/// Internal LLVM IR symbol for an export (`__bwe_<enc>` for `@wasm_export`, verbatim `stored` for `@export`).
+pub fn wasm_export_llvm_sym_for(stored: str) -> str from {} {
+    match blood.wasm_export_strip(stored) {
+        Option.Some(wname) => wasm_export_llvm_sym(wname)
+        Option.None => stored.clone()
+    }
+}
+
+/// Escaped `"wasm-export-name"` attribute value for an export (`ir_escape_attr_str(wname)` for `@wasm_export`).
+pub fn wasm_export_attr_name(stored: str) -> str from {} {
+    match blood.wasm_export_strip(stored) {
+        Option.Some(wname) => ir_escape_attr_str(wname)
+        Option.None => stored.clone()
+    }
+}
+
 /// Escape non-printable, non-ASCII, `\`, and `"` bytes inside an LLVM IR quoted string attribute.
 priv fn ir_escape_attr_str(s: str) -> str {
     let hex: str = "0123456789ABCDEF"

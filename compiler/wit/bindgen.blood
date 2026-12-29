@@ -1,0 +1,238 @@
+/// Blood binding generator from resolved WIT 0.2 (`WitResolve`).
+///
+/// Emits idiomatic, zero-`std.Unsafe` Blood bindings:
+/// - `record` -> `pub struct`, `variant` -> `pub enum`, `enum` -> `@derive(std.Eq, Copy) pub enum`
+/// - `flags` -> `@derive(std.Eq, Copy) pub struct` with bit constants & bitwise helpers
+/// - `resource` -> `pub linear struct` with `close(move self)` calling `@wasm_import("[resource-drop]...")`
+/// - Imported interfaces -> Blood `extern service` (raw `@wasm_import`) + idiomatic `service` + `Live` layer
+/// - Exported functions -> `@wasm_export("<iface>#<func>")` wrappers using `std.wasm.cabi`.
+namespace blood.wit;
+
+/// Convert kebab-case WIT identifier (`input-stream`) to snake_case Blood identifier (`input_stream`),
+/// escaping Blood keywords with `r#` when needed.
+priv fn wit_to_snake(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' { out.push("_") } else { out.push(name[i..(i + 1u64)]) }
+    }
+    if is_blood_kw(out) { "r#${out}" } else { out }
+}
+
+/// Convert kebab-case WIT identifier (`input-stream`) to PascalCase Blood type name (`InputStream`).
+priv fn wit_to_pascal(name: str) -> str {
+    let out: str = ""
+    let cap = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '_' {
+            cap = true
+        } else if cap && b >= 'a' && b <= 'z' {
+            let up = b - 32u8
+            let bs: [u8; 1] = [up]
+            out.push(std.text.from_utf8_lossy(bs[..]))
+            cap = false
+        } else {
+            out.push(name[i..(i + 1u64)])
+            cap = false
+        }
+    }
+    out
+}
+
+/// Convert kebab-case WIT flag name (`read-only`) to SCREAMING_SNAKE_CASE (`READ_ONLY`).
+priv fn wit_to_upper(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push("_")
+        } else if b >= 'a' && b <= 'z' {
+            let up = b - 32u8
+            let bs: [u8; 1] = [up]
+            out.push(std.text.from_utf8_lossy(bs[..]))
+        } else {
+            out.push(name[i..(i + 1u64)])
+        }
+    }
+    out
+}
+
+priv fn is_blood_kw(s: str) -> bool {
+    match s {
+        "fn" | "let" | "mut" | "move" | "pub" | "priv" | "struct" | "enum" | "trait" | "impl"
+        | "service" | "layer" | "provide" | "needs" | "fails" | "fail" | "try" | "catch" | "if"
+        | "else" | "match" | "for" | "while" | "loop" | "break" | "continue" | "return" | "in"
+        | "is" | "as" | "type" | "const" | "true" | "false" | "defer" | "linear" | "view"
+        | "extern" | "namespace" | "test" | "requires" | "ensures" | "from" => true
+        _ => false
+    }
+}
+
+priv fn wasm_val_blood_ty(wt: WasmValType) -> str {
+    match wt {
+        WasmValType.I32 => "i32"
+        WasmValType.I64 => "i64"
+        WasmValType.F32 => "f32"
+        WasmValType.F64 => "f64"
+    }
+}
+
+/// Render a resolved WIT type as a Blood type expression.
+priv fn wit_blood_type(res: WitResolve, ty: ResolvedType) -> str {
+    match ty {
+        ResolvedType.Bool => "bool"
+        ResolvedType.U8 => "u8"
+        ResolvedType.U16 => "u16"
+        ResolvedType.U32 => "u32"
+        ResolvedType.U64 => "u64"
+        ResolvedType.S8 => "i8"
+        ResolvedType.S16 => "i16"
+        ResolvedType.S32 => "i32"
+        ResolvedType.S64 => "i64"
+        ResolvedType.F32 => "f32"
+        ResolvedType.F64 => "f64"
+        ResolvedType.Char => "u32"
+        ResolvedType.String => "str"
+        ResolvedType.ErrorContext => "u32"
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            if td.name is Option.Some(n) {
+                return wit_to_pascal(n)
+            }
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => "Vec<${wit_blood_type(res, elem)}>"
+                ResolvedTypeDefKind.Option { elem } => "Option<${wit_blood_type(res, elem)}>"
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ok_s = match ok { Option.Some(t) => wit_blood_type(res, t), Option.None => "()" }
+                    let err_s = match err { Option.Some(t) => wit_blood_type(res, t), Option.None => "()" }
+                    "Result<${ok_s}, ${err_s}>"
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let parts: Vec<str> = [wit_blood_type(res, e) for e in elems]
+                    "(${std.text.join(parts, ", ")})"
+                }
+                ResolvedTypeDefKind.Own { resource } | ResolvedTypeDefKind.Borrow { resource } => {
+                    match res.types[resource.to_u64()].name {
+                        Option.Some(rn) => wit_to_pascal(rn)
+                        Option.None => "u32"
+                    }
+                }
+                ResolvedTypeDefKind.Alias { target } => wit_blood_type(res, target)
+                _ => "u32"
+            }
+        }
+    }
+}
+
+/// Generate Blood bindings for one resolved WIT interface (types + raw `@wasm_import` service).
+priv fn generate_interface_bindings(res: WitResolve, iface_id: u32, blood_ns: str) -> str {
+    let iface = res.interfaces[iface_id.to_u64()]
+    let full = iface.full_name()
+    let out: str = "/// Generated WIT bindings for `${full}`.\nnamespace ${blood_ns};\n\n"
+
+    // Emit named types defined in this interface.
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if !(td.iface == Option.Some(iface_id)) { continue }
+        let Option.Some(raw_name) = td.name else { continue }
+        let bname = wit_to_pascal(raw_name)
+        match td.kind {
+            ResolvedTypeDefKind.Record { fields } => {
+                out.push("pub struct ${bname} {\n")
+                for f in fields {
+                    out.push("    pub ${wit_to_snake(f.name)}: ${wit_blood_type(res, f.ty)},\n")
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Variant { cases } => {
+                out.push("pub enum ${bname} {\n")
+                for c in cases {
+                    let cname = wit_to_pascal(c.name)
+                    match c.ty {
+                        Option.Some(ct) => out.push("    ${cname} { value: ${wit_blood_type(res, ct)} },\n")
+                        Option.None => out.push("    ${cname},\n")
+                    }
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Enum { cases } => {
+                out.push("@derive(std.Eq, Copy)\npub enum ${bname} {\n")
+                for c in cases {
+                    out.push("    ${wit_to_pascal(c)},\n")
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Flags { flags } => {
+                let bits_ty = if flags.len() <= 8u64 { "u8" } else if flags.len() <= 16u64 { "u16" } else { "u32" }
+                out.push("@derive(std.Eq, Copy)\npub struct ${bname} {\n    pub bits: ${bits_ty},\n}\n")
+                for fi in 0..flags.len() {
+                    if fi < 32u64 {
+                        let mask = 1u64 << fi
+                        out.push("pub const ${bname}.${wit_to_upper(flags[fi])}: ${bits_ty} = ${mask}${bits_ty}\n")
+                    }
+                }
+                out.push("\n")
+            }
+            ResolvedTypeDefKind.Resource => {
+                out.push("pub linear struct ${bname} {\n    priv handle: u32,\n}\n\n")
+                out.push("pub fn ${bname}.raw_handle(r: ${bname}) -> u32 { r.handle }\n")
+                out.push("pub fn ${bname}.from_raw_handle(handle: u32) -> ${bname} { ${bname} { handle } }\n\n")
+            }
+            ResolvedTypeDefKind.Alias { target } => {
+                out.push("// WIT alias `type ${raw_name}` -> `${wit_blood_type(res, target)}`\n\n")
+            }
+            _ => ()
+        }
+    }
+
+    // Emit `@target(os: "wasip2") shareable extern service` with raw `@wasm_import` ops.
+    if iface.funcs.len() > 0u64 {
+        let raw_svc = "Raw${wit_to_pascal(iface.name)}"
+        out.push("@target(os: \"wasip2\")\nshareable extern service ${raw_svc} {\n")
+        for f in iface.funcs {
+            let core_name = cabi_core_func_name(res, f)
+            let sig = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+            let fn_ident = wit_to_snake(match f.kind {
+                WitFuncKind.Freestanding => f.name.clone()
+                WitFuncKind.Constructor => "${resource_name_of_id(res, f.resource)}_new"
+                WitFuncKind.Method => "${resource_name_of_id(res, f.resource)}_${f.name}"
+                WitFuncKind.Static => "${resource_name_of_id(res, f.resource)}_${f.name}"
+                WitFuncKind.Getter => "get_${f.name}"
+                WitFuncKind.Setter => "set_${f.name}"
+                WitFuncKind.MethodGetter | WitFuncKind.StaticGetter => "${resource_name_of_id(res, f.resource)}_get_${f.name}"
+                WitFuncKind.MethodSetter | WitFuncKind.StaticSetter => "${resource_name_of_id(res, f.resource)}_set_${f.name}"
+            })
+            let plist: Vec<str> = []
+            for pi in 0..sig.params.len() {
+                plist.push("p${pi}: ${wasm_val_blood_ty(sig.params[pi])}")
+            }
+            let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+            out.push("    @wasm_import(\"${full}\", \"${core_name}\")\n")
+            out.push("    fn ${fn_ident}(${std.text.join(plist, ", ")})${ret_s};\n")
+        }
+        // Emit `[resource-drop]` for each resource defined in this interface.
+        for i in 0..res.types.len() {
+            let td = res.types[i]
+            if td.iface == Option.Some(iface_id) && td.kind is ResolvedTypeDefKind.Resource {
+                if td.name is Option.Some(rname) {
+                    out.push("    @wasm_import(\"${full}\", \"[resource-drop]${rname}\")\n")
+                    out.push("    fn drop_${wit_to_snake(rname)}(handle: u32);\n")
+                }
+            }
+        }
+        out.push("}\n")
+    }
+
+    out
+}
+
+priv fn resource_name_of_id(res: WitResolve, rid: Option<u32>) -> str {
+    match rid {
+        Option.Some(id) => match res.types[id.to_u64()].name {
+            Option.Some(n) => n.clone()
+            Option.None => "res"
+        }
+        Option.None => "res"
+    }
+}

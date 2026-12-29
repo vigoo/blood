@@ -54,25 +54,24 @@ pub enum LinkOutputMode {
 }
 
 @derive(Eq, bind.Pack, Copy)
-pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib }
+pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib, Component }
 
-/// Whether `kind` links a shared library image (hot-reload `Dylib` or standalone `CDylib`).
+/// Whether `kind` links a shared library image (hot-reload `Dylib`, standalone `CDylib`, or Wasm `Component`).
 pub fn link_is_shared(kind: LinkKind) -> bool {
-    kind is LinkKind.Dylib || kind is LinkKind.CDylib
+    kind is LinkKind.Dylib || kind is LinkKind.CDylib || kind is LinkKind.Component
 }
 
 /// Whether `kind` carries the library entry ABI: a hot-reload `Dylib`, a standalone `CDylib`
 /// or a `StaticLib` archive all answer `EntryAbi.Library` and skip the stage-id object. The
-/// narrower `link_is_library` names the two `@export`-rooted kinds the header and CLI use.
+/// narrower `link_is_library` names the `@export`-rooted kinds the header and CLI use.
 pub fn link_is_embedded_library(kind: LinkKind) -> bool {
     link_is_shared(kind) || link_is_archive(kind)
 }
 
-/// Whether `kind` closes C-callable library roots and bundles the hidden runtime: a standalone
-/// `CDylib` image or a `StaticLib` archive. The header and `@export` classifier are the same
-/// for both; only the linker answer differs.
+/// Whether `kind` closes C-callable or Wasm library roots and bundles the hidden runtime: a
+/// standalone `CDylib` image, `StaticLib` archive, or Wasm `Component`.
 pub fn link_is_library(kind: LinkKind) -> bool {
-    kind is LinkKind.CDylib || kind is LinkKind.StaticLib
+    kind is LinkKind.CDylib || kind is LinkKind.StaticLib || kind is LinkKind.Component
 }
 
 /// Whether `kind` is an image `ld` writes and `codesign` sees, rather than an archive of
@@ -84,6 +83,7 @@ pub fn link_is_image(kind: LinkKind) -> bool {
         LinkKind.Dylib => true
         LinkKind.CDylib => true
         LinkKind.StaticLib => false
+        LinkKind.Component => true
     }
 }
 
@@ -2142,7 +2142,7 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
                 out.push("--version-script=${ver}")
             }
         }
-        LinkKind.StaticLib => ()
+        LinkKind.StaticLib | LinkKind.Component => ()
     }
     if plan.kind is LinkKind.CDylib {
         for a in rt_prefix_link_args(target, plan.rt_prefix) { out.push(a.clone()) }
@@ -2185,11 +2185,12 @@ priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-glob
 /// and drops the name section, unless keeping symbols.
 pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
     let out: Vec<str> = ["--gc-sections", "--stack-first", "-z", WASM_STACK_SIZE_ARG]
-    let wasi = target.os() is compiler.TargetOsKind.Wasi
-    if !(wasi && kind is LinkKind.Executable) { out.push("--no-entry") }
+    let wasi_p1 = target.spec is compiler.TargetSpec.Wasm32(.WasiP1)
+    let wasi_p2 = target.spec is compiler.TargetSpec.Wasm32(.WasiP2)
+    if !(wasi_p1 && kind is LinkKind.Executable) { out.push("--no-entry") }
     out.push("--export-if-defined=__wasm_call_ctors")
-    if kind is LinkKind.Executable && !wasi { out.push("--export-if-defined=main") }
-    if kind is LinkKind.CDylib { out.push("--export-memory") }
+    if kind is LinkKind.Executable && !wasi_p1 && !wasi_p2 { out.push("--export-if-defined=main") }
+    if kind is LinkKind.CDylib || kind is LinkKind.Component || wasi_p2 { out.push("--export-memory") }
     if purpose is EmitPurpose.Release {
         let level = opt ?? OptLevel.O3
         let opt_flag = opt_level_lld_flag(level)

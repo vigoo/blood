@@ -68,3 +68,35 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str) {
     push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Direct)
     out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()\n  unreachable\n}\n\n")
 }
+
+/// Canonical ABI v2 `cabi_realloc` + weak libc/allocator fallbacks emitted into `wasm32-wasip2`
+/// `rt.ll`: zero `wasi_snapshot_preview1` imports, strong `"wasm-export-name"="cabi_realloc"`
+/// anchored in `@llvm.used`, supporting arbitrary power-of-two alignments and `new_size == 0`
+/// returning `align` as a non-null aligned sentinel pointer.
+pub fn push_wasi_p2_weak_libc_fallbacks(mut out: str) {
+    let pages = wasm_linear_memory_page_source()
+    ensure_freestanding_alloc_intrinsics(mut out, pages)
+    ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+    push_freestanding_alloc_globals(mut out, pages)
+    out.push("@environ = weak global ptr null, align 4\n")
+    out.push("@llvm.used = appending global [1 x ptr] [ptr @cabi_realloc], section \"llvm.metadata\"\n\n")
+    push_freestanding_alloc_core(mut out, pages)
+    push_freestanding_alloc_libc(mut out, "weak ")
+    push_freestanding_libc_primitives(mut out, "weak ")
+    push_freestanding_libc_stubs(mut out, "weak ", FreestandingWriteStubs.Omitted)
+    push_ir_fn(mut out, "define ptr @cabi_realloc(ptr %old_ptr, i32 %old_size, i32 %align, i32 %new_size) \"wasm-export-name\"=\"cabi_realloc\" #0", [
+        ("entry", ["%a_zero = icmp eq i32 %align, 0", "%am1 = sub i32 %align, 1", "%a_and = and i32 %align, %am1", "%a_bad = icmp ne i32 %a_and, 0", "%bad_a = or i1 %a_zero, %a_bad", "br i1 %bad_a, label %trap, label %chk_zero"]),
+        ("chk_zero", ["%is_z = icmp eq i32 %new_size, 0", "br i1 %is_z, label %ret_zero, label %do_alloc"]),
+        ("ret_zero", ["%has_old0 = icmp ne i32 %old_size, 0", "%nn0 = icmp ne ptr %old_ptr, null", "%free0 = and i1 %has_old0, %nn0", "br i1 %free0, label %free_old0, label %ret_align"]),
+        ("free_old0", ["call void @__blood_wasm_free(ptr %old_ptr)", "br label %ret_align"]),
+        ("ret_align", ["%ap = inttoptr i32 %align to ptr", "ret ptr %ap"]),
+        ("do_alloc", ["%np = call ptr @__blood_wasm_alloc(i32 %new_size, i32 %align)", "%oom = icmp eq ptr %np, null", "br i1 %oom, label %trap, label %chk_old"]),
+        ("chk_old", ["%has_old = icmp ne i32 %old_size, 0", "%nn = icmp ne ptr %old_ptr, null", "%do_copy = and i1 %has_old, %nn", "br i1 %do_copy, label %copy_old, label %done"]),
+        ("copy_old", ["%clen = call i32 @llvm.umin.i32(i32 %old_size, i32 %new_size)", "call void @llvm.memcpy.p0.p0.i32(ptr nonnull %np, ptr nonnull %old_ptr, i32 %clen, i1 false)", "call void @__blood_wasm_free(ptr %old_ptr)", "br label %done"]),
+        ("done", ["ret ptr %np"]),
+        ("trap", ["call void @llvm.trap()", "unreachable"]),
+    ])
+    out.push("define weak void @_exit(i32 %code) noreturn #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
+    push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Direct)
+    out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+}

@@ -1078,6 +1078,33 @@ priv fn link_objects_staged(
         }
     }
     if link_is_image(plan.kind) && apple { link_sign_apple(plan, link_out)? }
+    if target.spec is compiler.TargetSpec.Wasm32(.WasiP2) && (plan.kind is LinkKind.Executable || plan.kind is LinkKind.Component) {
+        let disk = system_disk()
+        let core_bytes = try { disk_read(mut disk, link_out)? } catch {
+            IoFailed { code, .. } => fail std.os.Errno { code }
+            std.NotFound { .. } => fail std.os.Errno { code: std.os.ENOENT }
+        }
+        let encoded_opt: Option<Vec<u8>> = if plan.kind is LinkKind.Executable {
+            let comp_bytes = try { blood.wasm.encode_wasi_p2_command_component(core_bytes.view_of())? } catch {
+                blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+            }
+            Option.Some(comp_bytes)
+        } else {
+            let info_ok = (try blood.wasm.read_core_module(core_bytes.view_of())).ok()
+            if info_ok is Option.Some(cinfo) && cinfo.has_export("wasi:http/incoming-handler@0.2.6#handle", blood.wasm.CoreExternKind.Func) {
+                let comp_bytes = try { blood.wasm.encode_wasi_p2_http_proxy_component(core_bytes.view_of())? } catch {
+                    blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+                }
+                Option.Some(comp_bytes)
+            } else {
+                Option.None
+            }
+        }
+        if encoded_opt is Option.Some(comp_bytes) {
+            std.os.unlink_quiet(link_out)
+            write_file_bytes(link_out, comp_bytes.view_of())?
+        }
+    }
     let dsym_stage: Option<str> = Option<str>.None
     let warnings: Vec<str> = []
     if plan.debug_symbols && apple && std.os.target() is .MacOs && link_is_image(plan.kind) {

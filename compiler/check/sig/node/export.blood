@@ -452,10 +452,11 @@ priv fn sn_export_reject(msg: str) -> blood.Rejected {
 /// parameters and return validated by `blood.check.export_signature`.
 pub fn sn_export_check(deps: blood.Sigs, func: blood.DefFn, intrinsic: Option<str>, params: Vec<blood.SigParam>, ret: blood.TyId, needs: Vec<blood.SlotPath>, fails: Vec<blood.SlotPath>, types: blood.Types) fails { blood.Rejected } {
     let Option.Some(c_name) = func.export_name else { return }
-    if !blood.export_name_ok(c_name) {
+    let is_wasm_exp = blood.wasm_export_strip(c_name) is Option.Some
+    if !blood.fn_export_name_ok(c_name) {
         fail sn_export_reject("@export(\"$c_name\"): ${export_const_reason(.BadName)}")
     }
-    if blood.is_reserved_runtime_export(c_name) {
+    if !is_wasm_exp && blood.is_reserved_runtime_export(c_name) {
         fail sn_export_reject("@export(\"$c_name\"): ${export_const_reason(.ReservedRuntime)}")
     }
     if func.type_params.len() != 0 {

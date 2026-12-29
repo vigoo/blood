@@ -1,0 +1,85 @@
+namespace std.wasm.cabi;
+
+test "Block and Slice round-trip all Canonical ABI scalar types in little-endian" {
+    let blk = Block.alloc_zeroed(64u64, 8u64)
+    defer blk.free()
+    let s = blk.slice()
+    assert s.len() == 64u64 && blk.len() == 64u64 && blk.addr() != 0u64
+
+    s.write_u8(0u64, 0xABu8)?
+    s.write_i8(1u64, -42i8)?
+    s.write_u16(2u64, 0x1234u16)?
+    s.write_i16(4u64, -12345i16)?
+    s.write_u32(8u64, 0xDEADBEEFu32)?
+    s.write_i32(12u64, -987654321i32)?
+    s.write_u64(16u64, 0x0123456789ABCDEFu64)?
+    s.write_i64(24u64, -1234567890123456789i64)?
+    s.write_f32(32u64, 3.5f32)?
+    s.write_f64(40u64, -125.75f64)?
+    s.write_bool(48u64, true)?
+    s.write_bool(49u64, false)?
+    s.write_char(52u64, 0x1F600u32)?
+
+    assert s.read_u8(0u64)? == 0xABu8
+    assert s.read_i8(1u64)? == -42i8
+    // Verify little-endian byte order on u16 & u32.
+    assert s.read_u8(2u64)? == 0x34u8 && s.read_u8(3u64)? == 0x12u8
+    assert s.read_u16_le(2u64)? == 0x1234u16
+    assert s.read_i16(4u64)? == -12345i16
+    assert s.read_u8(8u64)? == 0xEFu8 && s.read_u8(11u64)? == 0xDEu8
+    assert s.read_u32_le(8u64)? == 0xDEADBEEFu32
+    assert s.read_i32(12u64)? == -987654321i32
+    assert s.read_u64_le(16u64)? == 0x0123456789ABCDEFu64
+    assert s.read_i64(24u64)? == -1234567890123456789i64
+    assert f32_to_u32(s.read_f32(32u64)?) == f32_to_u32(3.5f32)
+    assert f64_to_u64(s.read_f64(40u64)?) == f64_to_u64(-125.75f64)
+    assert s.read_bool(48u64)? == true
+    assert s.read_bool(49u64)? == false
+    assert s.read_char(52u64)? == 0x1F600u32
+
+    // Canonical ABI load_bool treats any non-zero byte as true.
+    s.write_u8(50u64, 42u8)?
+    assert s.read_bool(50u64)? == true
+}
+
+test "Slice bounds checks, char validation, and UTF-8 lift/lower" {
+    let blk = Block.alloc_zeroed(8u64, 4u64)
+    defer blk.free()
+    let s = blk.slice()
+
+    // Out of bounds reads/writes fail with Error.OutOfBounds.
+    assert try { let _ = s.read_u32_le(5u64)?; false } catch { Error.OutOfBounds { .. } => true, Error.InvalidUtf8 | Error.InvalidChar { .. } | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } => false }
+    assert try { let _ = s.read_u64_le(1u64)?; false } catch { Error.OutOfBounds { .. } => true, Error.InvalidUtf8 | Error.InvalidChar { .. } | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } => false }
+    assert try { let _ = s.sub(6u64, 4u64)?; false } catch { Error.OutOfBounds { .. } => true, Error.InvalidUtf8 | Error.InvalidChar { .. } | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } => false }
+
+    // Unicode scalar validation rejects UTF-16 surrogates and values > 0x10FFFF.
+    assert validate_char(0u32)? == 0u32
+    assert validate_char(0xD7FFu32)? == 0xD7FFu32
+    assert validate_char(0xE000u32)? == 0xE000u32
+    assert validate_char(0x10FFFFu32)? == 0x10FFFFu32
+    assert try { let _ = validate_char(0xD800u32)?; false } catch { Error.InvalidChar { code: 0xD800u32 } => true, Error.InvalidChar { .. } | Error.InvalidUtf8 | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } | Error.OutOfBounds { .. } => false }
+    assert try { let _ = validate_char(0xDFFFu32)?; false } catch { Error.InvalidChar { code: 0xDFFFu32 } => true, Error.InvalidChar { .. } | Error.InvalidUtf8 | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } | Error.OutOfBounds { .. } => false }
+    assert try { let _ = validate_char(0x110000u32)?; false } catch { Error.InvalidChar { code: 0x110000u32 } => true, Error.InvalidChar { .. } | Error.InvalidUtf8 | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } | Error.OutOfBounds { .. } => false }
+
+    // Empty allocation returns non-null aligned sentinel and frees safely.
+    let empty = Block.alloc(0u64, 8u64)
+    assert empty.addr() == 8u64 && empty.len() == 0u64
+    empty.free()
+
+    // String lower + lift round-trip (ASCII + multi-byte UTF-8 + empty).
+    let hello = lower_str("hello, 世界! 🚀")
+    let (h_base, h_len) = hello.into_raw()
+    assert lift_str_raw(h_base, h_len)? == "hello, 世界! 🚀"
+    free_raw(h_base, h_len)
+
+    let empty_s = lower_str("")
+    let (e_base, e_len) = empty_s.into_raw()
+    assert e_len == 0u64 && lift_str_raw(e_base, e_len)? == ""
+    free_raw(e_base, e_len)
+
+    // Invalid UTF-8 bytes fail with Error.InvalidUtf8.
+    let bad_bytes = lower_bytes([0xFFu8, 0xFEu8])
+    let (b_base, b_len) = bad_bytes.into_raw()
+    assert try { let _ = lift_str_raw(b_base, b_len)?; false } catch { Error.InvalidUtf8 => true, Error.InvalidChar { .. } | Error.InvalidBool { .. } | Error.InvalidDiscriminant { .. } | Error.OutOfBounds { .. } => false }
+    free_raw(b_base, b_len)
+}

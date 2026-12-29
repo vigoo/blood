@@ -91,8 +91,10 @@ pub struct TargetOsWord { os: std.os.Os, word: str, bit: u8 }
 pub const TARGET_WASM_FREESTANDING_BIT: u8 = 8u8
 /// WASI Preview 1 (`wasm32-wasip1`) bit in `target_mask`.
 pub const TARGET_WASIP1_BIT: u8 = 16u8
-/// All WebAssembly target bits (`"wasm"` matches both freestanding and WASI targets).
-pub const TARGET_WASM_ALL_MASK: u8 = TARGET_WASM_FREESTANDING_BIT | TARGET_WASIP1_BIT
+/// WASI Preview 2 (`wasm32-wasip2`) bit in `target_mask`.
+pub const TARGET_WASIP2_BIT: u8 = 32u8
+/// All WebAssembly target bits (`"wasm"` matches freestanding and all WASI targets).
+pub const TARGET_WASM_ALL_MASK: u8 = TARGET_WASM_FREESTANDING_BIT | TARGET_WASIP1_BIT | TARGET_WASIP2_BIT
 
 /// The OS words `@target(os = ..)` accepts, in printed order.
 pub const TARGET_OS_WORDS: [TargetOsWord; 4] = [
@@ -113,6 +115,7 @@ pub fn target_os_word_bit(word: str) -> Option<u8> {
     if word == "wasm" { return Option.Some(TARGET_WASM_ALL_MASK) }
     if word == "wasm-freestanding" { return Option.Some(TARGET_WASM_FREESTANDING_BIT) }
     if word == "wasip1" { return Option.Some(TARGET_WASIP1_BIT) }
+    if word == "wasip2" { return Option.Some(TARGET_WASIP2_BIT) }
     Option.None
 }
 

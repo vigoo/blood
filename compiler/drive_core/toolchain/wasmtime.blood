@@ -20,7 +20,7 @@ pub fn find_wasmtime() -> Option<str> needs { std.os.Libc } {
     link_first_in_dirs_style(extra_dirs, "wasmtime", style)
 }
 
-/// Build `wasmtime` CLI arguments (excluding argv[0]) to execute WASI Preview 1 module `wasm_path`
+/// Build `wasmtime` CLI arguments (excluding argv[0]) to execute WASI module or component `wasm_path`
 /// with current directory preopened, inherited environment, and `user_args` forwarded verbatim.
 pub fn wasmtime_run_args(wasm_path: str, user_args: [str]) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(6u64 + user_args.len())

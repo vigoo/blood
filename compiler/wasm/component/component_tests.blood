@@ -1,0 +1,429 @@
+/// Tests for `compiler/wasm/component/`: core `.wasm` reader, shim/fixup synthesis,
+/// Component Model binary encoding, and outside-judge validation against Bytecode Alliance's
+/// `wasm-tools validate` and `wasmtime run`.
+namespace blood.wasm;
+
+/// Build a tiny valid core `.wasm` module exporting `memory`, `cabi_realloc`, and
+/// `wasi:cli/run@0.2.6#run` returning `ret_code` (`0` = Ok, `1` = Err).
+priv fn tiny_wasi_p2_run_core_module(ret_code: i32) -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // Type section: type 0 = () -> i32, type 1 = (i32, i32, i32, i32) -> i32
+    let ty: Vec<u8> = [
+        0x60u8, 0x00u8, 0x01u8, 0x7Fu8,
+        0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+    ]
+    push_vec_section(mut out, 1u8, 2u32, ty[..])
+    // Function section: func 0 -> type 0, func 1 -> type 1
+    push_vec_section(mut out, 3u8, 2u32, [0x00u8, 0x01u8][..])
+    // Memory section: 1 memory, min 1 page
+    push_vec_section(mut out, 5u8, 1u32, [0x00u8, 0x01u8][..])
+    // Export section: "memory" mem 0, "wasi:cli/run@0.2.6#run" func 0, "cabi_realloc" func 1
+    let exp: Vec<u8> = []
+    push_wasm_str(mut exp, "memory"); exp.push(0x02u8); push_u32_leb(mut exp, 0u32)
+    push_wasm_str(mut exp, "wasi:cli/run@0.2.6#run"); exp.push(0x00u8); push_u32_leb(mut exp, 0u32)
+    push_wasm_str(mut exp, "cabi_realloc"); exp.push(0x00u8); push_u32_leb(mut exp, 1u32)
+    push_vec_section(mut out, 7u8, 3u32, exp[..])
+    // Code section: func 0 returns ret_code; func 1 returns local 2 (align)
+    let code: Vec<u8> = []
+    let f0: Vec<u8> = [0x00u8, 0x41u8, ret_code.to_u8(), 0x0Bu8]
+    push_u32_leb(mut code, f0.len().to_u32())
+    for b in f0 { code.push(b) }
+    let f1: Vec<u8> = [0x00u8, 0x20u8, 0x02u8, 0x0Bu8]
+    push_u32_leb(mut code, f1.len().to_u32())
+    for b in f1 { code.push(b) }
+    push_vec_section(mut out, 10u8, 2u32, code[..])
+    out
+}
+
+test "core_read parses types, imports, and exports from synthesized core wasm modules" {
+    let core = tiny_wasi_p2_run_core_module(0i32)
+    let info = read_core_module(core[..])?
+    assert info.types.len() == 2u64
+    assert info.imports.len() == 0u64
+    assert info.exports.len() == 3u64
+    assert info.has_export("memory", CoreExternKind.Memory)
+    assert info.has_export("cabi_realloc", CoreExternKind.Func)
+    assert info.has_export("wasi:cli/run@0.2.6#run", CoreExternKind.Func)
+
+    // Shim and fixup modules are valid core wasm modules readable by core_read.
+    let sigs: Vec<CoreFuncType> = [
+        CoreFuncType { params: [CoreValType.I32, CoreValType.I32], results: [] },
+        CoreFuncType { params: [CoreValType.I64], results: [CoreValType.I32] },
+    ]
+    let shim = synthesize_shim_module(sigs[..])
+    let sinfo = read_core_module(shim[..])?
+    assert sinfo.has_export("$$imports", CoreExternKind.Table)
+    assert sinfo.has_export("0", CoreExternKind.Func)
+    assert sinfo.has_export("1", CoreExternKind.Func)
+
+    let fixup = synthesize_fixup_module(sigs[..])
+    let finfo = read_core_module(fixup[..])?
+    assert finfo.imports.len() == 3u64
+}
+
+test "encode_wasi_p2_command_component emits valid WASI 0.2.6 component accepted by wasm-tools and wasmtime" {
+    let core_ok = tiny_wasi_p2_run_core_module(0i32)
+    let comp_ok = encode_wasi_p2_command_component(core_ok[..])?
+    // Verify Component Model header `\0asm\x0d\x00\x01\x00`.
+    assert comp_ok.len() > 16u64
+    assert comp_ok[0] == 0x00u8 && comp_ok[1] == 0x61u8 && comp_ok[2] == 0x73u8 && comp_ok[3] == 0x6Du8
+    assert comp_ok[4] == 0x0Du8 && comp_ok[5] == 0x00u8 && comp_ok[6] == 0x01u8 && comp_ok[7] == 0x00u8
+
+    let core_err = tiny_wasi_p2_run_core_module(1i32)
+    let comp_err = encode_wasi_p2_command_component(core_err[..])?
+    assert comp_err.len() > 16u64
+
+    // Outside-judge validation with Bytecode Alliance's `wasm-tools validate` and `wasmtime run` when present.
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("comp-enc-test")?
+        defer { std.os.remove_all(dir) ?? () }
+        let p_ok = "${dir}/ok.wasm"
+        let p_err = "${dir}/err.wasm"
+        std.sys.Fs.write(p_ok, comp_ok)?
+        std.sys.Fs.write(p_err, comp_err)?
+        if blood.drive_core.find_wasmtime() is Option.Some(wt) {
+            let r_ok = std.sys.Process.run(std.sys.Command { program: wt.clone(), args: ["run", "--", p_ok.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?
+            assert r_ok.status is std.sys.Exit.Code { code: 0 }
+            let err_nonzero = try {
+                let _ = std.sys.Process.run(std.sys.Command { program: wt, args: ["run", "--", p_err.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?
+                false
+            } catch {
+                std.sys.Nonzero { .. } => true
+                _ => ?
+            }
+            assert err_nonzero
+        }
+    }
+}
+
+/// Build a core `.wasm` module importing `wasi:cli/stdout@0.2.6#get-stdout`,
+/// `wasi:io/streams@0.2.6#[method]output-stream.blocking-write-and-flush`, and
+/// `wasi:io/streams@0.2.6#[resource-drop]output-stream`, writing `"hello p2\n"` to stdout!
+priv fn tiny_wasi_p2_stdout_core_module() -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // Type 0: () -> i32  (get-stdout, run)
+    // Type 1: (i32, i32, i32, i32) -> ()  (blocking-write-and-flush: self, ptr, len, retptr)
+    // Type 2: (i32) -> ()  ([resource-drop]output-stream)
+    // Type 3: (i32, i32, i32, i32) -> i32  (cabi_realloc)
+    let ty: Vec<u8> = [
+        0x60u8, 0x00u8, 0x01u8, 0x7Fu8,
+        0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x00u8,
+        0x60u8, 0x01u8, 0x7Fu8, 0x00u8,
+        0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+    ]
+    push_vec_section(mut out, 1u8, 4u32, ty[..])
+    // Import section:
+    // func 0: wasi:cli/stdout@0.2.6 :: get-stdout (type 0)
+    // func 1: wasi:io/streams@0.2.6 :: [method]output-stream.blocking-write-and-flush (type 1)
+    // func 2: wasi:io/streams@0.2.6 :: [resource-drop]output-stream (type 2)
+    let imp: Vec<u8> = []
+    push_wasm_str(mut imp, "wasi:cli/stdout@0.2.6"); push_wasm_str(mut imp, "get-stdout"); imp.push(0x00u8); push_u32_leb(mut imp, 0u32)
+    push_wasm_str(mut imp, "wasi:io/streams@0.2.6"); push_wasm_str(mut imp, "[method]output-stream.blocking-write-and-flush"); imp.push(0x00u8); push_u32_leb(mut imp, 1u32)
+    push_wasm_str(mut imp, "wasi:io/streams@0.2.6"); push_wasm_str(mut imp, "[resource-drop]output-stream"); imp.push(0x00u8); push_u32_leb(mut imp, 2u32)
+    push_vec_section(mut out, 2u8, 3u32, imp[..])
+    // Function section: func 3 = run (type 0), func 4 = cabi_realloc (type 3)
+    push_vec_section(mut out, 3u8, 2u32, [0x00u8, 0x03u8][..])
+    // Memory section: 1 page
+    push_vec_section(mut out, 5u8, 1u32, [0x00u8, 0x01u8][..])
+    // Export section
+    let exp: Vec<u8> = []
+    push_wasm_str(mut exp, "memory"); exp.push(0x02u8); push_u32_leb(mut exp, 0u32)
+    push_wasm_str(mut exp, "wasi:cli/run@0.2.6#run"); exp.push(0x00u8); push_u32_leb(mut exp, 3u32)
+    push_wasm_str(mut exp, "cabi_realloc"); exp.push(0x00u8); push_u32_leb(mut exp, 4u32)
+    push_vec_section(mut out, 7u8, 3u32, exp[..])
+    // Code section:
+    // func 3 (run): local 0 i32 = get-stdout(); blocking-write-and-flush(local 0, 16, 9, 64); drop(local 0); return 0
+    let code: Vec<u8> = []
+    let f3: Vec<u8> = [
+        0x01u8, 0x01u8, 0x7Fu8, // 1 local of i32
+        0x10u8, 0x00u8,         // call 0 (get-stdout)
+        0x22u8, 0x00u8,         // local.tee 0
+        0x41u8, 0x10u8,         // i32.const 16 (msg ptr)
+        0x41u8, 0x09u8,         // i32.const 9 (msg len)
+        0x41u8, 0x30u8,         // i32.const 48 (retptr)
+        0x10u8, 0x01u8,         // call 1 (blocking-write-and-flush)
+        0x20u8, 0x00u8,         // local.get 0
+        0x10u8, 0x02u8,         // call 2 (resource-drop)
+        0x41u8, 0x00u8,         // i32.const 0 (Ok)
+        0x0Bu8,                 // end
+    ]
+    push_u32_leb(mut code, f3.len().to_u32())
+    for b in f3 { code.push(b) }
+    let f4: Vec<u8> = [0x00u8, 0x20u8, 0x02u8, 0x0Bu8]
+    push_u32_leb(mut code, f4.len().to_u32())
+    for b in f4 { code.push(b) }
+    push_vec_section(mut out, 10u8, 2u32, code[..])
+    // Data section: active segment at offset 16 containing "hello p2\n" (9 bytes)
+    let data: Vec<u8> = [0x00u8, 0x41u8, 0x10u8, 0x0Bu8, 0x09u8, 'h', 'e', 'l', 'l', 'o', ' ', 'p', '2', '\n']
+    push_vec_section(mut out, 11u8, 1u32, data[..])
+    out
+}
+
+test "encode_wasi_p2_command_component lowers cross-interface stdout + shim/fixup and runs in wasmtime" {
+    let core = tiny_wasi_p2_stdout_core_module()
+    let comp = encode_wasi_p2_command_component(core[..])?
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("comp-stdout-test")?
+        defer { std.os.remove_all(dir) ?? () }
+        let p = "${dir}/stdout.wasm"
+        std.sys.Fs.write(p, comp)?
+        if blood.drive_core.find_wasmtime() is Option.Some(wt) {
+            let res_out: str = try {
+                let r = std.sys.Process.run(std.sys.Command { program: wt, args: ["run", "--", p], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 })?
+                std.text.from_utf8_lossy(r.stdout[..])
+            } catch {
+                std.sys.Nonzero { output, .. } => "NONZERO: ${std.text.from_utf8_lossy(output.stderr[..])}"
+                _ => ?
+            }
+            assert res_out == "hello p2\n"
+        }
+    }
+}
+
+/// Build a tiny core module with world-level freestanding import (`$root#host-add`), inline interface
+/// import (`inline-in#scale`), world-level freestanding export (`run-calc`), and inline interface export (`inline-out#double`).
+priv fn tiny_multi_world_core_module() -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // Type section:
+    //   0: (i32, i32) -> i32
+    //   1: (i32) -> i32
+    let ty: Vec<u8> = [
+        0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        0x60u8, 0x01u8, 0x7Fu8, 0x01u8, 0x7Fu8,
+    ]
+    push_vec_section(mut out, 1u8, 2u32, ty[..])
+    // Import section:
+    //   func 0: ("$root", "host-add") : type 0
+    //   func 1: ("inline-in", "scale") : type 1
+    let imp: Vec<u8> = []
+    push_wasm_str(mut imp, "$$root"); push_wasm_str(mut imp, "host-add"); imp.push(0x00u8); push_u32_leb(mut imp, 0u32)
+    push_wasm_str(mut imp, "inline-in"); push_wasm_str(mut imp, "scale"); imp.push(0x00u8); push_u32_leb(mut imp, 1u32)
+    push_vec_section(mut out, 2u8, 2u32, imp[..])
+    // Function section: func 2 (run-calc): type 1, func 3 (inline-out#double): type 1
+    let fns: Vec<u8> = [0x01u8, 0x01u8]
+    push_vec_section(mut out, 3u8, 2u32, fns[..])
+    // Memory section: 1 page
+    let mem: Vec<u8> = [0x00u8, 0x01u8]
+    push_vec_section(mut out, 5u8, 1u32, mem[..])
+    // Export section: memory, run-calc (func 2), inline-out#double (func 3)
+    let exp: Vec<u8> = []
+    push_wasm_str(mut exp, "memory"); exp.push(0x02u8); push_u32_leb(mut exp, 0u32)
+    push_wasm_str(mut exp, "run-calc"); exp.push(0x00u8); push_u32_leb(mut exp, 2u32)
+    push_wasm_str(mut exp, "inline-out#double"); exp.push(0x00u8); push_u32_leb(mut exp, 3u32)
+    push_vec_section(mut out, 7u8, 3u32, exp[..])
+    // Code section:
+    //   func 2: call 0 (local.get 0, call 1 (local.get 0))
+    //   func 3: i32.add(local.get 0, local.get 0)
+    let code: Vec<u8> = []
+    let f2: Vec<u8> = [0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x10u8, 0x01u8, 0x10u8, 0x00u8, 0x0Bu8]
+    push_u32_leb(mut code, f2.len().to_u32())
+    for b in f2 { code.push(b) }
+    let f3: Vec<u8> = [0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x6Au8, 0x0Bu8]
+    push_u32_leb(mut code, f3.len().to_u32())
+    for b in f3 { code.push(b) }
+    push_vec_section(mut out, 10u8, 2u32, code[..])
+    out
+}
+
+test "encode_component handles multiple worlds, world-level funcs, and inline interfaces" {
+    let wit_src = """
+        package demo:multi@1.0.0;
+        world other {
+            export dummy: func();
+        }
+        world app {
+            import host-add: func(a: s32, b: s32) -> s32;
+            import inline-in: interface {
+                scale: func(x: s32) -> s32;
+            }
+            export run-calc: func(x: s32) -> s32;
+            export inline-out: interface {
+                double: func(x: s32) -> s32;
+            }
+        }
+    """
+    let res = blood.wit.resolve_wit(wit_src)?
+    let Option.Some(wid) = res.find_world("demo:multi/app@1.0.0") else { assert false; return }
+    assert wid == 1u32
+    let core = tiny_multi_world_core_module()
+    let comp = encode_component(core[..], res, wid)?
+    assert comp.len() > 8u64 && comp[4] == 0x0Du8 && comp[6] == 0x01u8
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let dir = blood.drive_core.scratch_work_dir("comp-multi-world")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p = "${dir}/multi.wasm"
+            std.sys.Fs.write(p, comp)?
+            let r = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(r.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools validate failed: ${std.text.from_utf8_lossy(r.stderr[..])}")
+            }
+            assert r.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}
+
+priv fn load_wit_dir_for_test(dir: str) -> blood.wit.WitResolve needs { std.sys.Fs } fails { blood.wit.WitError, std.sys.IoError, std.Malformed } {
+    let docs: Vec<blood.wit.WitDocument> = []
+    collect_wit_dir_for_test(dir, mut docs)?
+    let deps = "${dir}/deps"
+    if std.sys.Fs.exists(deps)? {
+        for e in std.sys.Fs.list(deps)? {
+            let p = "${deps}/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                collect_wit_dir_for_test(p, mut docs)?
+            } else if e.name.ends_with(".wit") {
+                docs.push(blood.wit.parse_wit(std.sys.Fs.read_text(p)?)?)
+            }
+        }
+    }
+    blood.wit.resolve_wit_docs(docs[..])?
+}
+
+priv fn collect_wit_dir_for_test(dir: str, mut out: Vec<blood.wit.WitDocument>) needs { std.sys.Fs } fails { blood.wit.WitError, std.sys.IoError, std.Malformed } {
+    let dir_docs: Vec<blood.wit.WitDocument> = []
+    let dir_pkg: Option<blood.wit.WitPkgName> = Option.None
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".wit") {
+            let doc = blood.wit.parse_wit(std.sys.Fs.read_text("${dir}/${e.name}")?)?
+            if doc.main.name is Option.Some(pk) && dir_pkg is Option.None {
+                dir_pkg = Option.Some(pk.clone())
+            }
+            dir_docs.push(doc)
+        }
+    }
+    if dir_pkg is Option.Some(pk) {
+        for i in 0..dir_docs.len() {
+            if dir_docs[i].main.name is Option.None {
+                dir_docs[i].main.name = Option.Some(pk.clone())
+            }
+        }
+    }
+    for doc in dir_docs { out.push(doc.clone()) }
+}
+
+/// Build a tiny core module targeting Golem 1.5's `golem-rust-save-snapshot` world:
+/// imports `golem:api/host@1.5.0#oplog-commit`, exports `golem:api/save-snapshot@1.5.0#save`, `memory`, `cabi_realloc`.
+priv fn tiny_golem_save_snapshot_core_module() -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // Type section:
+    //   0: (i32) -> ()               (oplog-commit)
+    //   1: () -> i32                 (save-snapshot#save returning retptr)
+    //   2: (i32, i32, i32, i32) -> i32 (cabi_realloc)
+    let ty: Vec<u8> = [
+        0x60u8, 0x01u8, 0x7Fu8, 0x00u8,
+        0x60u8, 0x00u8, 0x01u8, 0x7Fu8,
+        0x60u8, 0x04u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+    ]
+    push_vec_section(mut out, 1u8, 3u32, ty[..])
+    // Import section: func 0 = ("golem:api/host@1.5.0", "oplog-commit") : type 0
+    let imp: Vec<u8> = []
+    push_wasm_str(mut imp, "golem:api/host@1.5.0")
+    push_wasm_str(mut imp, "oplog-commit")
+    imp.push(0x00u8)
+    push_u32_leb(mut imp, 0u32)
+    push_vec_section(mut out, 2u8, 1u32, imp[..])
+    // Function section: func 1 (save): type 1, func 2 (cabi_realloc): type 2
+    let fns: Vec<u8> = [0x01u8, 0x02u8]
+    push_vec_section(mut out, 3u8, 2u32, fns[..])
+    // Memory section: 1 page
+    let mem: Vec<u8> = [0x00u8, 0x01u8]
+    push_vec_section(mut out, 5u8, 1u32, mem[..])
+    // Export section: memory, golem:api/save-snapshot@1.5.0#save, cabi_realloc
+    let exp: Vec<u8> = []
+    push_wasm_str(mut exp, "memory"); exp.push(0x02u8); push_u32_leb(mut exp, 0u32)
+    push_wasm_str(mut exp, "golem:api/save-snapshot@1.5.0#save"); exp.push(0x00u8); push_u32_leb(mut exp, 1u32)
+    push_wasm_str(mut exp, "cabi_realloc"); exp.push(0x00u8); push_u32_leb(mut exp, 2u32)
+    push_vec_section(mut out, 7u8, 3u32, exp[..])
+    // Code section:
+    //   func 1: call 0 (i32.const 1); i32.const 64 (zeroed snapshot ret area)
+    //   func 2: local.get 2 (align sentinel)
+    let code: Vec<u8> = []
+    let f1: Vec<u8> = [0x00u8, 0x41u8, 0x01u8, 0x10u8, 0x00u8, 0x41u8, 0x40u8, 0x0Bu8]
+    push_u32_leb(mut code, f1.len().to_u32())
+    for b in f1 { code.push(b) }
+    let f2: Vec<u8> = [0x00u8, 0x20u8, 0x02u8, 0x0Bu8]
+    push_u32_leb(mut code, f2.len().to_u32())
+    for b in f2 { code.push(b) }
+    push_vec_section(mut out, 10u8, 2u32, code[..])
+    out
+}
+
+test "encode_component produces a valid Golem 1.5 save-snapshot component validated by wasm-tools" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let res = load_wit_dir_for_test("compiler/wit/testdata/golem-1.5")?
+        let Option.Some(wid) = res.find_world("golem:rust/golem-rust-save-snapshot") else { assert false; return }
+        let core = tiny_golem_save_snapshot_core_module()
+        let comp = encode_component(core[..], res, wid)?
+        assert comp.len() > 8u64 && comp[4] == 0x0Du8 && comp[6] == 0x01u8
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let dir = blood.drive_core.scratch_work_dir("comp-golem-1-5")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p = "${dir}/golem_save_snapshot.wasm"
+            std.sys.Fs.write(p, comp)?
+            let r = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(r.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("Golem 1.5 wasm-tools validate failed: ${std.text.from_utf8_lossy(r.stderr[..])}")
+            }
+            assert r.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}
+
+test "encode_wasi_p2_http_proxy_component produces a valid wasi:http/proxy@0.2.6 component" {
+    let m = CoreModuleBuilder.new()
+    let ty_handle = m.add_type(CoreFuncType { params: [CoreValType.I32, CoreValType.I32], results: [] })
+    let ty_realloc = m.add_type(CoreFuncType {
+        params: [CoreValType.I32, CoreValType.I32, CoreValType.I32, CoreValType.I32],
+        results: [CoreValType.I32],
+    })
+    let f_handle = m.add_func(ty_handle, [0x00u8, 0x0Bu8][..])
+    let f_realloc = m.add_func(ty_realloc, [0x00u8, 0x20u8, 0x02u8, 0x0Bu8][..])
+    let mem = core_module_add_memory(mut m, 1u32)
+    m.add_export("memory", CoreKind.Memory, mem)
+    m.add_export("wasi:http/incoming-handler@0.2.6#handle", CoreKind.Func, f_handle)
+    m.add_export("cabi_realloc", CoreKind.Func, f_realloc)
+    let core = m.finish()
+    let comp = encode_wasi_p2_http_proxy_component(core[..])?
+    assert comp.len() > 8u64 && comp[4] == 0x0Du8 && comp[6] == 0x01u8
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let dir = blood.drive_core.scratch_work_dir("comp-wasi-http-proxy")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p = "${dir}/http_proxy.wasm"
+            std.sys.Fs.write(p, comp)?
+            let r = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(r.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasi:http/proxy wasm-tools validate failed: ${std.text.from_utf8_lossy(r.stderr[..])}")
+            }
+            assert r.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}

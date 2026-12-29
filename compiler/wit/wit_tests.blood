@@ -1,0 +1,485 @@
+/// Comprehensive WIT 0.2 parser, resolver, Canonical ABI v2, and bindgen unit tests.
+///
+/// Cross-checked against the Component Model Canonical ABI specification and Bytecode Alliance's
+/// `wit-parser` (`sizealign.rs` + `abi.rs`) oracle vectors.
+namespace blood.wit;
+
+test "WIT parser handles full WASI 0.2 constructs, comments, gates, escapes, and nested packages" {
+    let src = "
+        // Leading line comment
+        /* Outer /* nested */ block comment */
+        package wasi:cli@0.2.6;
+
+        @since(version = 0.2.0)
+        interface types {
+            /// Record with kebab-case and keyword-escaped field.
+            record config {
+                %type: string,
+                max-retries: u32,
+                timeout-ns: option<u64>,
+            }
+            enum err-code {
+                not-found,
+                permission-denied,
+                would-block,
+            }
+            flags open-flags {
+                read,
+                write,
+                create,
+                truncate,
+            }
+            variant payload {
+                empty,
+                small(u32),
+                wide(f64),
+                bytes(list<u8>),
+            }
+            resource stream {
+                constructor(name: string);
+                read: func(len: u64) -> result<list<u8>, err-code>;
+                from-fd: static func(fd: u32) -> stream;
+            }
+            type stream-alias = own<stream>;
+        }
+
+        interface run {
+            use types.{config, err-code as io-err};
+            @since(version = 0.2.0)
+            run: func() -> result;
+            configure: func(cfg: config) -> result<_, io-err>;
+        }
+
+        world command {
+            import types;
+            export run;
+        }
+    "
+    let res = resolve_wit(src)?
+    assert res.interfaces.len() == 2u64
+    assert res.interfaces[0].full_name() == "wasi:cli/types@0.2.6"
+    assert res.interfaces[1].full_name() == "wasi:cli/run@0.2.6"
+    assert res.interfaces[0].funcs.len() == 3u64
+    assert res.interfaces[0].funcs[0].kind is WitFuncKind.Constructor
+    assert res.interfaces[0].funcs[1].kind is WitFuncKind.Method
+    // Method automatically prepends `self: borrow<stream>`.
+    assert res.interfaces[0].funcs[1].params.len() == 2u64
+    assert res.interfaces[0].funcs[1].params[0].name == "self"
+    assert res.interfaces[0].funcs[2].kind is WitFuncKind.Static
+    assert res.worlds.len() == 1u64
+    assert res.worlds[0].name == "command"
+    assert res.worlds[0].imports.len() == 1u64
+    assert res.worlds[0].exports.len() == 1u64
+}
+
+test "WIT resolver detects cyclic value types and resolves world includes with renames" {
+    let cyclic = "
+        package test:cyc@0.1.0;
+        interface bad {
+            record a { b: b }
+            record b { a: a }
+        }
+    "
+    let caught_cycle = try {
+        let _ = resolve_wit(cyclic)?
+        false
+    } catch {
+        WitError { message, .. } => message.contains("cyclic")
+    }
+    assert caught_cycle
+
+    let inc = "
+        package test:inc@0.1.0;
+        interface logger { log: func(msg: string); }
+        world base { import logger; }
+        world app { include base with { logger as my-log } }
+    "
+    let r = resolve_wit(inc)?
+    assert r.worlds.len() == 2u64
+    assert r.worlds[1].imports.len() == 1u64
+    let (k, _) = r.worlds[1].imports[0]
+    assert k == "test:inc/logger@0.1.0" || k == "my-log"
+}
+
+test "Canonical ABI v2 wasm32 layout and flat-signature oracle vectors match wit-parser" {
+    let src = "
+        package oracle:abi@0.1.0;
+        interface vectors {
+            record padded {
+                a: u8,
+                b: u64,
+                c: u16,
+            }
+            record pair-str {
+                s: string,
+                n: u32,
+            }
+            variant join-test {
+                a(f32),
+                b(u32),
+                c(f64),
+            }
+            variant i32-f32 {
+                a(f32),
+                b(s32),
+            }
+            flags f8 { a, b, c, d, e, f, g, h }
+            flags f16 { a, b, c, d, e, f, g, h, i }
+            flags f40 {
+                f0, f1, f2, f3, f4, f5, f6, f7, f8, f9,
+                f10, f11, f12, f13, f14, f15, f16, f17, f18, f19,
+                f20, f21, f22, f23, f24, f25, f26, f27, f28, f29,
+                f30, f31, f32, f33, f34, f35, f36, f37, f38, f39,
+            }
+            many-params: func(
+                p0: u32, p1: u32, p2: u32, p3: u32,
+                p4: u32, p5: u32, p6: u32, p7: u32,
+                p8: u32, p9: u32, p10: u32, p11: u32,
+                p12: u32, p13: u32, p14: u32, p15: u32,
+                p16: u32,
+            ) -> u32;
+            ret-string: func(x: string) -> string;
+            ret-unit-result: func() -> result;
+            take-variant: func(v: join-test, u: i32-f32);
+        }
+    "
+    let res = resolve_wit(src)?
+    let iface = res.interfaces[0]
+
+    // Record `padded { u8, u64, u16 }`: offsets [0, 8, 16], size 24, align 8.
+    let Option.Some(padded_id) = iface.types.get_cloned("padded") else { assert false; return }
+    let padded_lay = cabi_layout(res, ResolvedType.Id { id: padded_id })
+    assert padded_lay == CabiLayout { size: 24u32, align: 8u32 }
+    let (_, offs) = cabi_record_layout(res, [ResolvedType.U8, ResolvedType.U64, ResolvedType.U16][..])
+    assert offs.len() == 3u64 && offs[0] == 0u32 && offs[1] == 8u32 && offs[2] == 16u32
+
+    // `pair-str { string (8/4), u32 (4/4) }`: size 12, align 4, owns memory.
+    let Option.Some(pstr_id) = iface.types.get_cloned("pair-str") else { assert false; return }
+    assert cabi_layout(res, ResolvedType.Id { id: pstr_id }) == CabiLayout { size: 12u32, align: 4u32 }
+    assert cabi_owns_memory(res, ResolvedType.Id { id: pstr_id })
+    assert !cabi_owns_memory(res, ResolvedType.Id { id: padded_id })
+
+    // Flags: 8 -> (1, 1), 9 -> (2, 2), 40 -> (8, 4) with 2 i32 flat slots.
+    let Option.Some(f8_id) = iface.types.get_cloned("f8") else { assert false; return }
+    let Option.Some(f16_id) = iface.types.get_cloned("f16") else { assert false; return }
+    let Option.Some(f40_id) = iface.types.get_cloned("f40") else { assert false; return }
+    assert cabi_layout(res, ResolvedType.Id { id: f8_id }) == CabiLayout { size: 1u32, align: 1u32 }
+    assert cabi_layout(res, ResolvedType.Id { id: f16_id }) == CabiLayout { size: 2u32, align: 2u32 }
+    assert cabi_layout(res, ResolvedType.Id { id: f40_id }) == CabiLayout { size: 8u32, align: 4u32 }
+
+    // Variant `join-test { f32, u32, f64 }`: disc 1B, payload align 8, payload_off 8, size 16, flat [I32, I64].
+    let Option.Some(jt_id) = iface.types.get_cloned("join-test") else { assert false; return }
+    assert cabi_layout(res, ResolvedType.Id { id: jt_id }) == CabiLayout { size: 16u32, align: 8u32 }
+    let jt_flat: Vec<WasmValType> = []
+    cabi_flatten_type(res, ResolvedType.Id { id: jt_id }, mut jt_flat)
+    assert jt_flat.len() == 2u64 && jt_flat[0] == WasmValType.I32 && jt_flat[1] == WasmValType.I64
+
+    // Variant `i32-f32 { f32, s32 }`: join(F32, I32) == I32 -> flat [I32, I32].
+    let Option.Some(if_id) = iface.types.get_cloned("i32-f32") else { assert false; return }
+    let if_flat: Vec<WasmValType> = []
+    cabi_flatten_type(res, ResolvedType.Id { id: if_id }, mut if_flat)
+    assert if_flat.len() == 2u64 && if_flat[0] == WasmValType.I32 && if_flat[1] == WasmValType.I32
+
+    // >16 params spills to single indirect pointer param (`indirect_params == true`).
+    let s_many = cabi_wasm_sig(res, iface.funcs[0], AbiDirection.GuestImport)
+    assert s_many.indirect_params && !s_many.retptr
+    assert s_many.params.len() == 1u64 && s_many.params[0] == WasmValType.I32
+    assert s_many.results.len() == 1u64 && s_many.results[0] == WasmValType.I32
+
+    // Returning `string` (2 flat slots > MAX_FLAT_RESULTS=1):
+    // - GuestImport: params=[I32, I32, retptr:I32], results=[]
+    // - GuestExport: params=[I32, I32], results=[retptr:I32]
+    let s_str_imp = cabi_wasm_sig(res, iface.funcs[1], AbiDirection.GuestImport)
+    assert !s_str_imp.indirect_params && s_str_imp.retptr
+    assert s_str_imp.params.len() == 3u64 && s_str_imp.results.len() == 0u64
+    let s_str_exp = cabi_wasm_sig(res, iface.funcs[1], AbiDirection.GuestExport)
+    assert !s_str_exp.indirect_params && s_str_exp.retptr
+    assert s_str_exp.params.len() == 2u64 && s_str_exp.results.len() == 1u64
+
+    // `result` with no payloads (`wasi:cli/run#run`) flattens to a single `i32` (`retptr == false`).
+    let s_res = cabi_wasm_sig(res, iface.funcs[2], AbiDirection.GuestExport)
+    assert !s_res.retptr && s_res.params.len() == 0u64 && s_res.results.len() == 1u64 && s_res.results[0] == WasmValType.I32
+}
+
+test "WIT bindgen generates valid Blood bindings with @wasm_import and linear resources" {
+    let src = "
+        package demo:calc@0.1.0;
+        interface ops {
+            record point { x: f64, y: f64 }
+            resource counter {
+                constructor(init: u32);
+                inc: func(by: u32) -> u32;
+            }
+            add: func(a: s32, b: s32) -> s32;
+        }
+    "
+    let res = resolve_wit(src)?
+    let code = generate_interface_bindings(res, 0u32, "demo.calc")
+    assert code.contains("pub struct Point")
+    assert code.contains("pub linear struct Counter")
+    assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"[constructor]counter\")")
+    assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"[method]counter.inc\")")
+    assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"[resource-drop]counter\")")
+    assert code.contains("@wasm_import(\"demo:calc/ops@0.1.0\", \"add\")")
+}
+
+test "Bytecode Alliance wit-parser UI test cases parse and resolve cleanly" {
+    // 1. version-syntax.wit (semver prerelease & build metadata variations)
+    let v_src = "
+        package foo:root;
+        package a:b@1.0.0 {}
+        package a:b@1.0.1 {}
+        package a:b@1.0.1-- {}
+        package a:b@1.0.1-a+a {}
+        package a:b@1.0.1-1+1 {}
+        package a:b@1.0.1-1a+1a {}
+        package a:b@1.0.0-11-a {}
+        package a:b@1.0.0-a1.1-a {}
+        package a:b@1.0.0-11ab {}
+    "
+    let v_doc = parse_wit(v_src)?
+    assert v_doc.nested.len() == 9u64
+
+    // 2. worlds-with-types.wit (world-level typedefs + use + import/export funcs)
+    let wt_src = "
+        package foo:foo;
+        world foo {
+            type a = u32;
+            type b = a;
+            export c: func(a: a) -> b;
+        }
+        interface disambiguate { type t = u32; }
+        world bar {
+            import disambiguate;
+            use disambiguate.{t};
+            export foo: func() -> t;
+        }
+        world the-test {
+            record a { x: u32 }
+            variant b { c(a) }
+            import foo: func(a: a) -> b;
+            export bar: func(a: a) -> b;
+        }
+    "
+    let wt_res = resolve_wit(wt_src)?
+    assert wt_res.worlds.len() == 3u64
+    assert wt_res.worlds[0].exports.len() == 1u64
+    assert wt_res.worlds[2].imports.len() == 3u64 && wt_res.worlds[2].exports.len() == 1u64
+
+    // 3. packages-nested-internal-references.wit (cross-package use inside inline world interface)
+    let pn_src = "
+        package foo:root;
+        package foo:name {
+            interface i1 { type a = u32; }
+        }
+        package bar:name {
+            world w1 {
+                import imp1: interface {
+                    use foo:name/i1.{a};
+                    %fn: func(a: a);
+                }
+            }
+        }
+    "
+    let pn_res = resolve_wit(pn_src)?
+    assert pn_res.worlds.len() == 1u64 && pn_res.worlds[0].imports.len() == 1u64
+
+    // 4. since-and-unstable.wit (gates on interfaces, worlds, resources, methods, typedefs)
+    let su_src = "
+        package a:b@1.0.1;
+        @since(version = 1.0.0)
+        interface in-an-interface {
+            @since(version = 1.0.0)
+            foo: func();
+            @since(version = 1.0.0)
+            resource r1;
+            @since(version = 1.0.0)
+            resource r2 {}
+            @since(version = 1.0.0)
+            resource r3 {
+                @since(version = 1.0.0)
+                constructor();
+                @since(version = 1.0.0)
+                x1: static func();
+                @since(version = 1.0.0)
+                x2: func();
+            }
+        }
+        @deprecated(version = 1.0.1)
+        @since(version = 1.0.0)
+        world w1 {
+            @unstable(feature = foo)
+            import in-an-interface;
+        }
+    "
+    let su_res = resolve_wit(su_src)?
+    assert su_res.interfaces.len() == 1u64 && su_res.interfaces[0].funcs.len() == 4u64
+}
+
+test "WIT full feature matrix: multiple worlds, top-level use, resource include rename, async, streams, maps, accessors" {
+    // 1. Multiple worlds across nested packages with identical short names + chained/diamond includes.
+    let multi_src = """
+        package demo:root@1.0.0;
+        package demo:a@1.0.0 {
+            interface shared {
+                type id = u64;
+                resource handle {
+                    constructor(v: id);
+                    constructor() -> result<handle, string>;
+                    get-id: func() -> id;
+                    make: static func() -> handle;
+                }
+            }
+            world w {
+                import shared;
+                import ping: func(n: u32) -> u32;
+                export pong: func(n: u32) -> u32;
+            }
+        }
+        package demo:b@1.0.0 {
+            use demo:a/shared@1.0.0 as sa;
+            interface ext {
+                use sa.{id as item-id, handle};
+                type h-alias = handle;
+                take: func(h: borrow<h-alias>, k: item-id) -> list<u8, 4>;
+            }
+            world w {
+                include demo:a/w@1.0.0;
+                include demo:a/w@1.0.0;
+                import ext;
+                export ext;
+                import inline-in: interface {
+                    use sa.{id};
+                    f: func(x: id) -> map<string, option<id>>;
+                }
+                export inline-out: interface {
+                    g: func(s: stream<u8>, f: future<result<_, error-context>>) -> future;
+                }
+            }
+        }
+        world top {
+            include demo:b/w@1.0.0 with { ping as host-ping, pong as guest-pong }
+        }
+    """
+    let r = resolve_wit(multi_src)?
+    assert r.worlds.len() == 3u64
+    let Option.Some(wa) = r.find_world("demo:a/w@1.0.0") else { assert false; return }
+    let Option.Some(wb) = r.find_world("demo:b/w@1.0.0") else { assert false; return }
+    let Option.Some(wt) = r.find_world("demo:root/top@1.0.0") else { assert false; return }
+    assert wa != wb && wb != wt
+    // Diamond deduplication: `demo:a/shared@1.0.0` appears once in `demo:b/w` despite duplicate `include`.
+    let shared_count: u64 = 0u64
+    for (k, _) in r.worlds[wb.to_u64()].imports {
+        if k == "demo:a/shared@1.0.0" { shared_count += 1u64 }
+    }
+    assert shared_count == 1u64
+    // `with { ping as host-ping, pong as guest-pong }` applied in `top`.
+    let has_host_ping = for (k, _) in r.worlds[wt.to_u64()].imports { if k == "host-ping" { break true } } else { false }
+    let has_guest_pong = for (k, _) in r.worlds[wt.to_u64()].exports { if k == "guest-pong" { break true } } else { false }
+    assert has_host_ping && has_guest_pong
+
+    // 2. World-level resource with `include ... with { r as s }`, `%escaped` keywords, async, accessors.
+    let edge_src = """
+        package test:%async;
+        interface acc {
+            record %record { a: u32 }
+            prop: get() -> u64;
+            prop: set(v: u64) -> result<_, string>;
+            op: async func(x: %record) -> stream;
+            resource blob {
+                constructor(init: list<u8>);
+                pos: get() -> u64;
+                pos: set(v: u64);
+                fetch: static async func() -> blob;
+            }
+        }
+        world base {
+            resource r {
+                constructor();
+                m: func();
+                sm: static func();
+            }
+            import f: func(x: r) -> option<r>;
+            export f: func(x: r) -> option<r>;
+        }
+        world derived {
+            include base with { r as s }
+        }
+    """
+    let er = resolve_wit(edge_src)?
+    let Option.Some(wd) = er.find_world("derived") else { assert false; return }
+    let has_s_ctor = for (k, _) in er.worlds[wd.to_u64()].imports { if k == "[constructor]s" { break true } } else { false }
+    let has_s_m = for (k, _) in er.worlds[wd.to_u64()].imports { if k == "[method]s.m" { break true } } else { false }
+    let has_s_sm = for (k, _) in er.worlds[wd.to_u64()].imports { if k == "[static]s.sm" { break true } } else { false }
+    assert has_s_ctor && has_s_m && has_s_sm
+}
+
+test "Sweep all Bytecode Alliance wit-parser UI positive test fixtures" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio } {
+        let ui_dir = "compiler/wit/testdata/wit-parser-ui"
+        assert std.sys.Fs.exists(ui_dir)?
+        let entries = std.sys.Fs.list(ui_dir)?
+        let ok_files: u64 = 0u64
+        let ok_dirs: u64 = 0u64
+        let failures: Vec<str> = []
+        for e in entries {
+            let full = "${ui_dir}/${e.name}"
+            if e.kind is std.sys.FileKind.File && e.name.ends_with(".wit") {
+                let src = std.sys.Fs.read_text(full)?
+                try {
+                    let _ = resolve_wit(src)?
+                    ok_files += 1u64
+                } catch {
+                    WitError { message, offset } => failures.push("${e.name}@${offset}: ${message}")
+                }
+            } else if e.kind is std.sys.FileKind.Dir {
+                try {
+                    let _ = resolve_wit_dir(full)?
+                    ok_dirs += 1u64
+                } catch {
+                    WitError { message, offset } => failures.push("dir:${e.name}@${offset}: ${message}")
+                    std.sys.IoError { kind, path } => failures.push("dir:${e.name} io:${path}")
+                    std.Malformed { .. } => failures.push("dir:${e.name} utf8:malformed")
+                }
+            }
+        }
+        if failures.len() > 0u64 {
+            for f in failures { std.sys.Stdio.eprintln("WIT UI FAIL: ${f}") }
+        }
+        assert failures.len() == 0u64
+        assert ok_files >= 55u64 && ok_dirs >= 10u64
+    }
+}
+
+test "Golem 1.5 full 66-file WIT world parses, resolves all 5 worlds, computes Canonical ABI, and generates bindings" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio } {
+        let golem_dir = "compiler/wit/testdata/golem-1.5"
+        assert std.sys.Fs.exists(golem_dir)?
+        let res = resolve_wit_dir(golem_dir)?
+        // Verify all 5 Golem 1.5 worlds exist and resolve cleanly.
+        let Option.Some(w_rust) = res.find_world("golem:rust/golem-rust") else { assert false; return }
+        let Option.Some(w_load) = res.find_world("golem:rust/golem-rust-load-snapshot") else { assert false; return }
+        let Option.Some(w_save) = res.find_world("golem:rust/golem-rust-save-snapshot") else { assert false; return }
+        let Option.Some(w_oplog) = res.find_world("golem:rust/golem-rust-oplog-processor") else { assert false; return }
+        let Option.Some(w_agentic) = res.find_world("golem:rust/golem-agentic") else { assert false; return }
+        assert res.worlds[w_rust.to_u64()].imports.len() >= 17u64
+        assert res.worlds[w_load.to_u64()].exports.len() == 1u64
+        assert res.worlds[w_save.to_u64()].exports.len() == 1u64
+        assert res.worlds[w_oplog.to_u64()].exports.len() == 1u64
+        assert res.worlds[w_agentic.to_u64()].exports.len() == 1u64
+        // Verify Canonical ABI signature calculation and Blood bindgen succeed across ALL interfaces.
+        assert res.interfaces.len() >= 40u64
+        let total_funcs: u64 = 0u64
+        for i in 0..res.interfaces.len() {
+            let iface = res.interfaces[i]
+            for f in iface.funcs {
+                let _ = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+                let _ = cabi_wasm_sig(res, f, AbiDirection.GuestExport)
+                total_funcs += 1u64
+            }
+            let code = generate_interface_bindings(res, i.to_u32(), "golem.gen")
+            assert code.contains("namespace golem.gen;")
+        }
+        assert total_funcs >= 100u64
+    }
+}

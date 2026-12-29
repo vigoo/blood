@@ -114,7 +114,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     let export_name: Option<str> = if (tail & TAIL_EXPORT) != 0 {
         let exp_at = r.at
         let ename = item_text(bs, mut r)?
-        if !blood.export_name_ok(ename) { fail Malformed { at: exp_at } }
+        if !blood.fn_export_name_ok(ename) { fail Malformed { at: exp_at } }
         Option<str>.Some { value: ename }
     } else { Option<str>.None }
     let (target_mask, signal_safe): (u8, bool) = if (tail & TAIL_TARGET) != 0 {
@@ -171,7 +171,7 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     for e in f.post { stack_put_expr(d, e, mut out, p, base + n + 1, ExprFrame { depth: 0 }, type_param_count)? }
     stack_put_expr(d, f.body, mut out, p, base + n, ExprFrame { depth: 0 }, type_param_count)?
     let export_flag: u8 = if f.export_name is Option.Some { value } {
-        if !blood.export_name_ok(value) { fail Malformed { at: out.len() } }
+        if !blood.fn_export_name_ok(value) { fail Malformed { at: out.len() } }
         TAIL_EXPORT
     } else { 0 }
     let intrinsic_flag: u8 = if f.intrinsic is Option.Some { value } {

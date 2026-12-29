@@ -1,0 +1,220 @@
+/// Minimal, bounds-checked core WebAssembly binary reader (`core_read.blood`).
+///
+/// Extracts a core `.wasm` module's function types, imports (`module`, `name`, `kind`, `type_idx`),
+/// and exports (`name`, `kind`, `idx`) so the Component Model encoder knows the exact imports and
+/// exports of a `wasm-ld`-linked core module.
+namespace blood.wasm;
+
+/// Error raised when reading a core `.wasm` module or encoding a WebAssembly Component.
+@derive(std.Eq, std.Show)
+pub struct ComponentError {
+    pub message: str,
+}
+
+/// Core WebAssembly value type byte.
+@derive(std.Eq, Copy)
+pub enum CoreValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
+}
+
+/// Core WebAssembly function type `(params) -> (results)`.
+@derive(std.Eq)
+pub struct CoreFuncType {
+    pub params: Vec<CoreValType>,
+    pub results: Vec<CoreValType>,
+}
+
+/// Core WebAssembly import/export entity kind.
+@derive(std.Eq, Copy)
+pub enum CoreExternKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+    Tag,
+}
+
+/// One core module import entry.
+@derive(std.Eq)
+pub struct CoreImport {
+    pub module: str,
+    pub name: str,
+    pub kind: CoreExternKind,
+    pub type_idx: u32,
+}
+
+/// One core module export entry.
+@derive(std.Eq)
+pub struct CoreExport {
+    pub name: str,
+    pub kind: CoreExternKind,
+    pub idx: u32,
+}
+
+/// Parsed summary of a core WebAssembly module.
+pub struct CoreModuleInfo {
+    pub types: Vec<CoreFuncType> = [],
+    pub imports: Vec<CoreImport> = [],
+    pub exports: Vec<CoreExport> = [],
+}
+
+/// Whether the core module exports a item with `name` and `kind`.
+pub fn CoreModuleInfo.has_export(info: CoreModuleInfo, name: str, kind: CoreExternKind) -> bool {
+    for e in info.exports {
+        if e.name == name && e.kind == kind { return true }
+    }
+    false
+}
+
+/// Look up the core `CoreFuncType` for an imported function.
+pub fn CoreModuleInfo.import_func_type(info: CoreModuleInfo, imp: CoreImport) -> Option<CoreFuncType> {
+    if !(imp.kind is CoreExternKind.Func) { return Option.None }
+    let idx = imp.type_idx.to_u64()
+    if idx < info.types.len() { Option.Some(info.types[idx].clone()) } else { Option.None }
+}
+
+priv fn read_byte(bs: [u8], mut pos: u64) -> u8 fails { ComponentError } {
+    if pos >= bs.len() { fail ComponentError { message: "unexpected EOF in core wasm module" } }
+    let b = bs[pos]
+    pos += 1u64
+    b
+}
+
+priv fn read_u32_leb(bs: [u8], mut pos: u64) -> u32 fails { ComponentError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        let b = read_byte(bs, mut pos)?
+        result = result | (((b & 0x7Fu8).to_u32()) << shift)
+        if (b & 0x80u8) == 0u8 { return result }
+        shift += 7u32
+        if shift >= 35u32 { fail ComponentError { message: "LEB128 u32 overflow in core wasm" } }
+    }
+}
+
+priv fn read_str(bs: [u8], mut pos: u64) -> str fails { ComponentError } {
+    let n = read_u32_leb(bs, mut pos)?.to_u64()
+    if n > bs.len() - pos { fail ComponentError { message: "truncated UTF-8 string in core wasm" } }
+    let s = try { std.text.from_utf8_slice(bs[pos..(pos + n)])? } catch {
+        std.Malformed { .. } => fail ComponentError { message: "invalid UTF-8 string in core wasm" }
+    }
+    pos += n
+    s
+}
+
+priv fn read_valtype(bs: [u8], mut pos: u64) -> CoreValType fails { ComponentError } {
+    let b = read_byte(bs, mut pos)?
+    match b {
+        0x7Fu8 => CoreValType.I32
+        0x7Eu8 => CoreValType.I64
+        0x7Du8 => CoreValType.F32
+        0x7Cu8 => CoreValType.F64
+        0x7Bu8 => CoreValType.V128
+        0x70u8 => CoreValType.FuncRef
+        0x6Fu8 => CoreValType.ExternRef
+        _ => fail ComponentError { message: "unsupported core wasm valtype byte ${b}" }
+    }
+}
+
+priv fn skip_limits(bs: [u8], mut pos: u64) fails { ComponentError } {
+    let flags = read_byte(bs, mut pos)?
+    let _ = read_u32_leb(bs, mut pos)?
+    if (flags & 1u8) != 0u8 {
+        let _ = read_u32_leb(bs, mut pos)?
+    }
+}
+
+/// Parse the `Type`, `Import`, and `Export` sections of a core `.wasm` binary.
+pub fn read_core_module(bs: [u8]) -> CoreModuleInfo fails { ComponentError } {
+    if bs.len() < 8u64 || bs[0] != 0x00u8 || bs[1] != 0x61u8 || bs[2] != 0x73u8 || bs[3] != 0x6Du8
+        || bs[4] != 0x01u8 || bs[5] != 0x00u8 || bs[6] != 0x00u8 || bs[7] != 0x00u8
+    {
+        fail ComponentError { message: "not a valid core WebAssembly v1 module" }
+    }
+    let info = CoreModuleInfo {}
+    let pos: u64 = 8u64
+    while pos < bs.len() {
+        let sec_id = read_byte(bs, mut pos)?
+        let sec_len = read_u32_leb(bs, mut pos)?.to_u64()
+        if sec_len > bs.len() - pos {
+            fail ComponentError { message: "truncated section ${sec_id} in core wasm" }
+        }
+        let sec_end = pos + sec_len
+        if sec_id == 1u8 {
+            // Type section
+            let count = read_u32_leb(bs, mut pos)?.to_u64()
+            for _ in 0..count {
+                let tag = read_byte(bs, mut pos)?
+                if tag != 0x60u8 {
+                    fail ComponentError { message: "unsupported core type tag ${tag}" }
+                }
+                let np = read_u32_leb(bs, mut pos)?.to_u64()
+                let params: Vec<CoreValType> = []
+                for _ in 0..np { params.push(read_valtype(bs, mut pos)?) }
+                let nr = read_u32_leb(bs, mut pos)?.to_u64()
+                let results: Vec<CoreValType> = []
+                for _ in 0..nr { results.push(read_valtype(bs, mut pos)?) }
+                info.types.push(CoreFuncType { params, results })
+            }
+        } else if sec_id == 2u8 {
+            // Import section
+            let count = read_u32_leb(bs, mut pos)?.to_u64()
+            for _ in 0..count {
+                let module = read_str(bs, mut pos)?
+                let name = read_str(bs, mut pos)?
+                let kind_b = read_byte(bs, mut pos)?
+                match kind_b {
+                    0x00u8 => {
+                        let tidx = read_u32_leb(bs, mut pos)?
+                        info.imports.push(CoreImport { module, name, kind: CoreExternKind.Func, type_idx: tidx })
+                    }
+                    0x01u8 => {
+                        let _ = read_byte(bs, mut pos)?
+                        skip_limits(bs, mut pos)?
+                        info.imports.push(CoreImport { module, name, kind: CoreExternKind.Table, type_idx: 0u32 })
+                    }
+                    0x02u8 => {
+                        skip_limits(bs, mut pos)?
+                        info.imports.push(CoreImport { module, name, kind: CoreExternKind.Memory, type_idx: 0u32 })
+                    }
+                    0x03u8 => {
+                        let _ = read_byte(bs, mut pos)?
+                        let _ = read_byte(bs, mut pos)?
+                        info.imports.push(CoreImport { module, name, kind: CoreExternKind.Global, type_idx: 0u32 })
+                    }
+                    0x04u8 => {
+                        let _ = read_byte(bs, mut pos)?
+                        let tidx = read_u32_leb(bs, mut pos)?
+                        info.imports.push(CoreImport { module, name, kind: CoreExternKind.Tag, type_idx: tidx })
+                    }
+                    _ => fail ComponentError { message: "unknown core import kind ${kind_b}" }
+                }
+            }
+        } else if sec_id == 7u8 {
+            // Export section
+            let count = read_u32_leb(bs, mut pos)?.to_u64()
+            for _ in 0..count {
+                let name = read_str(bs, mut pos)?
+                let kind_b = read_byte(bs, mut pos)?
+                let idx = read_u32_leb(bs, mut pos)?
+                let kind = match kind_b {
+                    0x00u8 => CoreExternKind.Func
+                    0x01u8 => CoreExternKind.Table
+                    0x02u8 => CoreExternKind.Memory
+                    0x03u8 => CoreExternKind.Global
+                    0x04u8 => CoreExternKind.Tag
+                    _ => fail ComponentError { message: "unknown core export kind ${kind_b}" }
+                }
+                info.exports.push(CoreExport { name, kind, idx })
+            }
+        }
+        pos = sec_end
+    }
+    info
+}

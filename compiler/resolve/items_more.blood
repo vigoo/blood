@@ -134,7 +134,7 @@ priv fn refuse_fn_attr(
         _ => {
             if is_intrinsic { return refuse_attr(a, owner, "`@inline`, `@overflow`, `@budget`") }
             let allowed: str = "`@inline`, `@cold`, `@overflow`, `@budget`"
-            if top_level { allowed.push(", `@export`, `@c_fn`, `@target`, `@interpolator`, `@derive`") }
+            if top_level { allowed.push(", `@export`, `@wasm_export`, `@c_fn`, `@target`, `@interpolator`, `@derive`") }
             if in_std_realm_trusted(c.ns, c.self_key.bind_ns, c.path, c.trust) {
                 allowed.push(", `@target_feature`")
                 if top_level { allowed.push(", `@lang`") }
@@ -278,6 +278,31 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             export_span = Option.Some(a.span)
             signal_safe = item_export_signal_safe(c, a)?
         }
+        "wasm_export" => {
+            if policy is ExportPolicy.Forbidden {
+                fail word_reject(blood.Code.ExternSignature, a.span, "@wasm_export is only valid on a top-level function")
+            }
+            if export_name is Option.Some {
+                let msg = "duplicate export attribute; a function may carry at most one @export, @c_fn or @wasm_export"
+                match export_span {
+                    Option.Some(ps) => fail dup_reject_at(a.span, ps, msg),
+                    Option.None => fail word_reject(blood.Code.DuplicateDefinition, a.span, msg),
+                }
+            }
+            if a.args.len() != 1 || a.args[0].key != "" {
+                fail word_reject(blood.Code.ExternSignature, a.span, "@wasm_export requires a single string literal export name, e.g. @wasm_export(\"wasi:cli/run@0.2.6#run\")")
+            }
+            if a.args[0].value.index() >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            let wname: str = match c.s.exprs[a.args[0].value.index()].kind {
+                .Lit { spelling } if blood.is_string_literal(spelling) => attr_text(spelling, a.span)?
+                _ => fail word_reject(blood.Code.ExternSignature, a.span, "@wasm_export name must be a string literal")
+            }
+            if !blood.wasm_export_name_ok(wname) {
+                fail word_reject(blood.Code.ExternSignature, a.span, "invalid @wasm_export name `$wname`: must be non-empty UTF-8 without NUL, CR, or LF")
+            }
+            export_name = Option.Some(blood.wasm_export_spell(wname))
+            export_span = Option.Some(a.span)
+        }
         "target" => {
             if target_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @target attribute; list every OS in one @target") }
             let (mask, _) = item_target_mask(c, [a.clone()])?
@@ -323,7 +348,16 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     // pain #185: a `@c_fn` C reaches only through a `@target` op's address exists only on that OS;
     // `Emit` cuts its body to a trap elsewhere, so the body needs no `target_os()` guard of its own.
     if target_span is Option.Some(at) && (export_name is Option.None || policy is ExportPolicy.Forbidden) {
-        fail word_reject(blood.Code.UnsupportedType, at, "@target marks a foreign op or a top-level @c_fn/@export function: one C reaches only on those OSes")
+        fail word_reject(blood.Code.UnsupportedType, at, "@target marks a foreign op or a top-level @c_fn/@export/@wasm_export function: one C or Wasm reaches only on those OSes")
+    }
+    if export_name is Option.Some(ename) && blood.wasm_export_strip(ename) is Option.Some {
+        if target_span is Option.Some(at) {
+            if (target_mask & blood.TARGET_WASM_ALL_MASK) != target_mask {
+                fail word_reject(blood.Code.UnsupportedType, at, "@wasm_export can only target WebAssembly OSes (\"wasm\", \"wasm-freestanding\", \"wasip1\", \"wasip2\")")
+            }
+        } else {
+            target_mask = blood.TARGET_WASM_ALL_MASK
+        }
     }
     if target_features_span is Option.Some(at) {
         if inline_always || inline_hint {
@@ -365,7 +399,7 @@ pub fn item_target_mask(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (u8, Vec<blood
                 a.span, prev, "duplicate @target attribute; list every OS in one @target",
             )
         }
-        let bad = word_reject(blood.Code.UnsupportedType, a.span, "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\", \"wasm-freestanding\" or \"wasip1\", one or more times")
+        let bad = word_reject(blood.Code.UnsupportedType, a.span, "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\", \"wasm-freestanding\", \"wasip1\" or \"wasip2\", one or more times")
         if a.args.len() == 0 { fail bad }
         let these: u8 = 0u8
         for arg in a.args {

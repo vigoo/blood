@@ -56,7 +56,7 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
         .Aarch64Linux | .Aarch64Android =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .Aarch64))
-        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .None
+        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi | .Wasm32WasiP2 => .None
     }
 }
 
@@ -1173,6 +1173,9 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
     if target is LlvmTarget.Wasm32Wasi {
         out.push("define i32 @__main_argc_argv(i32 %argc, ptr %argv) #0 {\nentry:\n  %r = call i32 @main(i32 %argc, ptr %argv, ptr null)\n  ret i32 %r\n}\n")
         out.push("define weak void @_start() #0 {\nentry:\n  %ec = call i32 @__main_argc_argv(i32 0, ptr null)\n  %nz = icmp ne i32 %ec, 0\n  br i1 %nz, label %exit, label %ok\nexit:\n  call void @__wasi_proc_exit(i32 %ec)\n  unreachable\nok:\n  ret void\n}\n")
+    } else if target is LlvmTarget.Wasm32WasiP2 {
+        out.push("@llvm.used = appending global [1 x ptr] [ptr @__bwe_wasi_cli_run], section \"llvm.metadata\"\n")
+        out.push("define i32 @__bwe_wasi_cli_run() \"wasm-export-name\"=\"wasi:cli/run@0.2.6#run\" #0 {\nentry:\n  %ec = call i32 @main(i32 0, ptr null, ptr null)\n  %nz = icmp ne i32 %ec, 0\n  %res = zext i1 %nz to i32\n  ret i32 %res\n}\n")
     }
     if test_done is .Emit { push_entry_test_done_helpers(mut out, target) }
     out

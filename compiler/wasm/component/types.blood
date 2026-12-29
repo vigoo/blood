@@ -1,0 +1,319 @@
+/// WIT (`blood.wit.WitResolve`) to Component Model binary type translator.
+namespace blood.wasm;
+
+/// Type-encoding scope tracking component-level or instance-type-local type indices.
+priv struct TypeScope {
+    count: u32 = 0u32,
+    type_map: Map<u32, u32> = Map.new(),
+    outer_types: Map<u32, u32> = Map.new(),
+    cur_iface: Option<u32> = Option.None,
+    entries: Vec<Vec<u8>> = [],
+    inst: InstanceTypeBuilder = InstanceTypeBuilder.new(),
+}
+
+priv fn TypeScope.emit_defined(mut scope: TypeScope, bytes: Vec<u8>, is_inst: bool) -> u32 {
+    if is_inst {
+        let idx = scope.inst.add_type(bytes[..])
+        scope.count = scope.inst.type_count
+        idx
+    } else {
+        let idx = scope.count
+        scope.count += 1u32
+        scope.entries.push(bytes.clone())
+        idx
+    }
+}
+
+priv fn encode_prim_valtype(ty: blood.wit.ResolvedType) -> Option<u8> {
+    match ty {
+        blood.wit.ResolvedType.Bool => Option.Some(0x7Fu8)
+        blood.wit.ResolvedType.S8 => Option.Some(0x7Eu8)
+        blood.wit.ResolvedType.U8 => Option.Some(0x7Du8)
+        blood.wit.ResolvedType.S16 => Option.Some(0x7Cu8)
+        blood.wit.ResolvedType.U16 => Option.Some(0x7Bu8)
+        blood.wit.ResolvedType.S32 => Option.Some(0x7Au8)
+        blood.wit.ResolvedType.U32 => Option.Some(0x79u8)
+        blood.wit.ResolvedType.S64 => Option.Some(0x78u8)
+        blood.wit.ResolvedType.U64 => Option.Some(0x77u8)
+        blood.wit.ResolvedType.F32 => Option.Some(0x76u8)
+        blood.wit.ResolvedType.F64 => Option.Some(0x75u8)
+        blood.wit.ResolvedType.Char => Option.Some(0x74u8)
+        blood.wit.ResolvedType.String => Option.Some(0x73u8)
+        blood.wit.ResolvedType.ErrorContext => Option.Some(0x64u8)
+        blood.wit.ResolvedType.Id { .. } => Option.None
+    }
+}
+
+priv fn push_comp_valtype(mut out: Vec<u8>, res: blood.wit.WitResolve, mut scope: TypeScope, ty: blood.wit.ResolvedType, is_inst: bool) fails { ComponentError } {
+    let d = res.dealias(ty)
+    if encode_prim_valtype(d) is Option.Some(pb) {
+        out.push(pb)
+        return
+    }
+    let blood.wit.ResolvedType.Id { id } = d else {
+        fail ComponentError { message: "unexpected type in component valtype encoder" }
+    }
+    let tidx = encode_wit_typedef(res, mut scope, id, is_inst)?
+    push_i32_sleb(mut out, tidx.to_i32())
+}
+
+priv fn encode_wit_typedef(res: blood.wit.WitResolve, mut scope: TypeScope, id: u32, is_inst: bool) -> u32 fails { ComponentError } {
+    if scope.type_map.get_cloned(id) is Option.Some(existing) {
+        return existing
+    }
+    let td = res.types[id.to_u64()]
+    // Cross-interface type/resource reference inside an InstanceType: alias from outer component scope.
+    if is_inst && td.iface is Option.Some(owner_iid) && scope.cur_iface is Option.Some(cur_iid) && owner_iid != cur_iid {
+        let Option.Some(outer_idx) = scope.outer_types.get_cloned(id) else {
+            let tname = match td.name { Option.Some(n) => n, Option.None => "#${id}" }
+            fail ComponentError { message: "missing outer component alias for imported type '${tname}'" }
+        }
+        let local_alias = scope.inst.alias_outer_type(outer_idx)
+        scope.count = scope.inst.type_count
+        if td.name is Option.Some(tname) {
+            let exp_idx = scope.inst.export_type_eq(tname, local_alias)
+            scope.count = scope.inst.type_count
+            scope.type_map.insert(id, exp_idx)
+            return exp_idx
+        }
+        scope.type_map.insert(id, local_alias)
+        return local_alias
+    }
+    let enc: Vec<u8> = []
+    match td.kind {
+        blood.wit.ResolvedTypeDefKind.Record { fields } => {
+            enc.push(0x72u8)
+            push_u32_leb(mut enc, fields.len().to_u32())
+            for f in fields {
+                push_wasm_str(mut enc, f.name)
+                push_comp_valtype(mut enc, res, mut scope, f.ty, is_inst)?
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+            enc.push(0x71u8)
+            push_u32_leb(mut enc, cases.len().to_u32())
+            for c in cases {
+                push_wasm_str(mut enc, c.name)
+                match c.ty {
+                    Option.Some(ct) => { enc.push(0x01u8); push_comp_valtype(mut enc, res, mut scope, ct, is_inst)? }
+                    Option.None => enc.push(0x00u8)
+                }
+                enc.push(0x00u8) // refines = None
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.List { elem } => {
+            enc.push(0x70u8)
+            push_comp_valtype(mut enc, res, mut scope, elem, is_inst)?
+        }
+        blood.wit.ResolvedTypeDefKind.FixedList { elem, len } => {
+            enc.push(0x67u8)
+            push_comp_valtype(mut enc, res, mut scope, elem, is_inst)?
+            push_u32_leb(mut enc, len)
+        }
+        blood.wit.ResolvedTypeDefKind.Future { elem } => {
+            enc.push(0x65u8)
+            match elem {
+                Option.Some(t) => { enc.push(0x01u8); push_comp_valtype(mut enc, res, mut scope, t, is_inst)? }
+                Option.None => enc.push(0x00u8)
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.Stream { elem } => {
+            enc.push(0x66u8)
+            match elem {
+                Option.Some(t) => { enc.push(0x01u8); push_comp_valtype(mut enc, res, mut scope, t, is_inst)? }
+                Option.None => enc.push(0x00u8)
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.Map { key, value } => {
+            enc.push(0x63u8)
+            push_comp_valtype(mut enc, res, mut scope, key, is_inst)?
+            push_comp_valtype(mut enc, res, mut scope, value, is_inst)?
+        }
+        blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+            enc.push(0x6Fu8)
+            push_u32_leb(mut enc, elems.len().to_u32())
+            for e in elems { push_comp_valtype(mut enc, res, mut scope, e, is_inst)? }
+        }
+        blood.wit.ResolvedTypeDefKind.Flags { flags } => {
+            enc.push(0x6Eu8)
+            push_u32_leb(mut enc, flags.len().to_u32())
+            for fl in flags { push_wasm_str(mut enc, fl) }
+        }
+        blood.wit.ResolvedTypeDefKind.Enum { cases } => {
+            enc.push(0x6Du8)
+            push_u32_leb(mut enc, cases.len().to_u32())
+            for c in cases { push_wasm_str(mut enc, c) }
+        }
+        blood.wit.ResolvedTypeDefKind.Option { elem } => {
+            enc.push(0x6Bu8)
+            push_comp_valtype(mut enc, res, mut scope, elem, is_inst)?
+        }
+        blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+            enc.push(0x6Au8)
+            match ok {
+                Option.Some(t) => { enc.push(0x01u8); push_comp_valtype(mut enc, res, mut scope, t, is_inst)? }
+                Option.None => enc.push(0x00u8)
+            }
+            match err {
+                Option.Some(t) => { enc.push(0x01u8); push_comp_valtype(mut enc, res, mut scope, t, is_inst)? }
+                Option.None => enc.push(0x00u8)
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.Own { resource } => {
+            let ridx = encode_wit_typedef(res, mut scope, resource, is_inst)?
+            enc.push(0x69u8)
+            push_u32_leb(mut enc, ridx)
+        }
+        blood.wit.ResolvedTypeDefKind.Borrow { resource } => {
+            let ridx = encode_wit_typedef(res, mut scope, resource, is_inst)?
+            enc.push(0x68u8)
+            push_u32_leb(mut enc, ridx)
+        }
+        blood.wit.ResolvedTypeDefKind.Resource => {
+            if !is_inst {
+                fail ComponentError { message: "resource type must be declared inside an instance type" }
+            }
+            let rname = match td.name { Option.Some(n) => n, Option.None => "resource" }
+            let idx = scope.inst.export_resource(rname)
+            scope.count = scope.inst.type_count
+            scope.type_map.insert(id, idx)
+            return idx
+        }
+        blood.wit.ResolvedTypeDefKind.Alias { target } => {
+            if encode_prim_valtype(res.dealias(target)) is Option.Some(pb) {
+                enc.push(pb)
+            } else {
+                let d = res.dealias(target)
+                let blood.wit.ResolvedType.Id { id: target_id } = d else {
+                    fail ComponentError { message: "cannot encode alias target" }
+                }
+                let inner_idx = encode_wit_typedef(res, mut scope, target_id, is_inst)?
+                if is_inst && td.name is Option.Some(tname) {
+                    let exp_idx = scope.inst.export_type_eq(tname, inner_idx)
+                    scope.count = scope.inst.type_count
+                    scope.type_map.insert(id, exp_idx)
+                    return exp_idx
+                }
+                scope.type_map.insert(id, inner_idx)
+                return inner_idx
+            }
+        }
+    }
+    let idx = scope.emit_defined(enc, is_inst)
+    if is_inst && td.name is Option.Some(tname) {
+        let exp_idx = scope.inst.export_type_eq(tname, idx)
+        scope.count = scope.inst.type_count
+        scope.type_map.insert(id, exp_idx)
+        return exp_idx
+    }
+    scope.type_map.insert(id, idx)
+    idx
+}
+
+priv fn encode_func_type(res: blood.wit.WitResolve, mut scope: TypeScope, f: blood.wit.ResolvedFunc, is_inst: bool) -> u32 fails { ComponentError } {
+    let enc: Vec<u8> = [0x40u8]
+    push_u32_leb(mut enc, f.params.len().to_u32())
+    for p in f.params {
+        push_wasm_str(mut enc, p.name)
+        push_comp_valtype(mut enc, res, mut scope, p.ty, is_inst)?
+    }
+    match f.result {
+        Option.Some(rt) => {
+            enc.push(0x00u8)
+            push_comp_valtype(mut enc, res, mut scope, rt, is_inst)?
+        }
+        Option.None => {
+            enc.push(0x01u8)
+            enc.push(0x00u8)
+        }
+    }
+    scope.emit_defined(enc, is_inst)
+}
+
+priv fn func_needs_memory(res: blood.wit.WitResolve, f: blood.wit.ResolvedFunc, dir: blood.wit.AbiDirection) -> bool {
+    let sig = blood.wit.cabi_wasm_sig(res, f, dir)
+    if sig.indirect_params || sig.retptr { return true }
+    for p in f.params {
+        if blood.wit.cabi_owns_memory(res, p.ty) { return true }
+    }
+    if f.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt) { return true }
+    false
+}
+
+priv fn collect_type_deps(res: blood.wit.WitResolve, ty: blood.wit.ResolvedType, mut out: Set<u32>, mut seen: Set<u32>) {
+    let blood.wit.ResolvedType.Id { id } = ty else { return }
+    if !seen.insert(id) { return }
+    let td = res.types[id.to_u64()]
+    if td.iface is Option.Some(iid) { let _ = out.insert(iid) }
+    match td.kind {
+        blood.wit.ResolvedTypeDefKind.Record { fields } => {
+            for f in fields { collect_type_deps(res, f.ty, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_type_deps(res, ct, mut out, mut seen) }
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.List { elem } | blood.wit.ResolvedTypeDefKind.FixedList { elem, .. } | blood.wit.ResolvedTypeDefKind.Option { elem } => {
+            collect_type_deps(res, elem, mut out, mut seen)
+        }
+        blood.wit.ResolvedTypeDefKind.Future { elem } | blood.wit.ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(t) { collect_type_deps(res, t, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Map { key, value } => {
+            collect_type_deps(res, key, mut out, mut seen)
+            collect_type_deps(res, value, mut out, mut seen)
+        }
+        blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(t) { collect_type_deps(res, t, mut out, mut seen) }
+            if err is Option.Some(t) { collect_type_deps(res, t, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_type_deps(res, e, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Own { resource } | blood.wit.ResolvedTypeDefKind.Borrow { resource } => {
+            collect_type_deps(res, blood.wit.ResolvedType.Id { id: resource }, mut out, mut seen)
+        }
+        blood.wit.ResolvedTypeDefKind.Alias { target } => collect_type_deps(res, target, mut out, mut seen)
+        _ => ()
+    }
+}
+
+priv fn collect_iface_type_deps(res: blood.wit.WitResolve, iid: u32, mut out: Set<u32>) {
+    let seen: Set<u32> = Set.new()
+    for ti in 0..res.types.len() {
+        let td = res.types[ti]
+        if td.iface == Option.Some(iid) {
+            collect_type_deps(res, blood.wit.ResolvedType.Id { id: ti.to_u32() }, mut out, mut seen)
+        }
+    }
+    let iface = res.interfaces[iid.to_u64()]
+    for f in iface.funcs {
+        for p in f.params { collect_type_deps(res, p.ty, mut out, mut seen) }
+        if f.result is Option.Some(rt) { collect_type_deps(res, rt, mut out, mut seen) }
+    }
+}
+
+priv fn topo_visit_iface(
+    res: blood.wit.WitResolve,
+    iid: u32,
+    needed: Set<u32>,
+    key_map: Map<u32, str>,
+    mut seen: Set<u32>,
+    mut out: Vec<(str, u32)>,
+) {
+    if !seen.insert(iid) { return }
+    let deps: Set<u32> = Set.new()
+    collect_iface_type_deps(res, iid, mut deps)
+    for ii in 0..res.interfaces.len() {
+        let did = ii.to_u32()
+        if did != iid && deps.contains(did) && needed.contains(did) {
+            topo_visit_iface(res, did, needed, key_map, mut seen, mut out)
+        }
+    }
+    let key = match key_map.get_cloned(iid) {
+        Option.Some(k) => k
+        Option.None => res.interfaces[iid.to_u64()].full_name()
+    }
+    out.push((key, iid))
+}

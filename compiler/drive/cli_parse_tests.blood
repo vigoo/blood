@@ -2653,6 +2653,10 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
         Command.Build { kind, emit_header, .. } => assert kind is blood.drive_core.LinkKind.CDylib && emit_header == Option.Some("a.h")
         _ => assert false
     }
+    match pa(["build", "app.main", "-o", "out", "--emit=component", "--target", "wasm32-wasip2"])?.cmd {
+        Command.Build { kind, target, emit_ir, .. } => assert kind is blood.drive_core.LinkKind.Component && target == "wasm32-wasip2" && !emit_ir
+        _ => assert false
+    }
     match pa(["build", "app.main", "-o", "out", "--emit=staticlib", "--rt-prefix", "app"])?.cmd {
         Command.Build { kind, rt_prefix, .. } => assert kind is blood.drive_core.LinkKind.StaticLib && rt_prefix == "app"
         _ => assert false
@@ -2668,7 +2672,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib, component or ir"
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2723,8 +2727,8 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let build_usage = help_line_for_verb(bh, "usage: blood build")
     let build_flags = help_line_for_verb(bh, "flags:")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
-    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
-    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir | --export-rt]")
+    assert bh.contains("--emit exe|dylib|cdylib|staticlib|component|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|component|ir")
+    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|component|ir | --export-rt]")
     assert has_flag_token(build_flags, "--export-rt")
     assert !build_flags.contains("--export-rt=")
     assert !build_flags.contains("--export-rt[")

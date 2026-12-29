@@ -313,6 +313,9 @@ priv fn dns_enter_blocking() -> std.rt.BlockToken {
 pub layer std.sys.Dns.Live: std.sys.Dns {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         std.sys.dns_validate_host(host)?
+        if std.os.target() is .Wasm {
+            return wasi_dns_resolve(host)?
+        }
         let hints: std.sys.CAddrInfo = std.sys.CAddrInfo {
             flags: 0,
             family: std.os.AF_UNSPEC,

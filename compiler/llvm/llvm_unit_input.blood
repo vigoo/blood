@@ -208,7 +208,7 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
         try { check_export_signature(nominal_unit_module(input.types, input.structs, input.enums, 1), input.function, c_name)? } catch {
             ExportFault { reason } => fail BodyGap { reason }
         }
-        claim_raw_sym_set(mut seen_syms, mut has_derived, "@$c_name", "export")?
+        claim_raw_sym_set(mut seen_syms, mut has_derived, "@${wasm_export_llvm_sym_for(c_name)}", "export")?
     }
     if input.function.fails is Option.Some(fen) {
         let fe = input.self_sym.fail_exit_sym ?? fail BodyGap { reason: "missing self fail_exit symbol in UnitInput" }

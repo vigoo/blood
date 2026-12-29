@@ -193,6 +193,7 @@ priv fn lp_kind_tag(k: blood.drive_core.LinkKind) -> str {
         .Dylib => "dylib"
         .CDylib => "cdylib"
         .StaticLib => "staticlib"
+        .Component => "component"
     }
 }
 

@@ -1,0 +1,744 @@
+/// Recursive-descent lexer and parser for WIT 0.2 (WebAssembly Interface Types).
+///
+/// Supports the full WIT 0.2 grammar: packages (top-level & nested), interfaces, worlds,
+/// `use`, `import`, `export`, `include ... with`, `record`, `variant`, `enum`, `flags`,
+/// `resource` (`constructor`, methods, `static`), `type` aliases, `%escaped` identifiers,
+/// nested `/* ... */` block comments, and `@since`/`@unstable`/`@deprecated` feature gates.
+namespace blood.wit;
+
+@derive(std.Eq, Copy)
+priv enum TokKind {
+    Ident,
+    Int,
+    Colon,
+    Semicolon,
+    Comma,
+    Dot,
+    Slash,
+    At,
+    Equals,
+    Arrow,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LAngle,
+    RAngle,
+    Star,
+    Underscore,
+    Eof,
+}
+
+priv struct Tok {
+    kind: TokKind,
+    text: str,
+    pos: u64,
+    escaped: bool = false,
+}
+
+priv struct WitParser {
+    src: str,
+    pos: u64,
+    cur: Tok,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_ws_and_comments(src: str, mut pos: u64) fails { WitError } {
+    let n = src.len()
+    while pos < n {
+        let b = src.byte(pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1u64
+        } else if b == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            pos += 2u64
+            while pos < n && src.byte(pos) != '\n' { pos += 1u64 }
+        } else if b == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '*' {
+            let start = pos
+            pos += 2u64
+            let depth: u64 = 1u64
+            while pos < n && depth > 0u64 {
+                if src.byte(pos) == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '*' {
+                    depth += 1u64
+                    pos += 2u64
+                } else if src.byte(pos) == '*' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+                    depth -= 1u64
+                    pos += 2u64
+                } else {
+                    pos += 1u64
+                }
+            }
+            if depth != 0u64 {
+                fail WitError { message: "unterminated block comment", offset: start }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lex_next(src: str, mut pos: u64) -> Tok fails { WitError } {
+    skip_ws_and_comments(src, mut pos)?
+    let n = src.len()
+    if pos >= n {
+        return Tok { kind: TokKind.Eof, text: "", pos }
+    }
+    let start = pos
+    let b = src.byte(pos)
+    if b == '%' {
+        pos += 1u64
+        if pos >= n || !is_ident_start(src.byte(pos)) {
+            fail WitError { message: "expected identifier after '%'", offset: start }
+        }
+        let id_start = pos
+        while pos < n && is_ident_cont(src.byte(pos)) { pos += 1u64 }
+        return Tok { kind: TokKind.Ident, text: src[id_start..pos].clone(), pos: start, escaped: true }
+    }
+    if is_ident_start(b) {
+        while pos < n && is_ident_cont(src.byte(pos)) { pos += 1u64 }
+        return Tok { kind: TokKind.Ident, text: src[start..pos].clone(), pos: start }
+    }
+    if is_digit(b) {
+        while pos < n && is_digit(src.byte(pos)) { pos += 1u64 }
+        return Tok { kind: TokKind.Int, text: src[start..pos].clone(), pos: start }
+    }
+    if b == '-' && pos + 1u64 < n && src.byte(pos + 1u64) == '>' {
+        pos += 2u64
+        return Tok { kind: TokKind.Arrow, text: "->", pos: start }
+    }
+    pos += 1u64
+    let kind = match b {
+        ':' => TokKind.Colon
+        ';' => TokKind.Semicolon
+        ',' => TokKind.Comma
+        '.' => TokKind.Dot
+        '/' => TokKind.Slash
+        '@' => TokKind.At
+        '=' => TokKind.Equals
+        '{' => TokKind.LBrace
+        '}' => TokKind.RBrace
+        '(' => TokKind.LParen
+        ')' => TokKind.RParen
+        '<' => TokKind.LAngle
+        '>' => TokKind.RAngle
+        '*' => TokKind.Star
+        '_' => TokKind.Underscore
+        _ => fail WitError { message: "unexpected character in WIT source", offset: start }
+    }
+    Tok { kind, text: src[start..pos].clone(), pos: start }
+}
+
+priv fn WitParser.new(src: str) -> WitParser fails { WitError } {
+    let pos: u64 = 0u64
+    let cur = lex_next(src, mut pos)?
+    WitParser { src: src.clone(), pos, cur }
+}
+
+priv fn WitParser.bump(mut p: WitParser) -> Tok fails { WitError } {
+    let prev = p.cur.clone()
+    p.cur = lex_next(p.src, mut p.pos)?
+    prev
+}
+
+priv fn WitParser.is_kw(p: WitParser, kw: str) -> bool {
+    p.cur.kind is TokKind.Ident && !p.cur.escaped && p.cur.text == kw
+}
+
+priv fn WitParser.eat(mut p: WitParser, kind: TokKind) -> bool fails { WitError } {
+    if p.cur.kind == kind {
+        let _ = p.bump()?
+        return true
+    }
+    false
+}
+
+priv fn WitParser.eat_kw(mut p: WitParser, kw: str) -> bool fails { WitError } {
+    if p.is_kw(kw) {
+        let _ = p.bump()?
+        return true
+    }
+    false
+}
+
+priv fn WitParser.expect(mut p: WitParser, kind: TokKind, what: str) -> Tok fails { WitError } {
+    if p.cur.kind != kind {
+        fail WitError { message: "expected ${what}, found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    p.bump()?
+}
+
+priv fn WitParser.expect_ident(mut p: WitParser) -> str fails { WitError } {
+    if !(p.cur.kind is TokKind.Ident) {
+        fail WitError { message: "expected identifier, found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    p.bump()?.text
+}
+
+priv fn WitParser.expect_kw(mut p: WitParser, kw: str) fails { WitError } {
+    if !p.is_kw(kw) {
+        fail WitError { message: "expected '${kw}', found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    let _ = p.bump()?
+}
+
+/// Skip optional WIT feature-gate attributes: `@since(version = 0.2.0)`, `@unstable(feature = foo)`,
+/// `@deprecated(version = 0.2.0)`.
+priv fn WitParser.skip_gates(mut p: WitParser) fails { WitError } {
+    while p.cur.kind is TokKind.At {
+        let _ = p.bump()?
+        let _ = p.expect_ident()?
+        let _ = p.expect(TokKind.LParen, "'('")?
+        let depth: u64 = 1u64
+        while depth > 0u64 {
+            if p.cur.kind is TokKind.Eof {
+                fail WitError { message: "unterminated '@' gate attribute", offset: p.cur.pos }
+            }
+            if p.cur.kind is TokKind.LParen { depth += 1u64 }
+            else if p.cur.kind is TokKind.RParen { depth -= 1u64 }
+            let _ = p.bump()?
+        }
+    }
+}
+
+/// Parse a semver token sequence after `@` (e.g. `0.2.6`, `0.2.0-rc-2023-11-10`, `1.0.1--`, `1.0.1-a+a`).
+priv fn WitParser.parse_semver(mut p: WitParser) -> str fails { WitError } {
+    let start_pos = p.cur.pos
+    let major = p.expect(TokKind.Int, "major version")?.text
+    let _ = p.expect(TokKind.Dot, "'.'")?
+    let minor = p.expect(TokKind.Int, "minor version")?.text
+    let _ = p.expect(TokKind.Dot, "'.'")?
+    if !(p.cur.kind is TokKind.Int) {
+        fail WitError { message: "expected patch version, found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    let patch_text = p.cur.text.clone()
+    let end = p.cur.pos + patch_text.len()
+    let out: str = "${major}.${minor}.${patch_text}"
+    // Consume any contiguous pre-release/build suffix (`-rc.1`, `--`, `+meta`) BEFORE lexing next token.
+    let scan = end
+    if scan < p.src.len() && (p.src.byte(scan) == '-' || p.src.byte(scan) == '+') {
+        while scan < p.src.len() {
+            let c = p.src.byte(scan)
+            if is_ident_cont(c) || c == '.' || c == '+' { scan += 1u64 } else { break }
+        }
+        out.push(p.src[end..scan])
+    }
+    p.pos = scan
+    p.cur = lex_next(p.src, mut p.pos)?
+    if out.len() == 0u64 {
+        fail WitError { message: "invalid semver", offset: start_pos }
+    }
+    out
+}
+
+/// Parse `ns:name` or `ns:name@ver` (also supports nested namespaces `a:b:c@ver`).
+priv fn WitParser.parse_pkg_name(mut p: WitParser) -> WitPkgName fails { WitError } {
+    let ns = p.expect_ident()?
+    let _ = p.expect(TokKind.Colon, "':'")?
+    let name = p.expect_ident()?
+    while p.eat(TokKind.Colon)? {
+        ns.push(":")
+        ns.push(name)
+        name = p.expect_ident()?
+    }
+    let version: Option<str> = if p.eat(TokKind.At)? {
+        Option.Some(p.parse_semver()?)
+    } else {
+        Option.None
+    }
+    WitPkgName { ns, name, version }
+}
+
+/// Parse a local `name` or package-qualified `ns:pkg/name` or `ns:pkg/name@ver`.
+priv fn WitParser.parse_path(mut p: WitParser) -> WitPath fails { WitError } {
+    let first = p.expect_ident()?
+    if p.eat(TokKind.Colon)? {
+        let ns = first
+        let pkg_name = p.expect_ident()?
+        while p.eat(TokKind.Colon)? {
+            ns.push(":")
+            ns.push(pkg_name)
+            pkg_name = p.expect_ident()?
+        }
+        let _ = p.expect(TokKind.Slash, "'/'")?
+        let item_name = p.expect_ident()?
+        let version: Option<str> = if p.eat(TokKind.At)? {
+            Option.Some(p.parse_semver()?)
+        } else {
+            Option.None
+        }
+        WitPath { pkg: Option.Some(WitPkgName { ns, name: pkg_name, version }), name: item_name }
+    } else {
+        WitPath { pkg: Option.None, name: first }
+    }
+}
+
+priv fn WitParser.parse_use(mut p: WitParser) -> WitUse fails { WitError } {
+    p.expect_kw("use")?
+    let path = p.parse_path()?
+    let _ = p.expect(TokKind.Dot, "'.'")?
+    let _ = p.expect(TokKind.LBrace, "'{'")?
+    let names: Vec<WitUseName> = []
+    while !(p.cur.kind is TokKind.RBrace) {
+        let name = p.expect_ident()?
+        let alias: Option<str> = if p.eat_kw("as")? {
+            Option.Some(p.expect_ident()?)
+        } else {
+            Option.None
+        }
+        names.push(WitUseName { name, alias })
+        if !p.eat(TokKind.Comma)? { break }
+    }
+    let _ = p.expect(TokKind.RBrace, "'}'")?
+    let _ = p.expect(TokKind.Semicolon, "';'")?
+    WitUse { path, names }
+}
+
+priv fn WitParser.parse_type(mut p: WitParser) -> WitAstType fails { WitError } {
+    if !(p.cur.kind is TokKind.Ident) {
+        fail WitError { message: "expected type, found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    let tok = p.bump()?
+    let name = tok.text
+    if tok.escaped {
+        return WitAstType.Named { name }
+    }
+    match name {
+        "bool" => WitAstType.Bool
+        "u8" => WitAstType.U8
+        "u16" => WitAstType.U16
+        "u32" => WitAstType.U32
+        "u64" => WitAstType.U64
+        "s8" => WitAstType.S8
+        "s16" => WitAstType.S16
+        "s32" => WitAstType.S32
+        "s64" => WitAstType.S64
+        "f32" | "float32" => WitAstType.F32
+        "f64" | "float64" => WitAstType.F64
+        "char" => WitAstType.Char
+        "string" => WitAstType.String
+        "error-context" => WitAstType.ErrorContext
+        "list" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let elem = p.parse_type()?
+            if p.eat(TokKind.Comma)? {
+                let ntok = p.expect(TokKind.Int, "fixed list length")?
+                let len = parse_u32_decimal(ntok.text, ntok.pos)?
+                let _ = p.expect(TokKind.RAngle, "'>'")?
+                return WitAstType.FixedList { elem, len }
+            }
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.List { elem }
+        }
+        "option" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let elem = p.parse_type()?
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Option { elem }
+        }
+        "result" => {
+            if !p.eat(TokKind.LAngle)? {
+                return WitAstType.Result { ok: Option.None, err: Option.None }
+            }
+            let ok = if p.eat(TokKind.Underscore)? {
+                Option<WitAstType>.None
+            } else {
+                Option.Some(p.parse_type()?)
+            }
+            let err = if p.eat(TokKind.Comma)? {
+                if p.eat(TokKind.Underscore)? {
+                    Option<WitAstType>.None
+                } else {
+                    Option.Some(p.parse_type()?)
+                }
+            } else {
+                Option<WitAstType>.None
+            }
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Result { ok, err }
+        }
+        "tuple" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let elems: Vec<WitAstType> = []
+            while !(p.cur.kind is TokKind.RAngle) {
+                elems.push(p.parse_type()?)
+                if !p.eat(TokKind.Comma)? { break }
+            }
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Tuple { elems }
+        }
+        "future" => {
+            if p.eat(TokKind.LAngle)? {
+                let elem = p.parse_type()?
+                let _ = p.expect(TokKind.RAngle, "'>'")?
+                WitAstType.Future { elem: Option.Some(elem) }
+            } else {
+                WitAstType.Future { elem: Option.None }
+            }
+        }
+        "stream" => {
+            if p.eat(TokKind.LAngle)? {
+                let elem = p.parse_type()?
+                let _ = p.expect(TokKind.RAngle, "'>'")?
+                WitAstType.Stream { elem: Option.Some(elem) }
+            } else {
+                WitAstType.Stream { elem: Option.None }
+            }
+        }
+        "map" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let key = p.parse_type()?
+            let _ = p.expect(TokKind.Comma, "','")?
+            let value = p.parse_type()?
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Map { key, value }
+        }
+        "own" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let rname = p.expect_ident()?
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Own { name: rname }
+        }
+        "borrow" => {
+            let _ = p.expect(TokKind.LAngle, "'<'")?
+            let rname = p.expect_ident()?
+            let _ = p.expect(TokKind.RAngle, "'>'")?
+            WitAstType.Borrow { name: rname }
+        }
+        _ => WitAstType.Named { name }
+    }
+}
+
+priv fn parse_u32_decimal(s: str, pos: u64) -> u32 fails { WitError } {
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let d = (s.byte(i) - '0').to_u64()
+        acc = acc * 10u64 + d
+        if acc > 0xFFFFFFFFu64 {
+            fail WitError { message: "integer literal '${s}' overflows u32", offset: pos }
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn WitParser.parse_param_list(mut p: WitParser) -> Vec<WitField> fails { WitError } {
+    let _ = p.expect(TokKind.LParen, "'('")?
+    let params: Vec<WitField> = []
+    while !(p.cur.kind is TokKind.RParen) {
+        let pname = p.expect_ident()?
+        let _ = p.expect(TokKind.Colon, "':'")?
+        let pty = p.parse_type()?
+        params.push(WitField { name: pname, ty: pty })
+        if !p.eat(TokKind.Comma)? { break }
+    }
+    let _ = p.expect(TokKind.RParen, "')'")?
+    params
+}
+
+priv fn WitParser.parse_func_sig(mut p: WitParser, name: str, kind: WitFuncKind, resource_name: str) -> WitAstFunc fails { WitError } {
+    let is_async = p.eat_kw("async")?
+    let actual_kind = if p.eat_kw("func")? {
+        kind
+    } else if p.eat_kw("get")? {
+        match kind {
+            WitFuncKind.Method => WitFuncKind.MethodGetter
+            WitFuncKind.Static => WitFuncKind.StaticGetter
+            _ => WitFuncKind.Getter
+        }
+    } else if p.eat_kw("set")? {
+        match kind {
+            WitFuncKind.Method => WitFuncKind.MethodSetter
+            WitFuncKind.Static => WitFuncKind.StaticSetter
+            _ => WitFuncKind.Setter
+        }
+    } else {
+        fail WitError { message: "expected 'func', 'get', or 'set', found '${p.cur.text}'", offset: p.cur.pos }
+    }
+    let params = p.parse_param_list()?
+    let result: Option<WitAstType> = if p.eat(TokKind.Arrow)? {
+        Option.Some(p.parse_type()?)
+    } else {
+        Option.None
+    }
+    WitAstFunc { name: name.clone(), kind: actual_kind, is_async, resource_name: resource_name.clone(), params, result }
+}
+
+priv fn WitParser.parse_typedef(mut p: WitParser) -> WitAstTypeDef fails { WitError } {
+    if p.eat_kw("record")? {
+        let name = p.expect_ident()?
+        let _ = p.expect(TokKind.LBrace, "'{'")?
+        let fields: Vec<WitField> = []
+        while !(p.cur.kind is TokKind.RBrace) {
+            p.skip_gates()?
+            let fname = p.expect_ident()?
+            let _ = p.expect(TokKind.Colon, "':'")?
+            let fty = p.parse_type()?
+            fields.push(WitField { name: fname, ty: fty })
+            if !p.eat(TokKind.Comma)? { break }
+        }
+        let _ = p.expect(TokKind.RBrace, "'}'")?
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Record { fields } }
+    }
+    if p.eat_kw("variant")? {
+        let name = p.expect_ident()?
+        let _ = p.expect(TokKind.LBrace, "'{'")?
+        let cases: Vec<WitCase> = []
+        while !(p.cur.kind is TokKind.RBrace) {
+            p.skip_gates()?
+            let cname = p.expect_ident()?
+            let cty: Option<WitAstType> = if p.eat(TokKind.LParen)? {
+                let t = p.parse_type()?
+                let _ = p.expect(TokKind.RParen, "')'")?
+                Option.Some(t)
+            } else {
+                Option.None
+            }
+            cases.push(WitCase { name: cname, ty: cty })
+            if !p.eat(TokKind.Comma)? { break }
+        }
+        let _ = p.expect(TokKind.RBrace, "'}'")?
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Variant { cases } }
+    }
+    if p.eat_kw("enum")? {
+        let name = p.expect_ident()?
+        let _ = p.expect(TokKind.LBrace, "'{'")?
+        let cases: Vec<str> = []
+        while !(p.cur.kind is TokKind.RBrace) {
+            p.skip_gates()?
+            cases.push(p.expect_ident()?)
+            if !p.eat(TokKind.Comma)? { break }
+        }
+        let _ = p.expect(TokKind.RBrace, "'}'")?
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Enum { cases } }
+    }
+    if p.eat_kw("flags")? {
+        let name = p.expect_ident()?
+        let _ = p.expect(TokKind.LBrace, "'{'")?
+        let flags: Vec<str> = []
+        while !(p.cur.kind is TokKind.RBrace) {
+            p.skip_gates()?
+            flags.push(p.expect_ident()?)
+            if !p.eat(TokKind.Comma)? { break }
+        }
+        let _ = p.expect(TokKind.RBrace, "'}'")?
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Flags { flags } }
+    }
+    if p.eat_kw("resource")? {
+        let name = p.expect_ident()?
+        let funcs: Vec<WitAstFunc> = []
+        if p.eat(TokKind.LBrace)? {
+            while !(p.cur.kind is TokKind.RBrace) {
+                p.skip_gates()?
+                if p.eat_kw("constructor")? {
+                    let params = p.parse_param_list()?
+                    let ctor_res: WitAstType = if p.eat(TokKind.Arrow)? {
+                        p.parse_type()?
+                    } else {
+                        WitAstType.Own { name: name.clone() }
+                    }
+                    let _ = p.expect(TokKind.Semicolon, "';'")?
+                    funcs.push(WitAstFunc {
+                        name: "constructor",
+                        kind: WitFuncKind.Constructor,
+                        resource_name: name.clone(),
+                        params,
+                        result: Option.Some(ctor_res),
+                    })
+                } else {
+                    let mname = p.expect_ident()?
+                    let _ = p.expect(TokKind.Colon, "':'")?
+                    let fkind = if p.eat_kw("static")? { WitFuncKind.Static } else { WitFuncKind.Method }
+                    let func = p.parse_func_sig(mname, fkind, name)?
+                    let _ = p.expect(TokKind.Semicolon, "';'")?
+                    funcs.push(func)
+                }
+            }
+            let _ = p.expect(TokKind.RBrace, "'}'")?
+        } else {
+            let _ = p.expect(TokKind.Semicolon, "';'")?
+        }
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Resource { funcs } }
+    }
+    if p.eat_kw("type")? {
+        let name = p.expect_ident()?
+        let _ = p.expect(TokKind.Equals, "'='")?
+        let target = p.parse_type()?
+        let _ = p.expect(TokKind.Semicolon, "';'")?
+        return WitAstTypeDef { name, kind: WitAstTypeDefKind.Alias { target } }
+    }
+    fail WitError { message: "expected type definition, found '${p.cur.text}'", offset: p.cur.pos }
+}
+
+priv fn WitParser.parse_interface_body(mut p: WitParser, name: str) -> WitAstInterface fails { WitError } {
+    let _ = p.expect(TokKind.LBrace, "'{'")?
+    let uses: Vec<WitUse> = []
+    let types: Vec<WitAstTypeDef> = []
+    let funcs: Vec<WitAstFunc> = []
+    while !(p.cur.kind is TokKind.RBrace) {
+        p.skip_gates()?
+        if p.cur.kind is TokKind.RBrace { break }
+        if p.is_kw("use") {
+            uses.push(p.parse_use()?)
+        } else if p.is_kw("record") || p.is_kw("variant") || p.is_kw("enum")
+            || p.is_kw("flags") || p.is_kw("resource") || p.is_kw("type")
+        {
+            types.push(p.parse_typedef()?)
+        } else {
+            let fname = p.expect_ident()?
+            let _ = p.expect(TokKind.Colon, "':'")?
+            let func = p.parse_func_sig(fname, WitFuncKind.Freestanding, "")?
+            let _ = p.expect(TokKind.Semicolon, "';'")?
+            funcs.push(func)
+        }
+    }
+    let _ = p.expect(TokKind.RBrace, "'}'")?
+    WitAstInterface { name: name.clone(), uses, types, funcs }
+}
+
+priv fn WitParser.parse_world_import_or_export(mut p: WitParser, is_export: bool) -> WitWorldItem fails { WitError } {
+    let first = p.expect_ident()?
+    if p.eat(TokKind.Colon)? {
+        // Either `name: [async] func|get|set(...)`, `name: interface { ... }`, or `ns:pkg/iface@ver;`
+        if p.is_kw("func") || p.is_kw("async") || p.is_kw("get") || p.is_kw("set") {
+            let func = p.parse_func_sig(first, WitFuncKind.Freestanding, "")?
+            let _ = p.expect(TokKind.Semicolon, "';'")?
+            return if is_export { WitWorldItem.ExportFunc { func } } else { WitWorldItem.ImportFunc { func } }
+        }
+        if p.eat_kw("interface")? {
+            let iface = p.parse_interface_body(first)?
+            return if is_export { WitWorldItem.ExportInline { iface } } else { WitWorldItem.ImportInline { iface } }
+        }
+        // Package-qualified path: `ns:pkg/iface@ver;`
+        let ns = first
+        let pkg_name = p.expect_ident()?
+        while p.eat(TokKind.Colon)? {
+            ns.push(":")
+            ns.push(pkg_name)
+            pkg_name = p.expect_ident()?
+        }
+        let _ = p.expect(TokKind.Slash, "'/'")?
+        let item_name = p.expect_ident()?
+        let version: Option<str> = if p.eat(TokKind.At)? {
+            Option.Some(p.parse_semver()?)
+        } else {
+            Option.None
+        }
+        let _ = p.expect(TokKind.Semicolon, "';'")?
+        let path = WitPath { pkg: Option.Some(WitPkgName { ns, name: pkg_name, version }), name: item_name }
+        return if is_export { WitWorldItem.ExportPath { path } } else { WitWorldItem.ImportPath { path } }
+    }
+    let _ = p.expect(TokKind.Semicolon, "';'")?
+    let path = WitPath { pkg: Option.None, name: first }
+    if is_export { WitWorldItem.ExportPath { path } } else { WitWorldItem.ImportPath { path } }
+}
+
+priv fn WitParser.parse_world(mut p: WitParser) -> WitAstWorld fails { WitError } {
+    p.expect_kw("world")?
+    let name = p.expect_ident()?
+    let _ = p.expect(TokKind.LBrace, "'{'")?
+    let items: Vec<WitWorldItem> = []
+    while !(p.cur.kind is TokKind.RBrace) {
+        p.skip_gates()?
+        if p.cur.kind is TokKind.RBrace { break }
+        if p.eat_kw("import")? {
+            items.push(p.parse_world_import_or_export(false)?)
+        } else if p.eat_kw("export")? {
+            items.push(p.parse_world_import_or_export(true)?)
+        } else if p.eat_kw("include")? {
+            let path = p.parse_path()?
+            let with_names: Vec<WitIncludeName> = []
+            if p.eat_kw("with")? {
+                let _ = p.expect(TokKind.LBrace, "'{'")?
+                while !(p.cur.kind is TokKind.RBrace) {
+                    let from_n = p.expect_ident()?
+                    p.expect_kw("as")?
+                    let to_n = p.expect_ident()?
+                    with_names.push(WitIncludeName { name: from_n, alias: to_n })
+                    if !p.eat(TokKind.Comma)? { break }
+                }
+                let _ = p.expect(TokKind.RBrace, "'}'")?
+            } else {
+                let _ = p.expect(TokKind.Semicolon, "';'")?
+            }
+            items.push(WitWorldItem.Include { path, with_names })
+        } else if p.is_kw("use") {
+            items.push(WitWorldItem.Use { item: p.parse_use()? })
+        } else {
+            items.push(WitWorldItem.TypeDef { def: p.parse_typedef()? })
+        }
+    }
+    let _ = p.expect(TokKind.RBrace, "'}'")?
+    WitAstWorld { name, items }
+}
+
+priv fn WitParser.parse_pkg_items(mut p: WitParser, mut pkg: WitAstPackage, stop_at_rbrace: bool) fails { WitError } {
+    while !(p.cur.kind is TokKind.Eof) {
+        p.skip_gates()?
+        if stop_at_rbrace && p.cur.kind is TokKind.RBrace { break }
+        if p.cur.kind is TokKind.Eof { break }
+        if p.eat_kw("interface")? {
+            let name = p.expect_ident()?
+            pkg.interfaces.push(p.parse_interface_body(name)?)
+        } else if p.is_kw("world") {
+            pkg.worlds.push(p.parse_world()?)
+        } else if p.eat_kw("use")? {
+            let path = p.parse_path()?
+            let alias: Option<str> = if p.eat_kw("as")? {
+                Option.Some(p.expect_ident()?)
+            } else {
+                Option.None
+            }
+            let _ = p.expect(TokKind.Semicolon, "';'")?
+            pkg.top_uses.push(WitTopUse { path, alias })
+        } else if !stop_at_rbrace && p.is_kw("package") {
+            break
+        } else {
+            fail WitError { message: "expected 'interface', 'world', 'use', or 'package', found '${p.cur.text}'", offset: p.cur.pos }
+        }
+    }
+}
+
+/// Parse a complete `.wit` source document into a [[WitDocument]].
+pub fn parse_wit(src: str) -> WitDocument fails { WitError } {
+    let p = WitParser.new(src)?
+    let main = WitAstPackage {}
+    let nested: Vec<WitAstPackage> = []
+    p.skip_gates()?
+    if p.eat_kw("package")? {
+        let pname = p.parse_pkg_name()?
+        if p.eat(TokKind.Semicolon)? {
+            main.name = Option.Some(pname)
+        } else if p.eat(TokKind.LBrace)? {
+            let np = WitAstPackage { name: Option.Some(pname) }
+            p.parse_pkg_items(mut np, true)?
+            let _ = p.expect(TokKind.RBrace, "'}'")?
+            nested.push(np)
+        } else {
+            fail WitError { message: "expected ';' or '{' after package name", offset: p.cur.pos }
+        }
+    }
+    while !(p.cur.kind is TokKind.Eof) {
+        p.skip_gates()?
+        if p.cur.kind is TokKind.Eof { break }
+        if p.eat_kw("package")? {
+            let pname = p.parse_pkg_name()?
+            let _ = p.expect(TokKind.LBrace, "'{'")?
+            let np = WitAstPackage { name: Option.Some(pname) }
+            p.parse_pkg_items(mut np, true)?
+            let _ = p.expect(TokKind.RBrace, "'}'")?
+            nested.push(np)
+        } else {
+            p.parse_pkg_items(mut main, false)?
+        }
+    }
+    WitDocument { main, nested }
+}

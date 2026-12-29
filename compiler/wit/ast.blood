@@ -1,0 +1,209 @@
+/// AST and resolved IR types for WIT 0.2 (WebAssembly Interface Types).
+///
+/// Mirrors the WebAssembly Component Model WIT specification and Bytecode Alliance's `wit-parser`
+/// data model, written 100% in Blood.
+namespace blood.wit;
+
+/// Error raised while lexing, parsing, or resolving WIT documents.
+@derive(std.Eq, std.Show)
+pub struct WitError {
+    pub message: str,
+    pub offset: u64 = 0u64,
+}
+
+/// A WIT package identifier: `namespace:name` with optional `@semver`.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct WitPkgName {
+    pub ns: str,
+    pub name: str,
+    pub version: Option<str> = Option.None,
+}
+
+/// Canonical string form `"ns:name"` or `"ns:name@ver"`.
+pub fn WitPkgName.display(p: WitPkgName) -> str {
+    match p.version {
+        Option.Some(v) => "${p.ns}:${p.name}@${v}"
+        Option.None => "${p.ns}:${p.name}"
+    }
+}
+
+/// Qualified interface/world path: either local (`iface`) or cross-package (`ns:pkg/iface@ver`).
+@derive(std.Eq, std.Show)
+pub struct WitPath {
+    pub pkg: Option<WitPkgName> = Option.None,
+    pub name: str,
+}
+
+/// Canonical string form of a path (`"name"` or `"ns:pkg/name@ver"`).
+pub fn WitPath.display(p: WitPath) -> str {
+    match p.pkg {
+        Option.Some(pk) => match pk.version {
+            Option.Some(v) => "${pk.ns}:${pk.name}/${p.name}@${v}"
+            Option.None => "${pk.ns}:${pk.name}/${p.name}"
+        }
+        Option.None => p.name.clone()
+    }
+}
+
+/// One imported name in `use path.{ a, b as c };`.
+@derive(std.Eq, std.Show)
+pub struct WitUseName {
+    pub name: str,
+    pub alias: Option<str> = Option.None,
+}
+
+/// A `use path.{ names... };` statement.
+@derive(std.Eq, std.Show)
+pub struct WitUse {
+    pub path: WitPath,
+    pub names: Vec<WitUseName>,
+}
+
+/// A syntactic WIT type expression.
+@derive(std.Eq)
+pub enum WitAstType {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    S8,
+    S16,
+    S32,
+    S64,
+    F32,
+    F64,
+    Char,
+    String,
+    List { elem: WitAstType },
+    FixedList { elem: WitAstType, len: u32 },
+    Option { elem: WitAstType },
+    Result { ok: Option<WitAstType>, err: Option<WitAstType> },
+    Tuple { elems: Vec<WitAstType> },
+    Future { elem: Option<WitAstType> },
+    Stream { elem: Option<WitAstType> },
+    ErrorContext,
+    Map { key: WitAstType, value: WitAstType },
+    Own { name: str },
+    Borrow { name: str },
+    Named { name: str },
+}
+
+/// A record field `name: type`.
+@derive(std.Eq)
+pub struct WitField {
+    pub name: str,
+    pub ty: WitAstType,
+}
+
+/// A variant case `name` or `name(type)`.
+@derive(std.Eq)
+pub struct WitCase {
+    pub name: str,
+    pub ty: Option<WitAstType> = Option.None,
+}
+
+/// Function kind inside an interface, resource, or world.
+@derive(std.Eq, Copy)
+pub enum WitFuncKind {
+    Freestanding,
+    Constructor,
+    Method,
+    Static,
+    Getter,
+    Setter,
+    MethodGetter,
+    MethodSetter,
+    StaticGetter,
+    StaticSetter,
+}
+
+/// A WIT function signature.
+@derive(std.Eq)
+pub struct WitAstFunc {
+    pub name: str,
+    pub kind: WitFuncKind = WitFuncKind.Freestanding,
+    pub is_async: bool = false,
+    pub resource_name: str = "",
+    pub params: Vec<WitField> = [],
+    pub result: Option<WitAstType> = Option.None,
+}
+
+/// Body of a WIT type definition (`record`, `variant`, `enum`, `flags`, `resource`, `type` alias).
+@derive(std.Eq)
+pub enum WitAstTypeDefKind {
+    Record { fields: Vec<WitField> },
+    Variant { cases: Vec<WitCase> },
+    Enum { cases: Vec<str> },
+    Flags { flags: Vec<str> },
+    Resource { funcs: Vec<WitAstFunc> },
+    Alias { target: WitAstType },
+}
+
+/// A named type declaration inside an interface or world.
+@derive(std.Eq)
+pub struct WitAstTypeDef {
+    pub name: str,
+    pub kind: WitAstTypeDefKind,
+}
+
+/// A WIT `interface name { ... }`.
+@derive(std.Eq)
+pub struct WitAstInterface {
+    pub name: str,
+    pub uses: Vec<WitUse> = [],
+    pub types: Vec<WitAstTypeDef> = [],
+    pub funcs: Vec<WitAstFunc> = [],
+}
+
+/// One `a as b` rename in `include world with { a as b }`.
+@derive(std.Eq, std.Show)
+pub struct WitIncludeName {
+    pub name: str,
+    pub alias: str,
+}
+
+/// An item inside a `world name { ... }`.
+@derive(std.Eq)
+pub enum WitWorldItem {
+    ImportPath { path: WitPath },
+    ExportPath { path: WitPath },
+    ImportFunc { func: WitAstFunc },
+    ExportFunc { func: WitAstFunc },
+    ImportInline { iface: WitAstInterface },
+    ExportInline { iface: WitAstInterface },
+    Include { path: WitPath, with_names: Vec<WitIncludeName> },
+    Use { item: WitUse },
+    TypeDef { def: WitAstTypeDef },
+}
+
+/// A WIT `world name { ... }`.
+@derive(std.Eq)
+pub struct WitAstWorld {
+    pub name: str,
+    pub items: Vec<WitWorldItem> = [],
+}
+
+/// A top-level package `use path;` or `use path as alias;` statement.
+@derive(std.Eq, std.Show)
+pub struct WitTopUse {
+    pub path: WitPath,
+    pub alias: Option<str> = Option.None,
+}
+
+/// A parsed WIT package block (top-level or nested `package ns:name@ver { ... }`).
+@derive(std.Eq)
+pub struct WitAstPackage {
+    pub name: Option<WitPkgName> = Option.None,
+    pub top_uses: Vec<WitTopUse> = [],
+    pub interfaces: Vec<WitAstInterface> = [],
+    pub worlds: Vec<WitAstWorld> = [],
+}
+
+/// A parsed WIT document (one `.wit` source file, containing the top-level package and any
+/// nested `package ... { ... }` blocks).
+@derive(std.Eq)
+pub struct WitDocument {
+    pub main: WitAstPackage,
+    pub nested: Vec<WitAstPackage> = [],
+}

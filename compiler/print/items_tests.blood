@@ -655,6 +655,11 @@ test "printer prints every @target mask from TARGET_OS_WORDS in order and round-
                     expected.push("os: \"wasip1\"")
                     first = false
                 }
+                if (wb & blood.TARGET_WASIP2_BIT) != 0u8 {
+                    if !first { expected.push(", ") }
+                    expected.push("os: \"wasip2\"")
+                    first = false
+                }
             }
             expected.push(")\n")
             assert text.contains(expected)

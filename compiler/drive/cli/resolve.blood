@@ -1365,6 +1365,7 @@ priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, targe
             compiler.ObjFormat.Coff => "$stem.lib"
             compiler.ObjFormat.MachO | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "lib$stem.a"
         }
+        blood.drive_core.LinkKind.Component => "$stem.wasm"
     }
     Option<str>.Some(name)
 }

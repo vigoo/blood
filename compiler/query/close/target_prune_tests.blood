@@ -43,7 +43,7 @@ test "target prune: masks, recorder retry reset, and frontier follow_calls filte
     assert close_target_mask(CloseTarget { triple: "x86_64-pc-windows-msvc" }) == 4u8
     assert close_target_mask(CloseTarget { triple: "wasm32-unknown-unknown" }) == 8u8
     assert close_target_mask(CloseTarget { triple: "wasm32-wasip1" }) == 16u8
-    assert close_target_mask(CloseTarget { triple: "wasm32-wasip2" }) == 16u8
+    assert close_target_mask(CloseTarget { triple: "wasm32-wasip2" }) == 32u8
     assert close_target_mask(CloseTarget { triple: "" }) == 255u8
     assert close_target_mask(CloseTarget { triple: "unknown-vendor-os" }) == 255u8
     assert call_live_on(4u8, 4u8) && !call_live_on(4u8, 1u8)

@@ -1,0 +1,181 @@
+/// WASI 0.2.6 (`wasm32-wasip2`) CLI stdio, terminal, argv, environment, and exit implementation.
+namespace std;
+
+/// Write `bytes` to stdout (`fd == 1`) or stderr (`fd == 2`) via `wasi:cli/{stdout,stderr}` +
+/// `wasi:io/streams#blocking-write-and-flush`, chunked to <= 4096 bytes per WASI 0.2 spec.
+pub fn std.rt.wasi_p2_stdio_write(fd: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let stream = WasiP2OutputStream.wrap(if fd == 2i32 {
+        provide { WasiP2CliStderr } { WasiP2CliStderr.get_stderr() }
+    } else {
+        provide { WasiP2CliStdout } { WasiP2CliStdout.get_stdout() }
+    })
+    defer stream.close()
+    wasi_p2_output_stream_write_all(stream.raw(), bytes, mut written)?
+}
+
+/// Write `bytes` to any WASI 0.2 `output-stream` handle, chunked to <= 4096 bytes.
+priv fn wasi_p2_output_stream_write_all(stream_h: u32, bytes: [u8], mut written: u64) fails { std.os.Errno } {
+    let off: u64 = 0u64
+    let ret = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer ret.free()
+    while off < bytes.len() {
+        let rem = bytes.len() - off
+        let chunk = if rem > 4096u64 { 4096u64 } else { rem }
+        let buf = std.wasm.cabi.lower_bytes(bytes[off..(off + chunk)])
+        defer buf.free()
+        provide { WasiP2IoStreams } {
+            WasiP2IoStreams.blocking_write_and_flush(stream_h, buf.ptr32(), chunk.to_u32(), ret.ptr32())
+        }
+        let disc = wasi_p2_r_u8(ret.slice(), 0u64)?
+        if disc != 0u8 {
+            let err_kind = wasi_p2_r_u8(ret.slice(), 4u64)?
+            if err_kind == 0u8 {
+                let err_h = WasiP2IoErrorHandle { handle: wasi_p2_r_u32(ret.slice(), 8u64)? }
+                err_h.close()
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            fail std.os.Errno { code: std.os.EPIPE }
+        }
+        off += chunk
+        written = off
+    }
+}
+
+/// Read up to `want` bytes from stdin via `wasi:cli/stdin` + `wasi:io/streams#blocking-read`.
+pub fn std.rt.wasi_p2_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let stream = WasiP2InputStream.wrap(provide { WasiP2CliStdin } { WasiP2CliStdin.get_stdin() })
+    defer stream.close()
+    wasi_p2_input_stream_read(stream.raw(), want, mut into)?
+}
+
+/// Read up to `want` bytes from any WASI 0.2 `input-stream` handle; returns `0` on EOF (`closed`).
+priv fn wasi_p2_input_stream_read(stream_h: u32, want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    let ret = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer ret.free()
+    provide { WasiP2IoStreams } {
+        WasiP2IoStreams.blocking_read(stream_h, want, ret.ptr32())
+    }
+    let disc = wasi_p2_r_u8(ret.slice(), 0u64)?
+    if disc != 0u8 {
+        let err_kind = wasi_p2_r_u8(ret.slice(), 4u64)?
+        if err_kind == 0u8 {
+            let err_h = WasiP2IoErrorHandle { handle: wasi_p2_r_u32(ret.slice(), 8u64)? }
+            err_h.close()
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        return 0u64
+    }
+    let ptr = wasi_p2_r_u32(ret.slice(), 4u64)?
+    let len = wasi_p2_r_u32(ret.slice(), 8u64)?
+    let data = std.wasm.cabi.lift_bytes(ptr, len)
+    std.wasm.cabi.free_raw32(ptr, len)
+    if data.len() > 0u64 { into.push_bytes(data[..]) }
+    data.len()
+}
+
+/// Check whether stdin (`0`), stdout (`1`), or stderr (`2`) is attached to a terminal via
+/// `wasi:cli/terminal-{stdin,stdout,stderr}@0.2.6`.
+pub fn std.rt.wasi_p2_is_tty(fd: i32) -> bool {
+    if !(std.os.wasm_env() is .WasiP2) { return false }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    if fd == 0i32 {
+        provide { WasiP2CliTerminalStdin } { WasiP2CliTerminalStdin.get_terminal_stdin(ret.ptr32()) }
+        let some = (try ret.slice().read_u8(0u64)).ok() ?? 0u8
+        if some != 0u8 {
+            let h = WasiP2TerminalInput.wrap((try ret.slice().read_u32_le(4u64)).ok() ?? 0u32)
+            h.close()
+            return true
+        }
+        return false
+    } else if fd == 1i32 {
+        provide { WasiP2CliTerminalStdout } { WasiP2CliTerminalStdout.get_terminal_stdout(ret.ptr32()) }
+    } else if fd == 2i32 {
+        provide { WasiP2CliTerminalStderr } { WasiP2CliTerminalStderr.get_terminal_stderr(ret.ptr32()) }
+    } else {
+        return false
+    }
+    let some = (try ret.slice().read_u8(0u64)).ok() ?? 0u8
+    if some != 0u8 {
+        let h = WasiP2TerminalOutput.wrap((try ret.slice().read_u32_le(4u64)).ok() ?? 0u32)
+        h.close()
+        return true
+    }
+    false
+}
+
+/// Read all CLI arguments (`argv[0..argc]`) via `wasi:cli/environment#get-arguments`.
+pub fn std.rt.wasi_p2_args() -> Vec<std.bytes.Bytes> {
+    if !(std.os.wasm_env() is .WasiP2) { return [] }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    provide { WasiP2CliEnv } { WasiP2CliEnv.get_arguments(ret.ptr32()) }
+    let list_ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
+    let list_len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
+    let out: Vec<std.bytes.Bytes> = []
+    let elem_bytes = list_len.to_u64() * 8u64
+    let sl = std.wasm.cabi.Slice.from_raw32(list_ptr, elem_bytes.to_u32())
+    for i in 0..list_len.to_u64() {
+        let sp = (try sl.read_u32_le(i * 8u64)).ok() ?? 0u32
+        let sn = (try sl.read_u32_le(i * 8u64 + 4u64)).ok() ?? 0u32
+        let bs = std.wasm.cabi.lift_bytes(sp, sn)
+        std.wasm.cabi.free_raw32(sp, sn)
+        let b = std.bytes.Bytes.new()
+        if bs.len() > 0u64 { b.push_bytes(bs[..]) }
+        out.push(b)
+    }
+    std.wasm.cabi.free_raw32(list_ptr, elem_bytes.to_u32())
+    out
+}
+
+/// Read all environment entries via `wasi:cli/environment#get-environment`.
+pub fn std.rt.wasi_p2_environ() -> Vec<std.sys.EnvEntryBytes> {
+    if !(std.os.wasm_env() is .WasiP2) { return [] }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    provide { WasiP2CliEnv } { WasiP2CliEnv.get_environment(ret.ptr32()) }
+    let list_ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
+    let list_len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
+    let out: Vec<std.sys.EnvEntryBytes> = []
+    let elem_bytes = list_len.to_u64() * 16u64
+    let sl = std.wasm.cabi.Slice.from_raw32(list_ptr, elem_bytes.to_u32())
+    for i in 0..list_len.to_u64() {
+        let base = i * 16u64
+        let kp = (try sl.read_u32_le(base)).ok() ?? 0u32
+        let kn = (try sl.read_u32_le(base + 4u64)).ok() ?? 0u32
+        let vp = (try sl.read_u32_le(base + 8u64)).ok() ?? 0u32
+        let vn = (try sl.read_u32_le(base + 12u64)).ok() ?? 0u32
+        let kb = std.wasm.cabi.lift_bytes(kp, kn)
+        let vb = std.wasm.cabi.lift_bytes(vp, vn)
+        std.wasm.cabi.free_raw32(kp, kn)
+        std.wasm.cabi.free_raw32(vp, vn)
+        let key_b = std.bytes.Bytes.new()
+        if kb.len() > 0u64 { key_b.push_bytes(kb[..]) }
+        let val_b = std.bytes.Bytes.new()
+        if vb.len() > 0u64 { val_b.push_bytes(vb[..]) }
+        out.push(std.sys.EnvEntryBytes { key: key_b, value: val_b })
+    }
+    std.wasm.cabi.free_raw32(list_ptr, elem_bytes.to_u32())
+    out
+}
+
+/// Look up a single environment variable by `name`.
+pub fn std.rt.wasi_p2_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
+    for entry in std.rt.wasi_p2_environ() {
+        if entry.key.view_of().len() == name.len() {
+            let matched = for i in 0..name.len() {
+                if entry.key.view_of()[i] != name.byte(i) { break false }
+            } else { true }
+            if matched { return Option.Some(entry.value.clone()) }
+        }
+    }
+    Option.None
+}
+
+/// Exit the WASI 0.2 component with `code` (`0` = Ok, non-zero = Err).
+pub fn std.rt.wasi_p2_exit(code: i32) {
+    if !(std.os.wasm_env() is .WasiP2) { return }
+    provide { WasiP2CliExit } { WasiP2CliExit.exit(if code == 0i32 { 0i32 } else { 1i32 }) }
+}

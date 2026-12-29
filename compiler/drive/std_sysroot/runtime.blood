@@ -23,7 +23,7 @@ priv enum K2StdCloseReuse {
 priv fn k2_target_os_bit(target: compiler.LlvmTarget) -> Option<u8> {
     match target {
         .X86_64Linux | .Aarch64Linux | .Aarch64MacOs | .X86_64MacOs
-        | .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .Some(compiler.target_mask_bit(target))
+        | .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi | .Wasm32WasiP2 => .Some(compiler.target_mask_bit(target))
         _ => .None
     }
 }

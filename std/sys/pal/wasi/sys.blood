@@ -7,6 +7,7 @@ namespace std;
 priv fn wasi_clock_now() -> u64 {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_clock_ns(WASI_CLOCKID_MONOTONIC)
+        .WasiP2 => std.rt.wasi_p2_clock_monotonic_ns()
         // Preserve freestanding `wasm32-unknown-unknown` link-time refusal via `WasiClockSys`.
         _ => wasi_clock_ns(WASI_CLOCK_MONOTONIC),
     }
@@ -15,6 +16,7 @@ priv fn wasi_clock_now() -> u64 {
 priv fn wasi_clock_wall_ns() -> i64 {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_clock_ns(WASI_CLOCKID_REALTIME).to_i64()
+        .WasiP2 => std.rt.wasi_p2_clock_wall_ns()
         _ => wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64(),
     }
 }
@@ -22,6 +24,7 @@ priv fn wasi_clock_wall_ns() -> i64 {
 priv fn wasi_clock_sleep(ns: u64) {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_sleep_ns(ns)
+        .WasiP2 => std.rt.wasi_p2_sleep_ns(ns)
         _ => (),
     }
 }
@@ -33,6 +36,7 @@ priv fn wasi_random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
             std.rt.wasi_p1_random_bytes(mut buf[..])?
             buf
         }
+        .WasiP2 => std.rt.wasi_p2_random_bytes(n)?
         _ => fail std.os.Errno { code: std.os.ENOSYS },
     }
 }

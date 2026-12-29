@@ -305,6 +305,10 @@ priv fn target_mask_attr(mut o: Out, mask: u8, trailing_newline: bool) fails { b
             item_comma(n, mut o); n = n + 1
             put(mut o, "os$colon "); put(mut o, quoted_item("wasip1"))
         }
+        if (wasm_bits & blood.TARGET_WASIP2_BIT) != 0u8 {
+            item_comma(n, mut o); n = n + 1
+            put(mut o, "os$colon "); put(mut o, quoted_item("wasip2"))
+        }
     }
     put(mut o, rp)
     if trailing_newline { newline(mut o) } else { put(mut o, " ") }
