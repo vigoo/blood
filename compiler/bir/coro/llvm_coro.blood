@@ -1,0 +1,510 @@
+/// WASI Preview 3 (`wasm32-wasip3`) LLVM `presplitcoroutine` lowering pass.
+///
+/// Strictly isolated in `compiler/bir/coro/` and gated on `LlvmTarget.Wasm32WasiP3` in
+/// `compiler/llvm/llvm_unit.blood` so upstream Blood codegen remains untouched.
+///
+/// Given a compiled `IrFnDef` (`body_def`) on `wasm32-wasip3`:
+/// 1. For any `may_suspend` non-export function (not the `suspend_current` leaf itself), emits a
+///    `presplitcoroutine` twin `@<sym>__coro(<params>[, ptr %__coro_ret], ptr %__coro_done) -> ptr`:
+///    - Lowers `std.wasm.p3.suspend_current()` directly to `llvm.coro.suspend`.
+///    - Lowers calls to `may_suspend` callees to `@<callee>__coro(...)` + zero-alloc fast-path check
+///      + `@__blood_p3_fiber_push` + `llvm.coro.suspend` loop.
+///    - Remaps `phi` predecessor block labels across split basic blocks.
+///    - Emits `%__coro_cancel_k` cleanup blocks (dropping live owned slots computed by `liveness.blood`
+///      on `EVENT_TASK_CANCELLED` -> `llvm.coro.destroy`) + `llvm.coro.free` / `@__blood_p3_coro_free`.
+/// 2. For any `@wasm_export("[async-lift]...")` entry calling a `may_suspend` body helper
+///    (`__wit_async_body_*`), rewrites that root call in `body_def` to start the `__coro` twin
+///    with a heap-allocated `done` flag and push it via `@__blood_p3_fiber_push` iff it suspended.
+namespace compiler;
+
+/// Strip `sret(...) ` attribute clauses (balanced parens) from an LLVM parameter or call argument list.
+priv fn coro_strip_sret_attr(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if i + 5u64 <= n && s[i..(i + 5u64)] == "sret(" {
+            let depth: i32 = 1i32
+            i = i + 5u64
+            while i < n && depth > 0i32 {
+                let b = s.byte(i)
+                if b == 40u8 { depth = depth + 1i32 }
+                else if b == 41u8 { depth = depth - 1i32 }
+                i = i + 1u64
+            }
+            if i < n && s.byte(i) == 32u8 { i = i + 1u64 }
+            continue
+        }
+        out.push(s[i..(i + 1u64)])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Remove `noalias` / `nocapture` / `readonly` / `writeonly` / `captures(none)` words that could
+/// conflict with coroutine frame promotion on `__coro` pointer parameters.
+priv fn coro_clean_params(params: str) -> str {
+    let s = coro_strip_sret_attr(params)
+    let toks: Vec<str> = []
+    for part in s.split(" ") {
+        if part == "noalias" || part == "nocapture" || part == "captures(none)" || part == "readonly" || part == "writeonly" {
+            continue
+        }
+        toks.push(part.clone())
+    }
+    std.text.join(toks, " ")
+}
+
+/// Parsed single-line LLVM `call` instruction to a Blood `@fn_...` symbol.
+priv struct CoroCallMatch {
+    priv dst: str,
+    priv ret_ty: str,
+    priv sym: str,
+    priv args: str,
+}
+
+priv fn coro_find(hay: str, needle: str) -> u64 {
+    (try hay.find(needle)).ok() ?? hay.len()
+}
+
+/// Match `[%dst = ][tail ]call fastcc <ret_ty> <sym>(<args>)...` on one trimmed IR line.
+priv fn coro_match_fastcc_call(line: str) -> Option<CoroCallMatch> {
+    let t = line.trim().clone()
+    let dst = ""
+    let rest = t.clone()
+    let eq_pos = coro_find(t, " = ")
+    if eq_pos < t.len() && t.starts_with("%") {
+        dst = t[0..eq_pos].trim().clone()
+        rest = t[(eq_pos + 3u64)..t.len()].trim().clone()
+    }
+    if rest.starts_with("tail ") { rest = rest[5..rest.len()].trim().clone() }
+    else if rest.starts_with("musttail ") { rest = rest[9..rest.len()].trim().clone() }
+    else if rest.starts_with("notail ") { rest = rest[7..rest.len()].trim().clone() }
+    if !rest.starts_with("call fastcc ") { return Option.None }
+    let after_call = rest[12..rest.len()].trim()
+    // Find ` @` starting the callee symbol!
+    let at_pos = coro_find(after_call, " @")
+    if at_pos >= after_call.len() { return Option.None }
+    let ret_ty = after_call[0..at_pos].trim().clone()
+    let from_at = after_call[(at_pos + 1u64)..after_call.len()]
+    let lp = std.text.find_byte_in(from_at, 0u64, from_at.len(), 40u8) // '('
+    if lp >= from_at.len() { return Option.None }
+    let sym = from_at[0..lp].clone()
+    // Find matching ')' for the argument list.
+    let depth: i32 = 1i32
+    let p = lp + 1u64
+    while p < from_at.len() && depth > 0i32 {
+        let b = from_at.byte(p)
+        if b == 40u8 { depth = depth + 1i32 }
+        else if b == 41u8 { depth = depth - 1i32 }
+        p = p + 1u64
+    }
+    if depth != 0i32 { return Option.None }
+    let args = from_at[(lp + 1u64)..(p - 1u64)].clone()
+    Option.Some(CoroCallMatch { dst, ret_ty, sym, args })
+}
+
+/// Emit the exact LLVM declaration string for `@callee_sym__coro`.
+priv fn coro_callee_decl_line(
+    m: BirModule,
+    mut memo: EmitMemo,
+    cc: UnitCallee,
+    callee_sym: str,
+) -> str {
+    let stub = callee_stub_fn(cc)
+    let cabi = callee_abi(m, mut memo.abi, cc.def, stub)
+    let head = ir_fn_head(cabi, llvm_sret_ty(m, mut memo, cabi.ret), callee_sym, IrLinkage.Hidden, "", "")
+    let dp = coro_clean_params(head.decl_params)
+    let extra = if head.ret != "void" { "ptr, ptr" } else { "ptr" }
+    let full_params = if dp == "" { extra } else { "${dp}, ${extra}" }
+    "declare hidden fastcc ptr ${callee_sym}__coro(${full_params})"
+}
+
+/// Push standard LLVM 23 coroutine intrinsics and WASI P3 coroutine runtime helper declarations.
+priv fn coro_push_runtime_decls(mut sites: Vec<EmitRow>, need_intrinsics: bool) {
+    if need_intrinsics {
+        sites.push(decl_row("@llvm.coro.id", "declare token @llvm.coro.id(i32, ptr, ptr, ptr)"))
+        sites.push(decl_row("@llvm.coro.size.i32", "declare i32 @llvm.coro.size.i32()"))
+        sites.push(decl_row("@llvm.coro.begin", "declare ptr @llvm.coro.begin(token, ptr)"))
+        sites.push(decl_row("@llvm.coro.suspend", "declare i8 @llvm.coro.suspend(token, i1)"))
+        sites.push(decl_row("@llvm.coro.free", "declare ptr @llvm.coro.free(token, ptr)"))
+        sites.push(decl_row("@llvm.coro.end", "declare void @llvm.coro.end(ptr, i1, token)"))
+        sites.push(decl_row("@__blood_p3_coro_alloc", "declare ptr @__blood_p3_coro_alloc(i32)"))
+        sites.push(decl_row("@__blood_p3_coro_keep", "declare void @__blood_p3_coro_keep(ptr)"))
+    }
+    sites.push(decl_row("@__blood_p3_coro_free", "declare void @__blood_p3_coro_free(ptr)"))
+    sites.push(decl_row("@__blood_p3_coro_done_alloc", "declare ptr @__blood_p3_coro_done_alloc()"))
+    sites.push(decl_row("@__blood_p3_fiber_push", "declare void @__blood_p3_fiber_push(ptr, ptr)"))
+}
+
+/// Rewrite incoming block labels in `phi` instructions when a block `orig_lbl` was split into
+/// sub-blocks ending at `final_lbl`.
+priv fn coro_remap_phi_labels(lines: Vec<str>, final_label: Map<str, str>) -> Vec<str> {
+    if final_label.len() == 0u64 { return lines.clone() }
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    for line in lines {
+        let t = line.trim()
+        if !t.contains(" = phi ") {
+            out.push(line.clone())
+            continue
+        }
+        let cur = line.clone()
+        for (old_lbl, new_lbl) in final_label.entries() {
+            let needle = ", %${old_lbl} ]"
+            let repl = ", %${new_lbl} ]"
+            if cur.contains(needle) { cur = cur.replace(needle, repl) }
+            let needle2 = ", %${old_lbl}]"
+            let repl2 = ", %${new_lbl}]"
+            if cur.contains(needle2) { cur = cur.replace(needle2, repl2) }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+/// Collect unconditional single-arg drop glue calls (`call fastcc void @drop_fn(ptr %slot_N)`) from `body`
+/// keyed by slot name (`%slot_N`), used to release live owned slots on `EVENT_TASK_CANCELLED`.
+priv fn coro_collect_slot_drops(body: str) -> Map<str, str> {
+    let drops: Map<str, str> = Map.new()
+    for line in body.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("call fastcc void @") { continue }
+        if !t.contains("drop") { continue }
+        let lp = std.text.find_byte_in(t, 0u64, t.len(), 40u8)
+        let rp = std.text.find_byte_in(t, lp, t.len(), 41u8)
+        if lp >= t.len() || rp >= t.len() { continue }
+        let arg = t[(lp + 1u64)..rp].trim()
+        // Match single pointer arg `ptr ... %slot_N` (no comma)
+        if arg.contains(",") { continue }
+        let sp = coro_find(arg, "%slot_")
+        if sp < arg.len() {
+            let sname = arg[sp..arg.len()].trim().clone()
+            if !drops.contains(sname) {
+                drops.insert(sname, t.clone())
+            }
+        }
+    }
+    drops
+}
+
+/// True if `syms` names the WASI P3 suspension leaf `std.wasm.p3.suspend_current`.
+pub fn is_suspend_current_sym(syms: UnitFnSyms) -> bool {
+    syms.fn_sym.raw.starts_with("@blood$$std.wasm.p3.suspend_current$$")
+        || syms.unit_name == "std.wasm.p3.suspend_current"
+}
+
+/// Main WASI P3 LLVM coroutine lowering hook called from `compiler/llvm/llvm_unit.blood` strictly
+/// when `target is LlvmTarget.Wasm32WasiP3`.
+priv fn wasi_p3_apply_coro_lowering(
+    input: UnitInput,
+    f: BirFunction,
+    m: BirModule,
+    mut e: Emit,
+    mut body_def: IrFnDef,
+    mut bodies: Vec<EmitRow>,
+) fails { BodyGap } {
+    // 1. Identify the `suspend_current` leaf symbol and every `may_suspend` callee symbol in this unit.
+    let suspend_leaf_sym = ""
+    let susp_callees: Map<str, str> = Map.new() // callee_sym -> ret_ty
+    for cc in input.callees {
+        let csym = memo_fn_symbol(m, e.memo, cc.def)?
+        if is_suspend_current_sym(cc.syms) {
+            suspend_leaf_sym = csym.clone()
+        } else if cc.may_suspend {
+            let decl = coro_callee_decl_line(m, mut e.memo, cc, csym)
+            e.traps.sites.push(decl_row("${csym}__coro", decl))
+            let stub = callee_stub_fn(cc)
+            let cabi = callee_abi(m, mut e.memo.abi, cc.def, stub)
+            let head = ir_fn_head(cabi, llvm_sret_ty(m, mut e.memo, cabi.ret), csym, IrLinkage.Hidden, "", "")
+            susp_callees.insert(csym.clone(), head.ret)
+        }
+    }
+
+    // 2. Check if this unit is an `[async-lift]` export root!
+    let is_async_lift_export = match input.function.export_name {
+        Option.Some(en) => match blood.wasm_export_strip(en) {
+            Option.Some(wname) => wname.starts_with("[async-lift]")
+            Option.None => en.starts_with("[async-lift]")
+        }
+        Option.None => false
+    }
+    if is_async_lift_export {
+        if susp_callees.len() == 0u64 { return () }
+        // Rewrite the root call to `__wit_async_body_*` in `body_def.body` to launch its `__coro` twin!
+        let new_lines: Vec<str> = []
+        let final_label: Map<str, str> = Map.new()
+        let cur_blk = "entry_alloca"
+        let root_k: u64 = 0u64
+        let rewrote = false
+        for line in body_def.body.split("\n") {
+            let t = line.trim()
+            if t.ends_with(":") && !t.starts_with(";") {
+                cur_blk = t[0..(t.len() - 1u64)].clone()
+                new_lines.push(line.clone())
+                continue
+            }
+            if coro_match_fastcc_call(line) is Option.Some(cm) {
+                if susp_callees.get_view(cm.sym) is Option.Some(cret) {
+                    let clean_args = coro_clean_params(cm.args)
+                    let tail_args = if cret == "void" {
+                        "ptr %__rd_${root_k}"
+                    } else {
+                        "ptr null, ptr %__rd_${root_k}"
+                    }
+                    let call_args = if clean_args == "" { tail_args } else { "${clean_args}, ${tail_args}" }
+                    let cont_lbl = "__coro_root_cont_${root_k}"
+                    new_lines.push("  %__rd_${root_k} = call ptr @__blood_p3_coro_done_alloc()")
+                    new_lines.push("  %__rh_${root_k} = call fastcc ptr ${cm.sym}__coro(${call_args})")
+                    new_lines.push("  %__rb_${root_k} = load i8, ptr %__rd_${root_k}, align 1")
+                    new_lines.push("  %__rf_${root_k} = icmp ne i8 %__rb_${root_k}, 0")
+                    new_lines.push("  br i1 %__rf_${root_k}, label %__coro_root_done_${root_k}, label %__coro_root_park_${root_k}")
+                    new_lines.push("__coro_root_done_${root_k}:")
+                    new_lines.push("  call void @__blood_p3_coro_free(ptr %__rd_${root_k})")
+                    new_lines.push("  br label %${cont_lbl}")
+                    new_lines.push("__coro_root_park_${root_k}:")
+                    new_lines.push("  call void @__blood_p3_fiber_push(ptr %__rh_${root_k}, ptr %__rd_${root_k})")
+                    new_lines.push("  br label %${cont_lbl}")
+                    new_lines.push("${cont_lbl}:")
+                    if cret != "void" && cm.dst != "" {
+                        new_lines.push("  ${cm.dst} = freeze ${cret} zeroinitializer")
+                    }
+                    final_label.insert(cur_blk.clone(), cont_lbl)
+                    root_k = root_k + 1u64
+                    rewrote = true
+                    continue
+                }
+            }
+            new_lines.push(line.clone())
+        }
+        if rewrote {
+            coro_push_runtime_decls(mut e.traps.sites, false)
+            let fixed = coro_remap_phi_labels(new_lines, final_label)
+            body_def.body = std.text.join(fixed, "\n")
+        }
+        return ()
+    }
+
+    // 3. For any non-leaf `may_suspend` function, emit its `presplitcoroutine` twin `@<sym>__coro`!
+    if !input.may_suspend || is_suspend_current_sym(input.self_sym) {
+        return ()
+    }
+
+    // Include self in `susp_callees` for direct recursion.
+    susp_callees.insert(body_def.sym.clone(), body_def.ret.clone())
+    coro_push_runtime_decls(mut e.traps.sites, true)
+
+    // Compute exact BIR liveness for cancel-path DropSlot cleanup.
+    let sa = suspend_analysis_run(m, wasi_p3_suspend_config())
+    let self_sites: Vec<SuspendSite> = []
+    for fi in 0u64..m.functions.len() {
+        if m.functions[fi].function.def == f.def {
+            let s0 = sa.site_start[fi]
+            let s1 = sa.site_start[fi + 1u64]
+            for si in s0..s1 { self_sites.push(sa.suspend_sites[si]) }
+            break
+        }
+    }
+    let liveness = coro_compute_liveness(f, self_sites[..])
+    let slot_drops = coro_collect_slot_drops(body_def.body)
+
+    // Walk `body_def.body` line-by-line to transform suspend calls, callee coro calls, and returns.
+    let extra_allocas: Vec<str> = []
+    let cancel_blocks: Vec<str> = []
+    let body_lines: Vec<str> = []
+    let final_label: Map<str, str> = Map.new()
+    let cur_blk = "entry_alloca"
+    let site_k: u64 = 0u64
+    let ret_k: u64 = 0u64
+    let is_void = body_def.ret == "void"
+
+    // Strip the final closing `}` line from `body_def.body`.
+    let raw_lines = body_def.body.split("\n")
+    let end_line = raw_lines.len()
+    while end_line > 0u64 {
+        let lt = raw_lines[end_line - 1u64].trim()
+        if lt == "" { end_line = end_line - 1u64 }
+        else if lt == "}" { end_line = end_line - 1u64; break }
+        else { break }
+    }
+
+    for li in 0u64..end_line {
+        let line = raw_lines[li]
+        let t = line.trim()
+        if t.ends_with(":") && !t.starts_with(";") {
+            cur_blk = t[0..(t.len() - 1u64)].clone()
+            body_lines.push(line.clone())
+            continue
+        }
+        // Rewrite `ret ...` -> store return value (if `%__coro_ret != null`) + `*__coro_done = 1` + `br label %__coro_cleanup`.
+        if t == "ret void" || t.starts_with("ret void,") || t.starts_with("ret ") {
+            let ret_clean = t
+            let dbg_pos = coro_find(ret_clean, ", !dbg")
+            if dbg_pos < ret_clean.len() { ret_clean = ret_clean[0..dbg_pos].trim() }
+            if !is_void && ret_clean.starts_with("ret ") {
+                let rv = ret_clean[4..ret_clean.len()].trim()
+                let rk = ret_k
+                ret_k = ret_k + 1u64
+                body_lines.push("  %__crnn_${rk} = icmp ne ptr %__coro_ret, null")
+                body_lines.push("  br i1 %__crnn_${rk}, label %__coro_retst_${rk}, label %__coro_retfin_${rk}")
+                body_lines.push("__coro_retst_${rk}:")
+                body_lines.push("  store ${rv}, ptr %__coro_ret, align 8")
+                body_lines.push("  br label %__coro_retfin_${rk}")
+                body_lines.push("__coro_retfin_${rk}:")
+            }
+            body_lines.push("  store i8 1, ptr %__coro_done, align 1")
+            body_lines.push("  br label %__coro_cleanup")
+            continue
+        }
+        if coro_match_fastcc_call(line) is Option.Some(cm) {
+            // Case A: direct call to `std.wasm.p3.suspend_current()`!
+            if suspend_leaf_sym != "" && cm.sym == suspend_leaf_sym {
+                let k = site_k
+                site_k = site_k + 1u64
+                let res_lbl = "__coro_res_${k}"
+                let can_lbl = "__coro_cancel_${k}"
+                body_lines.push("  %__cs_${k} = call i8 @llvm.coro.suspend(token none, i1 false)")
+                body_lines.push("  switch i8 %__cs_${k}, label %__coro_suspend [i8 0, label %${res_lbl} i8 1, label %${can_lbl}]")
+                body_lines.push("${res_lbl}:")
+                if cm.dst != "" && cm.ret_ty != "void" {
+                    body_lines.push("  ${cm.dst} = freeze ${cm.ret_ty} zeroinitializer")
+                }
+                final_label.insert(cur_blk.clone(), res_lbl)
+                cancel_blocks.push(coro_emit_cancel_block(can_lbl, k, liveness, slot_drops))
+                continue
+            }
+            // Case B: call to a `may_suspend` callee `@callee_sym(...)`!
+            if susp_callees.get_view(cm.sym) is Option.Some(cret) {
+                let k = site_k
+                site_k = site_k + 1u64
+                let park_lbl = "__coro_park_${k}"
+                let can_lbl = "__coro_cancel_${k}"
+                let done_lbl = "__coro_done_${k}"
+                extra_allocas.push("  %__cd_${k} = alloca i8, align 1")
+                let callee_is_void = cret == "void"
+                if !callee_is_void {
+                    extra_allocas.push("  %__cr_${k} = alloca ${cret}, align 8")
+                }
+                let clean_args = coro_clean_params(cm.args)
+                let extra_args = if callee_is_void {
+                    "ptr %__cd_${k}"
+                } else {
+                    "ptr %__cr_${k}, ptr %__cd_${k}"
+                }
+                let full_args = if clean_args == "" { extra_args } else { "${clean_args}, ${extra_args}" }
+                body_lines.push("  store i8 0, ptr %__cd_${k}, align 1")
+                body_lines.push("  %__ch_${k} = call fastcc ptr ${cm.sym}__coro(${full_args})")
+                body_lines.push("  %__cdb_${k} = load i8, ptr %__cd_${k}, align 1")
+                body_lines.push("  %__cdd_${k} = icmp ne i8 %__cdb_${k}, 0")
+                body_lines.push("  br i1 %__cdd_${k}, label %${done_lbl}, label %${park_lbl}")
+                body_lines.push("${park_lbl}:")
+                body_lines.push("  call void @__blood_p3_fiber_push(ptr %__ch_${k}, ptr %__cd_${k})")
+                body_lines.push("  %__cs_${k} = call i8 @llvm.coro.suspend(token none, i1 false)")
+                body_lines.push("  switch i8 %__cs_${k}, label %__coro_suspend [i8 0, label %${done_lbl} i8 1, label %${can_lbl}]")
+                body_lines.push("${done_lbl}:")
+                coro_emit_arg_keeps(clean_args, k, mut body_lines)
+                if !callee_is_void && cm.dst != "" {
+                    body_lines.push("  ${cm.dst} = load ${cret}, ptr %__cr_${k}, align 8")
+                }
+                final_label.insert(cur_blk.clone(), done_lbl)
+                cancel_blocks.push(coro_emit_cancel_block(can_lbl, k, liveness, slot_drops))
+                continue
+            }
+        }
+        body_lines.push(line.clone())
+    }
+
+    let fixed_body = coro_remap_phi_labels(body_lines, final_label)
+    let clean_params = coro_clean_params(body_def.params)
+    let extra_p = if is_void { "ptr %__coro_done" } else { "ptr %__coro_ret, ptr %__coro_done" }
+    let full_params = if clean_params == "" { extra_p } else { "${clean_params}, ${extra_p}" }
+
+    let out: str = "define hidden fastcc ptr ${body_def.sym}__coro(${full_params}) presplitcoroutine #0 {\n"
+    out.push(ENTRY_ANCHOR)
+    out.push("  %__coro_id = call token @llvm.coro.id(i32 0, ptr null, ptr null, ptr null)\n")
+    out.push("  %__coro_sz = call i32 @llvm.coro.size.i32()\n")
+    out.push("  %__coro_mem = call ptr @__blood_p3_coro_alloc(i32 %__coro_sz)\n")
+    out.push("  %__coro_hdl = call ptr @llvm.coro.begin(token %__coro_id, ptr %__coro_mem)\n")
+    push_ir_allocas(mut out, body_def.allocas)
+    for ea in extra_allocas { out.push(ea); out.push("\n") }
+    out.push("  store i8 0, ptr %__coro_done, align 1\n")
+    for bl in fixed_body { out.push(bl); out.push("\n") }
+    for cb in cancel_blocks { out.push(cb) }
+    out.push("__coro_cleanup:\n")
+    out.push("  %__coro_fp = call ptr @llvm.coro.free(token %__coro_id, ptr %__coro_hdl)\n")
+    out.push("  call void @__blood_p3_coro_free(ptr %__coro_fp)\n")
+    out.push("  br label %__coro_suspend\n")
+    out.push("__coro_suspend:\n")
+    out.push("  call void @llvm.coro.end(ptr %__coro_hdl, i1 false, token none)\n")
+    out.push("  ret ptr %__coro_hdl\n")
+    out.push("}\n")
+
+    bodies.push(text_def_row("${body_def.sym}__coro", out, false))
+}
+
+priv fn coro_emit_cancel_block(
+    label: str,
+    k: u64,
+    liveness: CoroLiveness,
+    slot_drops: Map<str, str>,
+) -> str {
+    let out: str = "${label}:\n"
+    if k < liveness.sites.len() {
+        let sls = liveness.sites[k].live_slots
+        let si = sls.len()
+        while si > 0u64 {
+            si = si - 1u64
+            let sname = "%slot_${sls[si]}"
+            if slot_drops.get_view(sname) is Option.Some(drop_call) {
+                out.push("  ${drop_call}\n")
+            }
+        }
+    }
+    out.push("  br label %__coro_cleanup\n")
+    out
+}
+
+/// Emit `@__blood_p3_coro_keep(ptr ...)` after a child coroutine call resumes so LLVM `CoroFrame`
+/// always promotes stack `alloca`s borrowed by the child (`ptr` and `{ ptr, i64 }` slice args)
+/// into the parent's heap coroutine frame across the suspend point.
+priv fn coro_emit_arg_keeps(clean_args: str, site_k: u64, mut lines: Vec<str>) {
+    if clean_args == "" { return () }
+    // Split top-level comma-separated arguments (respecting `{ ... }` / `(...)` nesting).
+    let args: Vec<str> = []
+    let start: u64 = 0u64
+    let depth: i32 = 0i32
+    let n = clean_args.len()
+    for i in 0u64..n {
+        let b = clean_args.byte(i)
+        if b == 40u8 || b == 123u8 { depth = depth + 1i32 }
+        else if b == 41u8 || b == 125u8 { depth = depth - 1i32 }
+        else if b == 44u8 && depth == 0i32 {
+            args.push(clean_args[start..i].trim().clone())
+            start = i + 1u64
+        }
+    }
+    if start <= n { args.push(clean_args[start..n].trim().clone()) }
+
+    let ai: u64 = 0u64
+    for arg in args {
+        if arg.starts_with("ptr ") || arg.starts_with("{ ptr, i64 } ") {
+            let is_slice = arg.starts_with("{ ptr, i64 } ")
+            let i = arg.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if arg.byte(i) == 32u8 {
+                    let val = arg[(i + 1u64)..arg.len()].trim()
+                    if val.starts_with("%") {
+                        if is_slice {
+                            lines.push("  %__ckp_${site_k}_${ai} = extractvalue { ptr, i64 } ${val}, 0")
+                            lines.push("  call void @__blood_p3_coro_keep(ptr %__ckp_${site_k}_${ai})")
+                        } else {
+                            lines.push("  call void @__blood_p3_coro_keep(ptr ${val})")
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+}

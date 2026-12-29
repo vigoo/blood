@@ -324,3 +324,281 @@ priv fn topo_visit_iface(
     }
     out.push((key, iid))
 }
+
+/// Parse a `$root` per-type `stream<T>` or `future<T>` core import name into `(is_stream, op_kind, type_spec)`.
+priv fn parse_stream_future_import(name: str) -> Option<(bool, str, str)> {
+    let prefixes: [(str, bool, str); 22] = [
+        ("[stream-new]", true, "new"),
+        ("[stream-read]", true, "read"),
+        ("[async-stream-read]", true, "async-read"),
+        ("[stream-write]", true, "write"),
+        ("[async-stream-write]", true, "async-write"),
+        ("[stream-cancel-read]", true, "cancel-read"),
+        ("[async-stream-cancel-read]", true, "async-cancel-read"),
+        ("[stream-cancel-write]", true, "cancel-write"),
+        ("[async-stream-cancel-write]", true, "async-cancel-write"),
+        ("[stream-drop-readable]", true, "drop-readable"),
+        ("[stream-drop-writable]", true, "drop-writable"),
+        ("[future-new]", false, "new"),
+        ("[future-read]", false, "read"),
+        ("[async-future-read]", false, "async-read"),
+        ("[future-write]", false, "write"),
+        ("[async-future-write]", false, "async-write"),
+        ("[future-cancel-read]", false, "cancel-read"),
+        ("[async-future-cancel-read]", false, "async-cancel-read"),
+        ("[future-cancel-write]", false, "cancel-write"),
+        ("[async-future-cancel-write]", false, "async-cancel-write"),
+        ("[future-drop-readable]", false, "drop-readable"),
+        ("[future-drop-writable]", false, "drop-writable"),
+    ]
+    for (pfx, is_stream, op) in prefixes {
+        if name.starts_with(pfx) {
+            return Option.Some((is_stream, op.clone(), name[pfx.len()..name.len()].clone()))
+        }
+    }
+    Option.None
+}
+
+/// Returns true iff lifting a value of WIT type `ty` into guest linear memory requires `cabi_realloc`
+/// (i.e. transitively contains a `string` or variable-length `list<T>`).
+priv fn wit_ty_needs_realloc(res: blood.wit.WitResolve, ty: blood.wit.ResolvedType) -> bool {
+    let d = res.dealias(ty)
+    match d {
+        blood.wit.ResolvedType.String => true
+        blood.wit.ResolvedType.Id { id } => {
+            if id.to_u64() >= res.types.len() { return false }
+            match res.types[id.to_u64()].kind {
+                blood.wit.ResolvedTypeDefKind.List { .. } | blood.wit.ResolvedTypeDefKind.Map { .. } => true
+                blood.wit.ResolvedTypeDefKind.FixedList { elem, .. }
+                | blood.wit.ResolvedTypeDefKind.Option { elem } => wit_ty_needs_realloc(res, elem)
+                blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+                    let o = match ok { Option.Some(t) => wit_ty_needs_realloc(res, t), Option.None => false }
+                    let e = match err { Option.Some(t) => wit_ty_needs_realloc(res, t), Option.None => false }
+                    o || e
+                }
+                blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+                    for e in elems { if wit_ty_needs_realloc(res, e) { return true } }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Record { fields } => {
+                    for f in fields { if wit_ty_needs_realloc(res, f.ty) { return true } }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+                    for c in cases {
+                        if c.ty is Option.Some(ct) && wit_ty_needs_realloc(res, ct) { return true }
+                    }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Alias { target } => wit_ty_needs_realloc(res, target)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Returns true iff reading or writing WIT type `ty` requires `string-encoding=utf8`
+/// (i.e. transitively contains a `string`).
+priv fn wit_ty_needs_utf8(res: blood.wit.WitResolve, ty: blood.wit.ResolvedType) -> bool {
+    let d = res.dealias(ty)
+    match d {
+        blood.wit.ResolvedType.String => true
+        blood.wit.ResolvedType.Id { id } => {
+            if id.to_u64() >= res.types.len() { return false }
+            match res.types[id.to_u64()].kind {
+                blood.wit.ResolvedTypeDefKind.List { elem }
+                | blood.wit.ResolvedTypeDefKind.FixedList { elem, .. }
+                | blood.wit.ResolvedTypeDefKind.Option { elem } => wit_ty_needs_utf8(res, elem)
+                blood.wit.ResolvedTypeDefKind.Map { key, value } => wit_ty_needs_utf8(res, key) || wit_ty_needs_utf8(res, value)
+                blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+                    let o = match ok { Option.Some(t) => wit_ty_needs_utf8(res, t), Option.None => false }
+                    let e = match err { Option.Some(t) => wit_ty_needs_utf8(res, t), Option.None => false }
+                    o || e
+                }
+                blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+                    for e in elems { if wit_ty_needs_utf8(res, e) { return true } }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Record { fields } => {
+                    for f in fields { if wit_ty_needs_utf8(res, f.ty) { return true } }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+                    for c in cases {
+                        if c.ty is Option.Some(ct) && wit_ty_needs_utf8(res, ct) { return true }
+                    }
+                    false
+                }
+                blood.wit.ResolvedTypeDefKind.Alias { target } => wit_ty_needs_utf8(res, target)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn split_top_level_comma(s: str) -> Option<(str, str)> {
+    let depth: i32 = 0i32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 60u8 || b == 40u8 { depth = depth + 1i32 }
+        else if b == 62u8 || b == 41u8 { depth = depth - 1i32 }
+        else if b == 44u8 && depth == 0i32 {
+            return Option.Some((s[0..i].trim().clone(), s[(i + 1u64)..s.len()].trim().clone()))
+        }
+    }
+    Option.None
+}
+
+/// Encode a type specification string (`"u8"`, `"string"`, `"result<_,iface#err>"`, `"option<own(iface#fields)>"`,
+/// `"iface#type-name"`, etc.) into Component Model valtype bytes + `(needs_realloc, needs_utf8)`.
+priv fn encode_spec_valtype(
+    spec_raw: str,
+    res: blood.wit.WitResolve,
+    mut scope: TypeScope,
+) -> (Vec<u8>, bool, bool) fails { ComponentError } {
+    let spec = spec_raw.trim()
+    if spec == "bool" { return ([0x7Fu8], false, false) }
+    if spec == "s8" { return ([0x7Eu8], false, false) }
+    if spec == "u8" { return ([0x7Du8], false, false) }
+    if spec == "s16" { return ([0x7Cu8], false, false) }
+    if spec == "u16" { return ([0x7Bu8], false, false) }
+    if spec == "s32" { return ([0x7Au8], false, false) }
+    if spec == "u32" { return ([0x79u8], false, false) }
+    if spec == "s64" { return ([0x78u8], false, false) }
+    if spec == "u64" { return ([0x77u8], false, false) }
+    if spec == "f32" { return ([0x76u8], false, false) }
+    if spec == "f64" { return ([0x75u8], false, false) }
+    if spec == "char" { return ([0x74u8], false, false) }
+    if spec == "string" { return ([0x73u8], true, true) }
+    if spec == "error-context" { return ([0x64u8], false, false) }
+
+    if spec.starts_with("list<") && spec.ends_with(">") {
+        let inner = spec[5..(spec.len() - 1u64)]
+        let (eb, _, eu) = encode_spec_valtype(inner, res, mut scope)?
+        let enc: Vec<u8> = [0x70u8]
+        for b in eb { enc.push(b) }
+        let tid = scope.emit_defined(enc, false)
+        let out: Vec<u8> = []
+        push_i32_sleb(mut out, tid.to_i32())
+        return (out, true, eu)
+    }
+    if spec.starts_with("option<") && spec.ends_with(">") {
+        let inner = spec[7..(spec.len() - 1u64)]
+        let (eb, er, eu) = encode_spec_valtype(inner, res, mut scope)?
+        let enc: Vec<u8> = [0x6Bu8]
+        for b in eb { enc.push(b) }
+        let tid = scope.emit_defined(enc, false)
+        let out: Vec<u8> = []
+        push_i32_sleb(mut out, tid.to_i32())
+        return (out, er, eu)
+    }
+    if spec == "result" {
+        let enc: Vec<u8> = [0x6Au8, 0x00u8, 0x00u8]
+        let tid = scope.emit_defined(enc, false)
+        let out: Vec<u8> = []
+        push_i32_sleb(mut out, tid.to_i32())
+        return (out, false, false)
+    }
+    if spec.starts_with("result<") && spec.ends_with(">") {
+        let inner = spec[7..(spec.len() - 1u64)]
+        let enc: Vec<u8> = [0x6Au8]
+        let nr = false
+        let nu = false
+        match split_top_level_comma(inner) {
+            Option.Some((ok_s, err_s)) => {
+                if ok_s == "_" || ok_s == "" {
+                    enc.push(0x00u8)
+                } else {
+                    let (ob, or, ou) = encode_spec_valtype(ok_s, res, mut scope)?
+                    enc.push(0x01u8)
+                    for b in ob { enc.push(b) }
+                    nr = nr || or; nu = nu || ou
+                }
+                if err_s == "_" || err_s == "" {
+                    enc.push(0x00u8)
+                } else {
+                    let (eb, er, eu) = encode_spec_valtype(err_s, res, mut scope)?
+                    enc.push(0x01u8)
+                    for b in eb { enc.push(b) }
+                    nr = nr || er; nu = nu || eu
+                }
+            }
+            Option.None => {
+                let (ob, or, ou) = encode_spec_valtype(inner, res, mut scope)?
+                enc.push(0x01u8)
+                for b in ob { enc.push(b) }
+                enc.push(0x00u8)
+                nr = or; nu = ou
+            }
+        }
+        let tid = scope.emit_defined(enc, false)
+        let out: Vec<u8> = []
+        push_i32_sleb(mut out, tid.to_i32())
+        return (out, nr, nu)
+    }
+    if spec.starts_with("own(") && spec.ends_with(")") {
+        let inner = spec[4..(spec.len() - 1u64)]
+        let (ridx, _, _) = resolve_named_spec_type(inner, res, mut scope)?
+        let enc: Vec<u8> = [0x69u8]
+        push_u32_leb(mut enc, ridx)
+        let tid = scope.emit_defined(enc, false)
+        let out: Vec<u8> = []
+        push_i32_sleb(mut out, tid.to_i32())
+        return (out, false, false)
+    }
+    let (tidx, nr, nu) = resolve_named_spec_type(spec, res, mut scope)?
+    let out: Vec<u8> = []
+    push_i32_sleb(mut out, tidx.to_i32())
+    (out, nr, nu)
+}
+
+priv fn resolve_named_spec_type(
+    spec: str,
+    res: blood.wit.WitResolve,
+    mut scope: TypeScope,
+) -> (u32, bool, bool) fails { ComponentError } {
+    let hash_pos: Option<u64> = for i in 0..spec.len() {
+        if spec.byte(i) == 35u8 { break Option.Some(i) }
+    } else { Option.None }
+    let Option.Some(hp) = hash_pos else {
+        fail ComponentError { message: "unknown stream/future payload type spec '${spec}'" }
+    }
+    let iname = spec[0..hp]
+    let tname = spec[(hp + 1u64)..spec.len()]
+    for iid in 0..res.interfaces.len() {
+        let iface = res.interfaces[iid]
+        if iface.full_name() == iname || iface.name == iname {
+            if iface.types.get_cloned_str(tname) is Option.Some(wit_tid) {
+                let ty = blood.wit.ResolvedType.Id { id: wit_tid }
+                let nr = wit_ty_needs_realloc(res, ty)
+                let nu = wit_ty_needs_utf8(res, ty)
+                let comp_tid = encode_wit_typedef(res, mut scope, wit_tid, false)?
+                return (comp_tid, nr, nu)
+            }
+        }
+    }
+    fail ComponentError { message: "stream/future payload type '${spec}' not found in resolved WIT" }
+}
+
+/// Encode a Component Model `stream<T>` (`0x66`) or `future<T>` (`0x65`) type in `scope`,
+/// returning `(comp_type_idx, has_payload, needs_realloc, needs_utf8)`.
+priv fn encode_stream_future_type(
+    is_stream: bool,
+    type_spec: str,
+    res: blood.wit.WitResolve,
+    mut scope: TypeScope,
+) -> (u32, bool, bool, bool) fails { ComponentError } {
+    let tag: u8 = if is_stream { 0x66u8 } else { 0x65u8 }
+    let trimmed = type_spec.trim()
+    if trimmed == "" {
+        let tid = scope.emit_defined([tag, 0x00u8], false)
+        return (tid, false, false, false)
+    }
+    let (vbytes, nr, nu) = encode_spec_valtype(trimmed, res, mut scope)?
+    let enc: Vec<u8> = [tag, 0x01u8]
+    for b in vbytes { enc.push(b) }
+    let tid = scope.emit_defined(enc, false)
+    (tid, true, nr, nu)
+}

@@ -1,0 +1,162 @@
+/// Unit tests for `compiler/wit/merge.blood` (Phase 4.5 World Merger & WASI auto-inclusion).
+namespace blood.wit;
+
+test "merge_wit_resolves combines disjoint worlds cleanly and prints valid WIT" {
+    let base = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    greet: func(name: string) -> string;
+}
+
+world greeter {
+    export api;
+}
+""")?
+    let extra = resolve_wit("""
+package demo:admin@0.1.0;
+
+interface health {
+    ping: func() -> bool;
+}
+
+world admin {
+    export health;
+}
+""")?
+    let (merged, wid) = merge_wit_resolves(base, 0u32, extra, 0u32)?
+    assert wid == 0u32
+    let w = merged.worlds[wid.to_u64()]
+    assert w.exports.len() == 2u64
+    assert w.exports[0].0 == "demo:app/api@0.1.0"
+    assert w.exports[1].0 == "demo:admin/health@0.1.0"
+
+    // Printed merged WIT re-parses and re-resolves cleanly!
+    let printed = print_wit(merged)
+    let reparsed = resolve_wit(printed)?
+    let rw = reparsed.worlds[0]
+    assert rw.exports.len() == 2u64
+}
+
+test "merge_wit_resolves deduplicates identical WIT-First + Code-First interface cleanly" {
+    let wit_first = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    record req { id: u64, name: string }
+    handle: func(r: req) -> result<string, string>;
+}
+
+world app {
+    export api;
+}
+""")?
+    let code_first = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    record req { id: u64, name: string }
+    handle: func(r: req) -> result<string, string>;
+}
+
+world synth {
+    export api;
+}
+""")?
+    let (merged, wid) = merge_wit_resolves(wit_first, 0u32, code_first, 0u32)?
+    let w = merged.worlds[wid.to_u64()]
+    assert w.exports.len() == 1u64
+    assert w.exports[0].0 == "demo:app/api@0.1.0"
+}
+
+test "merge_wit_resolves rejects conflicting interface signatures with clear error" {
+    let base = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    greet: func(name: string) -> string;
+}
+
+world a { export api; }
+""")?
+    let bad = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    greet: func(name: u32) -> string;
+}
+
+world b { export api; }
+""")?
+    let failed = try {
+        let _ = merge_wit_resolves(base, 0u32, bad, 0u32)?
+        ""
+    } catch { WitError { message, .. } => message }
+    assert failed.contains("conflicting interface")
+    assert failed.contains("greet")
+}
+
+test "merge_reached_wasi_imports adds missing WASI interfaces with transitive deps in order" {
+    let custom = resolve_wit("""
+package demo:app@0.1.0;
+
+interface api {
+    now-ms: func() -> u64;
+}
+
+world custom {
+    export api;
+}
+""")?
+    let corpus = resolve_wit("""
+package wasi:io@0.2.6 {
+    interface error {
+        resource error { to-debug-string: func() -> string; }
+    }
+    interface poll {
+        resource pollable { ready: func() -> bool; }
+    }
+    interface streams {
+        use error.{error};
+        use poll.{pollable};
+        resource output-stream {
+            subscribe: func() -> pollable;
+            blocking-write-and-flush: func(contents: list<u8>) -> result<_, error>;
+        }
+    }
+}
+
+package wasi:cli@0.2.6 {
+    interface stdout {
+        use wasi:io/streams@0.2.6.{output-stream};
+        get-stdout: func() -> output-stream;
+    }
+}
+
+package wasi:clocks@0.2.6 {
+    interface wall-clock {
+        record datetime { seconds: u64, nanoseconds: u32 }
+        now: func() -> datetime;
+    }
+}
+""")?
+    let merged = merge_reached_wasi_imports(
+        custom,
+        0u32,
+        ["wasi:clocks/wall-clock@0.2.6", "wasi:cli/stdout@0.2.6", "demo:custom/other@0.1.0"][..],
+        corpus,
+    )?
+    let imps = merged.worlds[0].imports
+    // Must include wall-clock AND stdout's transitive deps (error, poll, streams) BEFORE stdout!
+    let names: Vec<str> = [k.clone() for (k, _) in imps]
+    assert names.contains("wasi:clocks/wall-clock@0.2.6")
+    assert names.contains("wasi:io/error@0.2.6")
+    assert names.contains("wasi:io/poll@0.2.6")
+    assert names.contains("wasi:io/streams@0.2.6")
+    assert names.contains("wasi:cli/stdout@0.2.6")
+    assert !names.contains("demo:custom/other@0.1.0")
+    // Verify dependency order: streams appears before stdout!
+    let idx_streams: u64 = for i in 0..names.len() { if names[i] == "wasi:io/streams@0.2.6" { break i } } else { 999u64 }
+    let idx_stdout: u64 = for i in 0..names.len() { if names[i] == "wasi:cli/stdout@0.2.6" { break i } } else { 999u64 }
+    assert idx_streams < idx_stdout
+}

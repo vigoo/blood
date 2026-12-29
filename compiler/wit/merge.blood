@@ -1,0 +1,597 @@
+/// Unified WIT World Merger (`merge_wit_resolves` & `merge_reached_wasi_imports`).
+///
+/// Combines WIT-First worlds (from `package.blood` `wit: [...]` or `--wit`), Code-First synthesized
+/// worlds (from `@component_import` / `@component_export`), and reached WASI stdlib imports into a
+/// single canonical `WitResolve` world, rejecting incompatible interface definitions at compile time.
+namespace blood.wit;
+
+priv fn merge_res_identity(res: WitResolve, tid: u32) -> str {
+    if tid.to_u64() >= res.types.len() { return "" }
+    let td = res.types[tid.to_u64()]
+    let rname = (td.name ?? "").clone()
+    match td.iface {
+        Option.Some(iid) => if iid.to_u64() < res.interfaces.len() {
+            "${res.interfaces[iid.to_u64()].full_name()}#${rname}"
+        } else { rname }
+        Option.None => rname
+    }
+}
+
+/// Structural equality of two `ResolvedType`s across potentially different `WitResolve` arenas.
+priv fn merge_types_equal(a: WitResolve, ta: ResolvedType, b: WitResolve, tb: ResolvedType, depth: u32) -> bool {
+    if depth > 32u32 { return false }
+    let da = a.dealias(ta)
+    let db = b.dealias(tb)
+    match (da, db) {
+        (ResolvedType.Bool, ResolvedType.Bool)
+        | (ResolvedType.U8, ResolvedType.U8)
+        | (ResolvedType.U16, ResolvedType.U16)
+        | (ResolvedType.U32, ResolvedType.U32)
+        | (ResolvedType.U64, ResolvedType.U64)
+        | (ResolvedType.S8, ResolvedType.S8)
+        | (ResolvedType.S16, ResolvedType.S16)
+        | (ResolvedType.S32, ResolvedType.S32)
+        | (ResolvedType.S64, ResolvedType.S64)
+        | (ResolvedType.F32, ResolvedType.F32)
+        | (ResolvedType.F64, ResolvedType.F64)
+        | (ResolvedType.Char, ResolvedType.Char)
+        | (ResolvedType.String, ResolvedType.String)
+        | (ResolvedType.ErrorContext, ResolvedType.ErrorContext) => true
+        (ResolvedType.Id { id: ia }, ResolvedType.Id { id: ib }) => {
+            if ia.to_u64() >= a.types.len() || ib.to_u64() >= b.types.len() { return false }
+            let tda = a.types[ia.to_u64()]
+            let tdb = b.types[ib.to_u64()]
+            match (tda.kind, tdb.kind) {
+                (ResolvedTypeDefKind.Resource, ResolvedTypeDefKind.Resource) => {
+                    merge_res_identity(a, ia) == merge_res_identity(b, ib)
+                }
+                (ResolvedTypeDefKind.Own { resource: ra }, ResolvedTypeDefKind.Own { resource: rb }) => {
+                    merge_res_identity(a, ra) == merge_res_identity(b, rb)
+                }
+                (ResolvedTypeDefKind.Borrow { resource: ra }, ResolvedTypeDefKind.Borrow { resource: rb }) => {
+                    merge_res_identity(a, ra) == merge_res_identity(b, rb)
+                }
+                (ResolvedTypeDefKind.List { elem: ea }, ResolvedTypeDefKind.List { elem: eb }) => {
+                    merge_types_equal(a, ea, b, eb, depth + 1u32)
+                }
+                (ResolvedTypeDefKind.FixedList { elem: ea, len: la }, ResolvedTypeDefKind.FixedList { elem: eb, len: lb }) => {
+                    la == lb && merge_types_equal(a, ea, b, eb, depth + 1u32)
+                }
+                (ResolvedTypeDefKind.Option { elem: ea }, ResolvedTypeDefKind.Option { elem: eb }) => {
+                    merge_types_equal(a, ea, b, eb, depth + 1u32)
+                }
+                (ResolvedTypeDefKind.Result { ok: oa, err: ea }, ResolvedTypeDefKind.Result { ok: ob, err: eb }) => {
+                    let ok_eq = match (oa, ob) {
+                        (Option.Some(x), Option.Some(y)) => merge_types_equal(a, x, b, y, depth + 1u32)
+                        (Option.None, Option.None) => true
+                        _ => false
+                    }
+                    let err_eq = match (ea, eb) {
+                        (Option.Some(x), Option.Some(y)) => merge_types_equal(a, x, b, y, depth + 1u32)
+                        (Option.None, Option.None) => true
+                        _ => false
+                    }
+                    ok_eq && err_eq
+                }
+                (ResolvedTypeDefKind.Tuple { elems: ea }, ResolvedTypeDefKind.Tuple { elems: eb }) => {
+                    if ea.len() != eb.len() { return false }
+                    for i in 0..ea.len() {
+                        if !merge_types_equal(a, ea[i], b, eb[i], depth + 1u32) { return false }
+                    }
+                    true
+                }
+                (ResolvedTypeDefKind.Future { elem: ea }, ResolvedTypeDefKind.Future { elem: eb })
+                | (ResolvedTypeDefKind.Stream { elem: ea }, ResolvedTypeDefKind.Stream { elem: eb }) => {
+                    match (ea, eb) {
+                        (Option.Some(x), Option.Some(y)) => merge_types_equal(a, x, b, y, depth + 1u32)
+                        (Option.None, Option.None) => true
+                        _ => false
+                    }
+                }
+                (ResolvedTypeDefKind.Map { key: ka, value: va }, ResolvedTypeDefKind.Map { key: kb, value: vb }) => {
+                    merge_types_equal(a, ka, b, kb, depth + 1u32) && merge_types_equal(a, va, b, vb, depth + 1u32)
+                }
+                (ResolvedTypeDefKind.Record { fields: fa }, ResolvedTypeDefKind.Record { fields: fb }) => {
+                    if fa.len() != fb.len() { return false }
+                    for i in 0..fa.len() {
+                        if fa[i].name != fb[i].name || !merge_types_equal(a, fa[i].ty, b, fb[i].ty, depth + 1u32) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                (ResolvedTypeDefKind.Variant { cases: ca }, ResolvedTypeDefKind.Variant { cases: cb }) => {
+                    if ca.len() != cb.len() { return false }
+                    for i in 0..ca.len() {
+                        if ca[i].name != cb[i].name { return false }
+                        let peq = match (ca[i].ty, cb[i].ty) {
+                            (Option.Some(x), Option.Some(y)) => merge_types_equal(a, x, b, y, depth + 1u32)
+                            (Option.None, Option.None) => true
+                            _ => false
+                        }
+                        if !peq { return false }
+                    }
+                    true
+                }
+                (ResolvedTypeDefKind.Enum { cases: ca }, ResolvedTypeDefKind.Enum { cases: cb }) => {
+                    ca == cb
+                }
+                (ResolvedTypeDefKind.Flags { flags: fa }, ResolvedTypeDefKind.Flags { flags: fb }) => {
+                    fa.len() == fb.len()
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn merge_funcs_equal(a: WitResolve, fa: ResolvedFunc, b: WitResolve, fb: ResolvedFunc) -> bool {
+    if cabi_core_func_name(a, fa) != cabi_core_func_name(b, fb) { return false }
+    if fa.kind != fb.kind || fa.is_async != fb.is_async { return false }
+    if fa.params.len() != fb.params.len() { return false }
+    for i in 0..fa.params.len() {
+        if !merge_types_equal(a, fa.params[i].ty, b, fb.params[i].ty, 0u32) { return false }
+    }
+    match (fa.result, fb.result) {
+        (Option.Some(ra), Option.Some(rb)) => merge_types_equal(a, ra, b, rb, 0u32)
+        (Option.None, Option.None) => true
+        _ => false
+    }
+}
+
+/// Check that interface `ib` in `b` is compatible with existing interface `ia` in `a`.
+/// Returns `Option.Some(reason)` when the two definitions conflict.
+priv fn merge_check_iface_compat(a: WitResolve, ia: u32, b: WitResolve, ib: u32) -> Option<str> {
+    let ifa = a.interfaces[ia.to_u64()]
+    let ifb = b.interfaces[ib.to_u64()]
+    let full = ifa.full_name()
+    let by_name_a: Map<str, ResolvedFunc> = Map.new()
+    for f in ifa.funcs {
+        by_name_a.insert(cabi_core_func_name(a, f), f.clone())
+    }
+    let by_name_b: Map<str, ResolvedFunc> = Map.new()
+    for f in ifb.funcs {
+        let cname = cabi_core_func_name(b, f)
+        by_name_b.insert(cname.clone(), f.clone())
+        match by_name_a.get_cloned_str(cname) {
+            Option.None => return Option.Some("conflicting interface '${full}': extra function '${cname}' not in base definition")
+            Option.Some(fa) => if !merge_funcs_equal(a, fa, b, f) {
+                return Option.Some("conflicting interface '${full}': incompatible signature for function '${cname}'")
+            }
+        }
+    }
+    for f in ifa.funcs {
+        let cname = cabi_core_func_name(a, f)
+        if !(by_name_b.get_cloned_str(cname) is Option.Some) {
+            return Option.Some("conflicting interface '${full}': missing function '${cname}' from base definition")
+        }
+    }
+    Option.None
+}
+
+priv fn merge_find_iface_by_name(res: WitResolve, full_name: str) -> Option<u32> {
+    for i in 0..res.interfaces.len() {
+        if res.interfaces[i].full_name() == full_name {
+            return Option.Some(i.to_u32())
+        }
+    }
+    Option.None
+}
+
+priv fn merge_copy_type(
+    mut dst: WitResolve,
+    src: WitResolve,
+    ty: ResolvedType,
+    mut iface_map: Map<u32, u32>,
+    mut type_map: Map<u32, u32>,
+) -> ResolvedType fails { WitError } {
+    match ty {
+        ResolvedType.Id { id } => {
+            let dst_id = merge_copy_typedef(mut dst, src, id, mut iface_map, mut type_map)?
+            ResolvedType.Id { id: dst_id }
+        }
+        other => other
+    }
+}
+
+priv fn merge_copy_typedef(
+    mut dst: WitResolve,
+    src: WitResolve,
+    src_tid: u32,
+    mut iface_map: Map<u32, u32>,
+    mut type_map: Map<u32, u32>,
+) -> u32 fails { WitError } {
+    if type_map.get_cloned(src_tid) is Option.Some(existing) {
+        return existing
+    }
+    let td = src.types[src_tid.to_u64()]
+    // If this type belongs to an interface not yet mapped, ensure its owning interface is copied first.
+    let dst_iface: Option<u32> = match td.iface {
+        Option.Some(siid) => {
+            if !(iface_map.get_cloned(siid) is Option.Some) {
+                let _ = merge_copy_iface(mut dst, src, siid, mut iface_map, mut type_map)?
+                if type_map.get_cloned(src_tid) is Option.Some(mapped_now) {
+                    return mapped_now
+                }
+            }
+            iface_map.get_cloned(siid)
+        }
+        Option.None => Option.None
+    }
+    // Allocate slot first to guard against any unexpected cycle.
+    let dst_tid = dst.types.len().to_u32()
+    dst.types.push(ResolvedTypeDef { name: td.name.clone(), iface: dst_iface, kind: ResolvedTypeDefKind.Resource })
+    type_map.insert(src_tid, dst_tid)
+
+    let new_kind: ResolvedTypeDefKind = match td.kind {
+        ResolvedTypeDefKind.Resource => ResolvedTypeDefKind.Resource
+        ResolvedTypeDefKind.Enum { cases } => ResolvedTypeDefKind.Enum { cases: cases.clone() }
+        ResolvedTypeDefKind.Flags { flags } => ResolvedTypeDefKind.Flags { flags: flags.clone() }
+        ResolvedTypeDefKind.Record { fields } => {
+            let nfields: Vec<ResolvedField> = []
+            for f in fields {
+                let ft = merge_copy_type(mut dst, src, f.ty, mut iface_map, mut type_map)?
+                nfields.push(ResolvedField { name: f.name.clone(), ty: ft })
+            }
+            ResolvedTypeDefKind.Record { fields: nfields }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            let ncases: Vec<ResolvedCase> = []
+            for c in cases {
+                let ct: Option<ResolvedType> = match c.ty {
+                    Option.Some(t) => Option.Some(merge_copy_type(mut dst, src, t, mut iface_map, mut type_map)?)
+                    Option.None => Option.None
+                }
+                ncases.push(ResolvedCase { name: c.name.clone(), ty: ct })
+            }
+            ResolvedTypeDefKind.Variant { cases: ncases }
+        }
+        ResolvedTypeDefKind.List { elem } => {
+            ResolvedTypeDefKind.List { elem: merge_copy_type(mut dst, src, elem, mut iface_map, mut type_map)? }
+        }
+        ResolvedTypeDefKind.FixedList { elem, len } => {
+            ResolvedTypeDefKind.FixedList { elem: merge_copy_type(mut dst, src, elem, mut iface_map, mut type_map)?, len }
+        }
+        ResolvedTypeDefKind.Option { elem } => {
+            ResolvedTypeDefKind.Option { elem: merge_copy_type(mut dst, src, elem, mut iface_map, mut type_map)? }
+        }
+        ResolvedTypeDefKind.Result { ok, err } => {
+            let nok: Option<ResolvedType> = match ok {
+                Option.Some(t) => Option.Some(merge_copy_type(mut dst, src, t, mut iface_map, mut type_map)?)
+                Option.None => Option.None
+            }
+            let nerr: Option<ResolvedType> = match err {
+                Option.Some(t) => Option.Some(merge_copy_type(mut dst, src, t, mut iface_map, mut type_map)?)
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Result { ok: nok, err: nerr }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            let ne: Vec<ResolvedType> = []
+            for e in elems { ne.push(merge_copy_type(mut dst, src, e, mut iface_map, mut type_map)?) }
+            ResolvedTypeDefKind.Tuple { elems: ne }
+        }
+        ResolvedTypeDefKind.Future { elem } => {
+            let ne: Option<ResolvedType> = match elem {
+                Option.Some(t) => Option.Some(merge_copy_type(mut dst, src, t, mut iface_map, mut type_map)?)
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Future { elem: ne }
+        }
+        ResolvedTypeDefKind.Stream { elem } => {
+            let ne: Option<ResolvedType> = match elem {
+                Option.Some(t) => Option.Some(merge_copy_type(mut dst, src, t, mut iface_map, mut type_map)?)
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Stream { elem: ne }
+        }
+        ResolvedTypeDefKind.Map { key, value } => {
+            let nk = merge_copy_type(mut dst, src, key, mut iface_map, mut type_map)?
+            let nv = merge_copy_type(mut dst, src, value, mut iface_map, mut type_map)?
+            ResolvedTypeDefKind.Map { key: nk, value: nv }
+        }
+        ResolvedTypeDefKind.Own { resource } => {
+            let nr = merge_copy_typedef(mut dst, src, resource, mut iface_map, mut type_map)?
+            ResolvedTypeDefKind.Own { resource: nr }
+        }
+        ResolvedTypeDefKind.Borrow { resource } => {
+            let nr = merge_copy_typedef(mut dst, src, resource, mut iface_map, mut type_map)?
+            ResolvedTypeDefKind.Borrow { resource: nr }
+        }
+        ResolvedTypeDefKind.Alias { target } => {
+            let nt = merge_copy_type(mut dst, src, target, mut iface_map, mut type_map)?
+            ResolvedTypeDefKind.Alias { target: nt }
+        }
+    }
+    dst.types[dst_tid.to_u64()] = ResolvedTypeDef { name: td.name.clone(), iface: dst_iface, kind: new_kind }
+    dst_tid
+}
+
+priv fn merge_copy_func(
+    mut dst: WitResolve,
+    src: WitResolve,
+    f: ResolvedFunc,
+    mut iface_map: Map<u32, u32>,
+    mut type_map: Map<u32, u32>,
+) -> ResolvedFunc fails { WitError } {
+    let nparams: Vec<ResolvedField> = []
+    for p in f.params {
+        let pt = merge_copy_type(mut dst, src, p.ty, mut iface_map, mut type_map)?
+        nparams.push(ResolvedField { name: p.name.clone(), ty: pt })
+    }
+    let nres: Option<ResolvedType> = match f.result {
+        Option.Some(rt) => Option.Some(merge_copy_type(mut dst, src, rt, mut iface_map, mut type_map)?)
+        Option.None => Option.None
+    }
+    let nresource: Option<u32> = match f.resource {
+        Option.Some(rid) => Option.Some(merge_copy_typedef(mut dst, src, rid, mut iface_map, mut type_map)?)
+        Option.None => Option.None
+    }
+    ResolvedFunc {
+        name: f.name.clone(),
+        kind: f.kind,
+        is_async: f.is_async,
+        resource: nresource,
+        params: nparams,
+        result: nres,
+    }
+}
+
+priv fn merge_copy_iface(
+    mut dst: WitResolve,
+    src: WitResolve,
+    src_iid: u32,
+    mut iface_map: Map<u32, u32>,
+    mut type_map: Map<u32, u32>,
+) -> u32 fails { WitError } {
+    if iface_map.get_cloned(src_iid) is Option.Some(existing) {
+        return existing
+    }
+    let siface = src.interfaces[src_iid.to_u64()]
+    let full = siface.full_name()
+    if merge_find_iface_by_name(dst, full) is Option.Some(existing_iid) {
+        if merge_check_iface_compat(dst, existing_iid, src, src_iid) is Option.Some(reason) {
+            fail WitError { message: reason }
+        }
+        iface_map.insert(src_iid, existing_iid)
+        // Map every matching named type from `src` to `dst`'s existing interface types!
+        let diface = dst.interfaces[existing_iid.to_u64()]
+        for (tname, stid) in siface.types.entries() {
+            if diface.types.get_cloned_str(tname) is Option.Some(dtid) {
+                type_map.insert(stid, dtid)
+            }
+        }
+        return existing_iid
+    }
+
+    let dst_iid = dst.interfaces.len().to_u32()
+    dst.interfaces.push(ResolvedInterface { pkg: siface.pkg.clone(), name: siface.name.clone() })
+    iface_map.insert(src_iid, dst_iid)
+
+    let new_types: Map<str, u32> = Map.new()
+    for (tname, stid) in siface.types.entries() {
+        let dtid = merge_copy_typedef(mut dst, src, stid, mut iface_map, mut type_map)?
+        new_types.insert(tname.clone(), dtid)
+    }
+    let new_funcs: Vec<ResolvedFunc> = []
+    for f in siface.funcs {
+        new_funcs.push(merge_copy_func(mut dst, src, f, mut iface_map, mut type_map)?)
+    }
+    dst.interfaces[dst_iid.to_u64()].types = new_types
+    dst.interfaces[dst_iid.to_u64()].funcs = new_funcs
+    dst_iid
+}
+
+priv fn merge_world_entry_list(
+    mut dst: WitResolve,
+    src: WitResolve,
+    mut target: Vec<(str, ResolvedWorldEntry)>,
+    extra_entries: [(str, ResolvedWorldEntry)],
+    dir_label: str,
+    mut iface_map: Map<u32, u32>,
+    mut type_map: Map<u32, u32>,
+) fails { WitError } {
+    for (key, entry) in extra_entries {
+        match entry {
+            ResolvedWorldEntry.Interface { id: siid } => {
+                let diid = merge_copy_iface(mut dst, src, siid, mut iface_map, mut type_map)?
+                let found_idx: Option<u64> = for i in 0..target.len() {
+                    if target[i].0 == key { break Option.Some(i) }
+                } else { Option.None }
+                match found_idx {
+                    Option.Some(idx) => {
+                        if !(target[idx].1 is ResolvedWorldEntry.Interface { id } && id == diid) {
+                            fail WitError { message: "conflicting world ${dir_label} '${key}'" }
+                        }
+                    }
+                    Option.None => target.push((key.clone(), ResolvedWorldEntry.Interface { id: diid }))
+                }
+            }
+            ResolvedWorldEntry.Func { func } => {
+                let nf = merge_copy_func(mut dst, src, func, mut iface_map, mut type_map)?
+                let found_idx: Option<u64> = for i in 0..target.len() {
+                    if target[i].0 == key { break Option.Some(i) }
+                } else { Option.None }
+                match found_idx {
+                    Option.Some(idx) => {
+                        match target[idx].1 {
+                            ResolvedWorldEntry.Func { func: ef } => {
+                                if !merge_funcs_equal(dst, ef, dst, nf) {
+                                    fail WitError { message: "conflicting world ${dir_label} function '${key}'" }
+                                }
+                            }
+                            _ => fail WitError { message: "conflicting world ${dir_label} '${key}'" }
+                        }
+                    }
+                    Option.None => target.push((key.clone(), ResolvedWorldEntry.Func { func: nf }))
+                }
+            }
+            ResolvedWorldEntry.Type { id: stid } => {
+                let dtid = merge_copy_typedef(mut dst, src, stid, mut iface_map, mut type_map)?
+                let exists = for i in 0..target.len() {
+                    if target[i].0 == key { break true }
+                } else { false }
+                if !exists {
+                    target.push((key.clone(), ResolvedWorldEntry.Type { id: dtid }))
+                }
+            }
+        }
+    }
+}
+
+/// Merge `extra` (selecting `extra_world`) into `base` (selecting `base_world`), producing one
+/// unified `WitResolve` and world ID.
+///
+/// - Disjoint interfaces are combined cleanly.
+/// - Matching interfaces (e.g., a WIT-First export implemented by a `@component_export` layer)
+///   are verified structurally identical and deduplicated.
+/// - Incompatible signatures under the same interface name fail with `WitError`.
+pub fn merge_wit_resolves(
+    base: WitResolve,
+    base_world: u32,
+    extra: WitResolve,
+    extra_world: u32,
+) -> (WitResolve, u32) fails { WitError } {
+    if base_world.to_u64() >= base.worlds.len() {
+        fail WitError { message: "merge base world index out of range" }
+    }
+    if extra_world.to_u64() >= extra.worlds.len() {
+        fail WitError { message: "merge extra world index out of range" }
+    }
+    let dst = base.clone()
+    let iface_map: Map<u32, u32> = Map.new()
+    let type_map: Map<u32, u32> = Map.new()
+    let ew = extra.worlds[extra_world.to_u64()]
+
+    let cur_imports = dst.worlds[base_world.to_u64()].imports.clone()
+    merge_world_entry_list(
+        mut dst, extra, mut cur_imports, ew.imports[..], "import", mut iface_map, mut type_map,
+    )?
+    dst.worlds[base_world.to_u64()].imports = cur_imports
+
+    let cur_exports = dst.worlds[base_world.to_u64()].exports.clone()
+    merge_world_entry_list(
+        mut dst, extra, mut cur_exports, ew.exports[..], "export", mut iface_map, mut type_map,
+    )?
+    dst.worlds[base_world.to_u64()].exports = cur_exports
+
+    (dst, base_world)
+}
+
+priv fn collect_iface_deps_dfs(res: WitResolve, iid: u32, mut visited: Set<u32>, mut order: Vec<u32>) {
+    if !visited.insert(iid) { return () }
+    if iid.to_u64() >= res.interfaces.len() { return () }
+    let iface = res.interfaces[iid.to_u64()]
+    let dep_ifaces: Vec<u32> = []
+    let seen_t = Set.new<u32>()
+    for (_, tid) in iface.types.entries() {
+        collect_type_dep_ifaces(res, ResolvedType.Id { id: tid }, iid, mut seen_t, mut dep_ifaces)
+    }
+    for f in iface.funcs {
+        for p in f.params { collect_type_dep_ifaces(res, p.ty, iid, mut seen_t, mut dep_ifaces) }
+        if f.result is Option.Some(rt) { collect_type_dep_ifaces(res, rt, iid, mut seen_t, mut dep_ifaces) }
+    }
+    for dep in dep_ifaces {
+        collect_iface_deps_dfs(res, dep, mut visited, mut order)
+    }
+    order.push(iid)
+}
+
+priv fn collect_type_dep_ifaces(res: WitResolve, ty: ResolvedType, cur_iid: u32, mut seen_t: Set<u32>, mut out: Vec<u32>) {
+    let ResolvedType.Id { id } = ty else { return () }
+    if !seen_t.insert(id) || id.to_u64() >= res.types.len() { return () }
+    let td = res.types[id.to_u64()]
+    if td.iface is Option.Some(oiid) && oiid != cur_iid {
+        out.push(oiid)
+    }
+    match td.kind {
+        ResolvedTypeDefKind.Alias { target } => collect_type_dep_ifaces(res, target, cur_iid, mut seen_t, mut out)
+        ResolvedTypeDefKind.Own { resource } | ResolvedTypeDefKind.Borrow { resource } => {
+            collect_type_dep_ifaces(res, ResolvedType.Id { id: resource }, cur_iid, mut seen_t, mut out)
+        }
+        ResolvedTypeDefKind.List { elem } | ResolvedTypeDefKind.FixedList { elem, .. } | ResolvedTypeDefKind.Option { elem } => {
+            collect_type_dep_ifaces(res, elem, cur_iid, mut seen_t, mut out)
+        }
+        ResolvedTypeDefKind.Future { elem } | ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(et) { collect_type_dep_ifaces(res, et, cur_iid, mut seen_t, mut out) }
+        }
+        ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(ot) { collect_type_dep_ifaces(res, ot, cur_iid, mut seen_t, mut out) }
+            if err is Option.Some(et) { collect_type_dep_ifaces(res, et, cur_iid, mut seen_t, mut out) }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_type_dep_ifaces(res, e, cur_iid, mut seen_t, mut out) }
+        }
+        ResolvedTypeDefKind.Map { key, value } => {
+            collect_type_dep_ifaces(res, key, cur_iid, mut seen_t, mut out)
+            collect_type_dep_ifaces(res, value, cur_iid, mut seen_t, mut out)
+        }
+        ResolvedTypeDefKind.Record { fields } => {
+            for fl in fields { collect_type_dep_ifaces(res, fl.ty, cur_iid, mut seen_t, mut out) }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_type_dep_ifaces(res, ct, cur_iid, mut seen_t, mut out) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Automatically include any `wasi:*` interfaces imported by the linked core Wasm module
+/// (and their transitive `use` dependencies in dependency-first order) from `wasi_corpus` into
+/// `base.worlds[world_id].imports`.
+///
+/// This lets Pure Code-First and Hybrid components freely call `std.sys.Clock`, `std.sys.Stdio`,
+/// `std.sys.Random`, `std.sys.Fs`, etc. without manually re-declaring WASI imports!
+pub fn merge_reached_wasi_imports(
+    base: WitResolve,
+    world_id: u32,
+    core_import_mods: [str],
+    wasi_corpus: WitResolve,
+) -> WitResolve fails { WitError } {
+    if world_id.to_u64() >= base.worlds.len() {
+        fail WitError { message: "world index out of range" }
+    }
+    let existing = Set.new<str>()
+    for (ikey, _) in base.worlds[world_id.to_u64()].imports {
+        existing.insert(ikey.clone())
+    }
+    let corpus_by_name: Map<str, u32> = Map.new()
+    for i in 0..wasi_corpus.interfaces.len() {
+        corpus_by_name.insert(wasi_corpus.interfaces[i].full_name(), i.to_u32())
+    }
+
+    // Collect every missing `wasi:*` interface and its transitive dependencies in dependency-first order.
+    let needed_src_iids: Vec<u32> = []
+    let visited = Set.new<u32>()
+    for mod_name in core_import_mods {
+        if !mod_name.starts_with("wasi:") || existing.contains(mod_name) { continue }
+        if corpus_by_name.get_cloned_str(mod_name) is Option.Some(src_iid) {
+            collect_iface_deps_dfs(wasi_corpus, src_iid, mut visited, mut needed_src_iids)
+        }
+    }
+    if needed_src_iids.len() == 0u64 {
+        return base.clone()
+    }
+
+    let dst = base.clone()
+    let iface_map: Map<u32, u32> = Map.new()
+    let type_map: Map<u32, u32> = Map.new()
+    let added: Vec<(str, ResolvedWorldEntry)> = []
+    for src_iid in needed_src_iids {
+        let full = wasi_corpus.interfaces[src_iid.to_u64()].full_name()
+        if existing.contains(full) { continue }
+        let dst_iid = merge_copy_iface(mut dst, wasi_corpus, src_iid, mut iface_map, mut type_map)?
+        existing.insert(full.clone())
+        added.push((full, ResolvedWorldEntry.Interface { id: dst_iid }))
+    }
+    // Prepend WASI dependency imports before existing world imports so any existing interface
+    // referencing WASI types resolves cleanly, while preserving relative dependency order.
+    let final_imports: Vec<(str, ResolvedWorldEntry)> = []
+    for e in dst.worlds[world_id.to_u64()].imports { final_imports.push(e.clone()) }
+    for e in added { final_imports.push(e.clone()) }
+    dst.worlds[world_id.to_u64()].imports = final_imports
+    dst
+}

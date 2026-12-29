@@ -1,59 +1,66 @@
-# WebAssembly & WASI (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3`)
+# WebAssembly, WASI, and the Component Model
 
-Blood compiles directly to WebAssembly with **zero `wasi-libc` or C sysroot dependency**. The compiler ships a self-contained 32-bit linear-memory allocator over `memory.size`/`memory.grow`, a pure-Blood WIT 0.2/0.3 parser/resolver/binding generator, a typed WebAssembly Component Model & Component Model Async binary encoder, colourless BIR stackless continuation lowering (`compiler/bir/coro/`), and native WASI Preview 1 (`wasi_snapshot_preview1`), WASI Preview 2 (`0.2.6`), and WASI Preview 3 (`0.3.0`) backends in `std`.
+Blood compiles directly to WebAssembly with **zero `wasi-libc` or C sysroot dependency**. The compiler ships a self-contained 32-bit linear-memory allocator (`memory.size` / `memory.grow`), a pure-Blood WIT 0.2/0.3 parser, resolver, synthesizer, world merger, `.wasm` component binary WIT extractor, and binding generator, a typed WebAssembly Component Model & Component Model Async binary encoder, colourless LLVM coroutine lowering (`compiler/bir/coro/`), and native WASI Preview 1 (`wasi_snapshot_preview1`), WASI Preview 2 (`0.2.6`), and WASI Preview 3 (`0.3.0`) backends in `std` and `pkg/http`.
+
+Whether you are compiling a portable CLI program, building a zero-`.wit` **Code-First** WebAssembly component, implementing an external **WIT-First** world, or combining both in a **Hybrid** package, Blood maps Component Model boundaries directly onto its `service`, `layer`, `fails`, and `linear struct` systems with zero `std.Unsafe`.
+
+---
 
 ## Prerequisites
 
 You need a `clang` built with the `wasm32` backend and `wasm-ld` (`lld`). No WASI C sysroot is required.
 
 - **Linux:** `sudo apt install clang lld` (Debian/Ubuntu) or `sudo dnf install clang lld` (Fedora)
-- **macOS:** `brew install llvm lld` (then set `BLOOD_CC` / `BLOOD_WASM_LD` if not on `PATH`)
+- **macOS:** `brew install llvm lld` (set `BLOOD_CC` / `BLOOD_WASM_LD` if not on `PATH`)
 - **Windows:** `winget install LLVM.LLVM` or `scoop install llvm`
 
 Override tool paths with `BLOOD_CC` and `BLOOD_WASM_LD` when needed.
 
-## Building & Running
+---
 
-| Target alias | Canonical triple | Output format |
-| --- | --- | --- |
-| `wasm32-wasip3`, `wasip3` | `wasm32-wasip3` | WebAssembly Component Model Async binary (`wasi:cli/command@0.3.0`) |
-| `wasm32-wasip2`, `wasip2` | `wasm32-wasip2` | WebAssembly Component Model binary (`\0asm\x0d\x00\x01\x00`) |
-| `wasm32-wasip1`, `wasm32-wasi`, `wasi`, `wasip1` | `wasm32-wasip1` | Core WebAssembly module (`wasi_snapshot_preview1`) |
-| `wasm32-unknown`, `wasm32` | `wasm32-unknown-unknown` | Freestanding core WebAssembly module |
+## Targets & Mental Model
+
+Choose the target matching the WebAssembly environment your host runtime expects:
+
+| Target alias | Canonical triple | Output (`--emit exe`) | Output (`--emit component`) | When to choose |
+| --- | --- | --- | --- | --- |
+| `wasm32-wasip3`, `wasip3` | `wasm32-wasip3` | WASI 0.3.0 Async CLI Component (`wasi:cli/command@0.3.0`) | Component Model Async binary (custom world or `wasi:http/service@0.3.0`) | Native Component Model Async (`async func`, `future<T>`, `stream<T>`, `error-context`) |
+| `wasm32-wasip2`, `wasip2` | `wasm32-wasip2` | WASI 0.2.6 CLI Component (`wasi:cli/command@0.2.6`) | Component Model binary (custom Code-First / WIT-First / Hybrid world or `wasi:http/proxy@0.2.6`) | Production Component Model worlds, composable components, sockets, and HTTP |
+| `wasm32-wasip1`, `wasm32-wasi`, `wasi`, `wasip1` | `wasm32-wasip1` | Core WebAssembly module (`wasi_snapshot_preview1`) | N/A (use `--emit cdylib` for core libraries) | Legacy WASI Preview 1 hosts and core-module tooling |
+| `wasm32-unknown`, `wasm32` | `wasm32-unknown-unknown` | Freestanding core WebAssembly module | N/A (use `--emit cdylib` for core libraries) | Browser / embedded hosts with custom JS or host imports |
+
+### Common Build Commands
 
 ```sh
-# Build a WASI Preview 3 Async CLI Command Component (wasi:cli/command@0.3.0)
+# 1. WASI CLI Command Components / Modules
 blood build app.main --target wasm32-wasip3 -o app-p3.wasm
-
-# Build a WASI Preview 2 CLI Command Component (wasi:cli/command@0.2.6)
-blood build app.main --target wasm32-wasip2 -o app.wasm
-
-# Build a WASI Preview 2 Component (--emit component):
-# - automatically packaged as wasi:http/proxy@0.2.6 if it exports wasi:http/incoming-handler@0.2.6#handle
-# - otherwise emits a core module exporting memory, cabi_realloc, and @wasm_export symbols
-blood build proxy.handle_http --target wasm32-wasip2 --emit component -o proxy.wasm
-
-# Build a WASI Preview 1 core module (.wasm)
+blood build app.main --target wasm32-wasip2 -o app-p2.wasm
 blood build app.main --target wasm32-wasip1 -o app-p1.wasm
 
-# Build a core library module (.wasm) exporting @export functions and linear memory
+# 2. Native WebAssembly Components (Code-First, WIT-First, Hybrid, or HTTP proxy/service)
+blood build my_pkg --target wasm32-wasip2 --emit component -o my_pkg.wasm
+
+# 3. Emit the final synthesized / merged .wit alongside the component binary
+blood build my_pkg --target wasm32-wasip2 --emit component --emit-wit my_pkg.wit -o my_pkg.wasm
+
+# 4. Override packaging with an explicit external WIT file or directory
+blood build my_pkg --target wasm32-wasip2 --emit component --wit wit/ --world greeter -o greeter.wasm
+
+# 5. Build a WASI Preview 3 Async Component
+blood build async_pkg --target wasm32-wasip3 --emit component --emit-wit async_pkg.wit -o async_pkg.wasm
+
+# 6. Core library module (.wasm) exporting @export functions and linear memory
 blood build app.compute --target wasm32-wasip1 --emit cdylib -o lib.wasm
 
-# Inspect LLVM IR without needing wasm-ld
+# 7. Inspect LLVM IR without needing wasm-ld
 blood build app.main --target wasm32-wasip2 --emit ir -o ir-out/
 ```
 
-Run the resulting `.wasm` component or module with any compatible WebAssembly / WASI runtime, passing preopened directories, environment variables, network/HTTP capabilities, and guest arguments using your runtime's flags.
+Run the resulting `.wasm` component or module with any compatible WebAssembly / WASI runtime, configuring preopened directories, environment variables, network/HTTP capabilities, and guest arguments using your runtime's flags.
 
-For convenience, `blood run --target wasm32-wasip1` and `blood run --target wasm32-wasip2` also build and execute a workspace entry or standalone `.blood` script directly if a compatible runner is installed (override the path with `BLOOD_WASMTIME`):
+### Target & Environment Detection
 
-```sh
-blood run --target wasm32-wasip2 script.blood -- arg1 "arg 2"
-```
-
-## Target & Environment Detection
-
-Blood keeps `std.os.target()` as a 4-way OS enum (`Linux`, `MacOs`, `Windows`, `Wasm`) and exposes the WebAssembly runtime environment separately via `std.os.wasm_env()`:
+`std.os.target()` returns a 4-way OS enum (`Linux`, `MacOs`, `Windows`, `Wasm`), while `std.os.wasm_env()` distinguishes WebAssembly environments:
 
 ```blood
 match std.os.wasm_env() {
@@ -65,81 +72,181 @@ match std.os.wasm_env() {
 }
 ```
 
-Both `std.os.target()` and `std.os.wasm_env()` fold at compile time before LLVM emission, so unreachable branches — and any foreign imports inside them — are pruned cleanly.
+Both `std.os.target()` and `std.os.wasm_env()` fold at compile time before LLVM emission, pruning unreachable branches and any foreign imports inside them.
 
-Use `@target(...)` to scope platform-specific foreign declarations:
+Scope platform-specific foreign declarations with `@target(...)`:
 
 | Attribute | Matches |
 | --- | --- |
-| `@target(os = "wasip3")` | `wasm32-wasip3` only |
-| `@target(os = "wasip2")` | `wasm32-wasip2` only |
-| `@target(os = "wasip1")` | `wasm32-wasip1` only |
-| `@target(os = "wasm-freestanding")` | `wasm32-unknown-unknown` only |
-| `@target(os = "wasm")` | All `wasm32` targets |
+| `@target(os: "wasip3")` | `wasm32-wasip3` only |
+| `@target(os: "wasip2")` | `wasm32-wasip2` only |
+| `@target(os: "wasip1")` | `wasm32-wasip1` only |
+| `@target(os: "wasm-freestanding")` | `wasm32-unknown-unknown` only |
+| `@target(os: "wasm")` | All `wasm32` targets |
 
-## Standard Library (`std.sys`) & `pkg/http` Support
+---
 
-All portable `std.sys.*` services keep Blood's standard capability model (`needs { std.sys.Fs, ... }`) and `std.sys.Host` bundle — your application code does not need WASI-specific imports.
+## Standard Library (`std.sys`) & `pkg/http` Capability Matrix
 
-### WASI Preview 3 (`wasm32-wasip3`, WASI 0.3.0 & Component Model Async)
+All portable `std.sys.*` services preserve Blood's capability model (`needs { std.sys.Fs, ... }` and `std.sys.Host`) — application code stays target-independent.
 
-On `wasm32-wasip3`, Blood targets the Component Model Async callback ABI (`[async-lift]`, `[callback][async-lift]`, `[task-return]`, `[task-cancel]`, `[async-lower]`) with colourless BIR suspend analysis (`compiler/bir/suspends.blood`) and stackless continuation lowering (`compiler/bir/coro/`) — zero `async`/`await` syntax, zero Asyncify, and zero shadow stacks:
-
-| Module / Service | Backing |
-| --- | --- |
-| `std.wasm.p3` intrinsics | `$root` (`waitable-set`, `subtask`, `context`, `backpressure`, `error-context`) and `[export]$root` (`task-cancel`) |
-| `std.wasm.p3` handles & executor | Linear `WaitableSet`, `Subtask`, `ErrorContext`, `ByteStreamReader`/`Writer`, `FutureReader<T>`/`FutureWriter<T>`, and cooperative `TaskGroup` executor |
-| `std.sys.Env` / `std.os.args` | `wasi:cli/environment@0.3.0` |
-| `std.sys.Stdio.is_tty` | `wasi:cli/terminal-{stdin,stdout,stderr}@0.3.0` |
-| `std.sys.Clock` & `std.sys.Poll` | `wasi:clocks/monotonic-clock@0.3.0` (`now`, `wait-for`) and `wasi:clocks/system-clock@0.3.0` (`now`) |
-| `std.sys.Random` | `wasi:random/random@0.3.0` (`get-random-bytes`, `get-random-u64`) |
-| CLI entry (`--emit exe`) | Automatically packaged as `wasi:cli/command@0.3.0` (`wasi:cli/run@0.3.0#run`) |
-
-### WASI Preview 2 (`wasm32-wasip2`, WASI 0.2.6)
-
-| Service / Package | Status | WASI 0.2.6 Interface Backing |
-| --- | --- | --- |
-| `std.sys.Stdio` | Supported | `wasi:cli/{stdin,stdout,stderr}@0.2.6`, `wasi:io/streams@0.2.6` (4096 B chunked `blocking-write-and-flush`), `wasi:cli/terminal-{stdin,stdout,stderr}@0.2.6` for `is_tty` |
-| `std.sys.Env` / `std.os.args` | Supported | `wasi:cli/environment@0.2.6` (`get-arguments`, `get-environment`) |
-| `std.sys.Fs` | Supported (preopened dirs) | `wasi:filesystem/{preopens,types}@0.2.6` |
-| `std.sys.Clock` | Supported | `wasi:clocks/{monotonic-clock,wall-clock}@0.2.6`, `wasi:io/poll@0.2.6` |
-| `std.sys.Random` | Supported | `wasi:random/random@0.2.6` |
-| `std.sys.Poll` | Supported (timeouts) | `wasi:clocks/monotonic-clock@0.2.6` + `wasi:io/poll@0.2.6` |
-| `std.sys.Net` | Supported (TCP & UDP) | `wasi:sockets/{instance-network,network,tcp-create-socket,tcp,udp-create-socket,udp}@0.2.6` |
-| `std.sys.Dns` | Supported | `wasi:sockets/ip-name-lookup@0.2.6` |
-| `http.Client.WasiP2` (`pkg/http`) | Supported (HTTP & HTTPS) | `wasi:http/{types,outgoing-handler}@0.2.6` (uses host runtime's HTTP/TLS stack) |
-| `http.wasi_p2_serve_incoming` (`pkg/http`) | Supported (`wasi:http/proxy@0.2.6`) | `wasi:http/{types,incoming-handler}@0.2.6` |
-| `std.sys.Process`, `Signals`, `Unix` | Unsupported (`ENOSYS`) | `exit(code)` calls `wasi:cli/exit@0.2.6#exit`; process spawning fails `ENOSYS` |
-
-### WASI Preview 1 (`wasm32-wasip1`)
-
-| Service | Status | WASI Preview 1 Backing & Notes |
-| --- | --- | --- |
-| `std.sys.Stdio` | Supported | `fd_read` (fd 0), `fd_write` (fd 1/2) with short-write loops, `fd_fdstat_get` for `is_tty` |
-| `std.sys.Env` / `std.os.args` | Supported | `args_sizes_get`/`args_get`, `environ_sizes_get`/`environ_get`. `std.os.args()[0]` is the first user argument; `std.os.argv0_bytes()` returns `argv[0]`. `hostname()` fails `ENOSYS`. |
-| `std.sys.Fs` | Supported (preopened dirs) | `path_open`, `fd_read`/`fd_write`/`fd_pread`/`fd_pwrite`, `fd_seek`, `fd_sync`/`fd_datasync`, `fd_filestat_set_size`, `path_filestat_get`/`fd_filestat_get`, `fd_readdir`, `path_create_directory`, `path_unlink_file`, `path_remove_directory`, `path_rename`, `path_symlink`, `path_readlink`, `path_link`, `path_filestat_set_times`/`fd_filestat_set_times`. `lock`, `exchange`, and `mmap_*` fail `ENOSYS`. |
-| `std.sys.Clock` | Supported | `now()` (`CLOCKID_MONOTONIC`), `wall()` (`CLOCKID_REALTIME`), `sleep()` (`poll_oneoff` monotonic clock subscription). `zone_offset()` fails `ENOSYS`. |
-| `std.sys.Random` | Supported | `random_get` |
-| `std.sys.Poll` | Supported | `poll_oneoff` for descriptor read/write readiness and monotonic timeouts |
-| `std.sys.Process` | Unsupported (`ENOSYS`) | `run_status`, `self_path`, and `kill` fail `ENOSYS`; `exit(code)` calls `proc_exit` |
-| `std.sys.Signals`, `Tty`, `Net`, `Unix`, `Dns` | Unsupported (`ENOSYS`) | Return `IoError` (`ENOSYS`) cleanly without link errors or traps |
+| Capability / Package | `wasm32-wasip1` | `wasm32-wasip2` (`0.2.6`) | `wasm32-wasip3` (`0.3.0`) |
+| --- | --- | --- | --- |
+| `std.sys.Stdio` | `fd_read`, `fd_write`, `fd_fdstat_get` (`is_tty`) | `wasi:cli/{stdin,stdout,stderr}`, `wasi:io/streams`, `wasi:cli/terminal-*` | `wasi:cli/{stdin,stdout,stderr}` (stream-based), `wasi:cli/terminal-*` |
+| `std.sys.Env` / `std.os.args` | `args_*`, `environ_*` (`hostname` -> `ENOSYS`) | `wasi:cli/environment@0.2.6` | `wasi:cli/environment@0.3.0` |
+| `std.sys.Clock` | `CLOCKID_MONOTONIC`, `CLOCKID_REALTIME`, `poll_oneoff` sleep | `wasi:clocks/{monotonic-clock,wall-clock}`, `wasi:io/poll` | `wasi:clocks/{monotonic-clock,system-clock}` (`wait-for`) |
+| `std.sys.Random` | `random_get` | `wasi:random/random@0.2.6` | `wasi:random/random@0.3.0` |
+| `std.sys.Fs` | Preopened dirs (`path_open`, `fd_readdir`, symlinks, times; `lock`/`mmap` -> `ENOSYS`) | Preopened dirs via `wasi:filesystem/{preopens,types}@0.2.6` | Preopened dirs via `wasi:filesystem/{preopens,types}@0.3.0` (streaming `read-via-stream` / `write-via-stream` / `read-directory`) |
+| `std.sys.Poll` | `poll_oneoff` (descriptors & monotonic timeouts) | `wasi:clocks/monotonic-clock` + `wasi:io/poll` | `wasi:clocks/monotonic-clock#wait-for` + `std.wasm.p3.WaitableSet` |
+| `std.sys.Net` (TCP/UDP) | `ENOSYS` | `wasi:sockets/{instance-network,network,tcp*,udp*}@0.2.6` | `wasi:sockets/types@0.3.0` (TCP streaming `send`/`receive`/`listen`, async `connect`, UDP) |
+| `std.sys.Dns` | `ENOSYS` | `wasi:sockets/ip-name-lookup@0.2.6` | `wasi:sockets/ip-name-lookup@0.3.0` (`async func resolve-addresses`) |
+| `http.Client` (`pkg/http`) | — | `http.Client.WasiP2`: `wasi:http/{types,outgoing-handler}@0.2.6` (host TLS, no `.Ffi`) | `http.Client.WasiP3`: streaming `wasi:http/{types,client}@0.3.0` (host TLS, no `.Ffi`) |
+| Incoming HTTP (`--emit component`) | — | Auto-packaged `wasi:http/proxy@0.2.6` via `http.wasi_p2_serve_incoming` | Auto-packaged `wasi:http/service@0.3.0` via `http.wasi_p3_serve_incoming` |
+| `std.sys.Process` / `Signals` | `exit` -> `proc_exit`; spawn/kill -> `ENOSYS` | `exit` -> `wasi:cli/exit@0.2.6`; spawn/kill -> `ENOSYS` | `exit` -> `wasi:cli/exit@0.3.0`; spawn/kill -> `ENOSYS` |
+| Async handles & coroutines | — | — | Colourless multi-yield LLVM coroutines (`compiler/bir/coro/`) + `std.wasm.p3` (`ByteStreamReader`/`Writer`, `StreamReader`/`Writer<T>`, `FutureReader`/`Writer<T>`, `WaitableSet`, `Subtask`, `ErrorContext`, `TaskGroup`, `wait_all_waitables`) |
 
 ### Preopened Directories & Path Resolution
 
-WASI grants filesystem access exclusively through **preopened directories** supplied by the host runtime (`wasi:filesystem/preopens@0.2.6` on Preview 2; `fd_prestat_get` on Preview 1).
+WASI grants filesystem access exclusively through **preopened directories** supplied by the host runtime (`wasi:filesystem/preopens@0.3.0` on Preview 3; `wasi:filesystem/preopens@0.2.6` on Preview 2; `fd_prestat_get` on Preview 1):
 
 - `std.sys.Fs` selects the **longest matching mount prefix** for each path (normalizing leading `./` and trailing `/`).
 - Relative paths match a `.` preopen (or matching relative mount); absolute paths match `/` or an explicit absolute mount such as `/work`.
 - Path traversal above a preopen root (such as `/work/../secret`) is rejected with `IoKind.Denied` (`EACCES`).
 
-### Networking (`std.sys.Net` & `std.sys.Dns`) on WASI Preview 2
+---
 
-TCP, UDP, and DNS work through the standard `std.sys.Net` and `std.sys.Dns` services with no WASI-specific code. Remember to enable network and IP name-lookup capabilities in your WASI runtime when running the component:
+## Native WebAssembly Component Model
+
+Blood natively supports the WebAssembly Component Model through **three workflows that share one unified programming model**:
+
+1. **Code-First (zero `.wit` files):** Annotate Blood `service`s, `layer`s, and `struct`s directly with `@component_import`, `@component_export`, `@component_resource`, and `@wit(...)`. The compiler validates WIT compatibility at `blood check` time, synthesizes the canonical WIT world internally, generates all Canonical ABI bridges in memory, and packages the `.wasm` component automatically.
+2. **WIT-First (zero generated files on disk — from `.wit` OR `.wasm` component binaries):** Declare external `.wit` files, WIT package directories, or compiled `.wasm` component binaries directly in `package.blood` via `wit: [Wit { path: "...", world: "...", ns: "...", target: "...", invert: false }]`. When `path` ends in `.wasm`, Blood's pure-Blood Component Model binary decoder extracts its WIT world directly with no external tools — set `invert: true` to import the other component's exports so you can call and compose with it directly. Blood expands bindings in memory during workspace discovery (full K2 incremental hashing on every `.wit` / `.wasm` file, visible to `check`, `test`, `build`, `map`, `show`, and LSP; skipped by `lint` and `lint --fix`).
+3. **Hybrid (WIT-First + Code-First + `std.sys` in one package):** Declare external WIT worlds in `package.blood`, add extra `@component_import` / `@component_export` services in Blood code, and call standard `std.sys.*` services (`needs { std.sys.Clock }`, etc.). The compiler merges all worlds, detects any conflicting interface signatures at compile time, automatically includes reached WASI stdlib imports, and optionally writes the unified `.wit` via `--emit-wit PATH`.
+
+Across **all three workflows**:
+- **Imported interfaces** are Blood `service`s with a default `<Service>.Live` layer (swappable in tests via `provide { MyFake }`).
+- **Exported interfaces** are implemented via `@component_export pub layer MyImpl: TargetService { ... }`.
+- **Host capabilities** (`needs { std.sys.Clock }`, `needs { std.sys.Stdio }`, etc.) declared on an exported `layer` are automatically wired by the generated `@wasm_export` component entry bridge (respecting your package's `caps` policy, never granting `std.Unsafe`) and automatically added to the component's WASI imports.
+
+---
+
+## Complete Blood ↔ WIT Type Mapping Reference
+
+Every type crossing a `@component_import` or `@component_export` boundary is validated at compile time (`blood check`). Generic structs/enums (other than `Vec<T>`, `Option<T>`, `Result<T, E>`, `FutureReader<T>`, `StreamReader<T>`), closures, raw pointers, private record fields, and cyclic value types are rejected with clear diagnostics.
+
+### Primitives
+
+| Blood Type | WIT Type | Notes |
+| --- | --- | --- |
+| `bool` | `bool` | Canonical 1-byte boolean |
+| `u8`, `u16`, `u32`, `u64` | `u8`, `u16`, `u32`, `u64` | Unsigned integers |
+| `i8`, `i16`, `i32`, `i64` | `s8`, `s16`, `s32`, `s64` | Signed integers |
+| `f32`, `f64` | `f32`, `f64` | IEEE 754 floats |
+| `str` | `string` | UTF-8 string (Canonical ABI `(ptr, len)` + `cabi_post_*`) |
+| `u32` (from WIT `char`) | `char` | Unicode scalar value |
+
+### Compound Types & Error Handling
+
+| Blood Type | WIT Type | Rules & Notes |
+| --- | --- | --- |
+| `pub struct S { pub a: T, ... }` | `record s { a: t, ... }` | All fields must be `pub`; must have at least 1 field; must be acyclic |
+| `pub enum E { A, B }` (all unit) | `enum e { a, b }` | Unit-only enum; discriminant sized to 1/2/4 bytes |
+| `pub enum V { A, B(T), C { x: U } }` | `variant v { a, b(t), c(u) }` | At most one payload field per variant case (use a tuple or record struct for multiple values) |
+| `@wit(flags) pub struct F { pub bits: u32 }` | `flags f { ... }` | Single `pub` unsigned integer field (`u8` ≤ 8, `u16` ≤ 16, `u32` ≤ 32, `u64` ≤ 64 flags) |
+| `(T1, T2, ...)` | `tuple<t1, t2, ...>` | Non-empty tuple |
+| `Vec<T>` | `list<t>` | Contiguous Canonical ABI `(ptr, len)` |
+| `Option<T>` | `option<t>` | Discriminant `0` = `None`, `1` = `Some(v)` |
+| `Result<T, E>` | `result<t, e>` | Either side may be `()` (`result<_, e>`, `result<t>`, or bare `result`) |
+| `fn op(...) -> T fails { E }` | `op: func(...) -> result<t, e>` | Idiomatic Blood error effect; single nominal error type `E` (`struct` or `enum`); `()` return maps to `result<_, e>` |
+
+### Resources (Imported & Guest-Exported)
+
+| Blood Construct | WIT Construct | Rules & Notes |
+| --- | --- | --- |
+| `@component_resource("ns:pkg/iface@ver") pub linear struct R { priv handle: u32 }` | Imported `resource r` | Linear ownership prevents handle leaks; `.close(move r)` is generated automatically (calls `[resource-drop]`). Use `R` for `borrow<r>` params, `move R` for `own<r>` params, and `R` return for `own<r>` |
+| `@component_resource("ns:pkg/iface@ver") pub struct R { ... }` | Exported stateful `resource r` | Regular stateful Blood `struct` (no `Clone` required!). Backed automatically by zero-`Unsafe` `std.wasm.ResourceTable<R>` + `[resource-new]`, `[resource-rep]`, `[resource-drop]`, and host-triggered `[dtor]` |
+| `@wit(constructor) fn new(...) -> R` | `constructor(...)` | Inside a resource-scoped `service`; must return `R` (not fallible) |
+| `fn f(r: R, ...)` or `fn f(mut r: R, ...)` | `[method]r.f` | First parameter borrows `R` (`mut r` mutates guest state in place with zero copies) |
+| `fn f(move r: R, ...)` | `[static]r.f` taking `own<r>` | Consumes ownership (`[resource-rep]` + table removal + `[resource-drop]`) |
+| `fn f(...)` (first param not `R`) | `[static]r.f` | Static resource function (may use `fails { E }` to return `result<own<r>, e>`) |
+
+Multiple `@component_resource` types and freestanding services targeting the same `"ns:pkg/iface@ver"` are automatically merged into **one** WIT `interface`.
+
+### WASI Preview 3 Async (`wasm32-wasip3`)
+
+| Blood Construct | WIT Construct | Notes |
+| --- | --- | --- |
+| `@wit(async) fn op(...) -> T` | `op: async func(...) -> t` | Emits `[async-lift]` + `[callback][async-lift]` + `[task-return]` on exports and automatic `[async-lower]` + non-blocking `start_<fn>` / `await_result()` on imports |
+| `std.wasm.p3.FutureReader<T>` / `FutureWriter<T>` | `future<t>` | Linear Component Model future handles with per-type canonical builtins (`future.new`/`read`/`write`/`drop-*`) |
+| `std.wasm.p3.ByteStreamReader` / `ByteStreamWriter` | `stream<u8>` | Linear byte-stream handles (`byte_stream_new`, `read_chunk`, `read_all`, `write_chunk`, `write_all`, `close`, plus zero-copy `into_raw_handle`) |
+| `std.wasm.p3.StreamReader<T>` / `StreamWriter<T>` | `stream<t>` | Generic typed linear stream handles (`<T>` supports linear resources such as `TcpSocket`) |
+| `std.wasm.p3.ErrorContext` | `error-context` | Linear Component Model async error context (`ErrorContext.new`, `.debug_message()`, `.close()`) |
+
+---
+
+## Complete Attribute, Manifest, and CLI Reference
+
+### Component & WIT Attributes
+
+| Attribute | Valid Targets | Purpose |
+| --- | --- | --- |
+| `@component_import("ns:pkg/iface@ver")` | `pub service` | Declares a Code-First imported component interface; compiler generates `<Service>.Live` |
+| `@component_import("ns:pkg/iface@ver", resource: R)` | `pub service` | Declares constructor/method/static ops for imported `@component_resource` `R` |
+| `@component_export("ns:pkg/iface@ver")` | `pub service` | Declares an exported component interface contract |
+| `@component_export("ns:pkg/iface@ver", resource: R)` | `pub service` | Declares constructor/method/static ops for guest-exported stateful `@component_resource` `R` |
+| `@component_export` | `pub layer L: S` | Binds layer `L` to export service `S` (inherits interface & resource metadata from `S`; works identically for Code-First and WIT-First!) |
+| `@component_resource("ns:pkg/iface@ver")` | `pub linear struct` (import) or `pub struct` (export) | Associates a Blood struct with a WIT `resource` in the named interface (optional `, name: "kebab-name"`) |
+| `@wit(name: "kebab-name")` | `struct`, `enum`, field, variant, `service` op | Overrides default `snake_case` / `UpperCamel` -> `kebab-case` WIT naming (useful for keyword collisions in Blood or WIT) |
+| `@wit(constructor)` | `service` op | Marks a resource-scoped op as a WIT `constructor(...)` |
+| `@wit(async)` | `service` op | Marks a `service` op as a WASI Preview 3 `async func` |
+| `@wit(flags)` | `pub struct` | Maps a single-unsigned-integer struct to WIT `flags` |
+
+### `package.blood` Declarative WIT Manifest (`wit: [...]`)
 
 ```blood
-namespace net_demo;
+Package {
+    name: "my_component",
+    version: "0.1.0",
+    wit: [
+        Wit {
+            path: "wit",              // relative .wit file, WIT package dir (with optional deps/), or .wasm component binary
+            world: "greeter",         // optional world name (required if the WIT package defines >1 world)
+            ns: "my_component.wit",   // optional Blood namespace (defaults to "<pkg>.wit")
+            target: "wasip2",         // optional: "" (default), "wasip2", or "wasip3"
+            invert: false,            // optional: true to flip exports <-> imports (call another .wasm component directly!)
+        },
+    ],
+}
+```
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns } {
+Validation rules:
+- `path` must be a non-empty relative path inside the package directory (no leading `/`, no `\` separators, and no `..` path segments).
+- `ns`, if provided, must be a valid dotted Blood namespace identifier (`a.b.c`).
+- `target`, if provided, must be `"wasip2"`, `"wasip3"`, `"wasm32-wasip2"`, or `"wasm32-wasip3"`.
+- Every `.wit` file under `path` (including `deps/`) or binary `.wasm` file is hashed by K2: editing any `.wit` or dependency `.wasm` invalidates downstream checks and builds automatically.
+
+### CLI Flags & Subcommands
+
+| Command / Flag | Description |
+| --- | --- |
+| `blood build ENTRY --target wasm32-wasip2 --emit component -o OUT.wasm` | Package Code-First, WIT-First, Hybrid, or `wasi:http/proxy@0.2.6` component |
+| `blood build ENTRY --target wasm32-wasip3 --emit component -o OUT.wasm` | Package WASI Preview 3 Async component (custom world or `wasi:http/service@0.3.0`) |
+| `--emit-wit PATH` | Write the final synthesized / merged `.wit` document alongside the `.wasm` component (requires `--emit component`) |
+| `--wit PATH [--world NAME]` | Explicitly package using an external `.wit` file, directory, or `.wasm` component binary (overrides `package.blood` `wit:`; requires `--emit component`) |
+| `blood wit bindgen <PATH> [--world NAME] [--namespace NS] [--target wasip2\|wasip3] [--invert] [-o OUT]` | Standalone binding generator accepting `.wit` files, directories, or `.wasm` component binaries |
+
+---
+
+## Working Code Examples
+
+### 1. WASI CLI, Networking, and Outgoing HTTP
+
+Standard Blood programs using `std.sys.*` and `pkg/http` compile directly to WASI CLI executables (`--target wasm32-wasip1`, `wasm32-wasip2`, or `wasm32-wasip3`):
+
+```blood
+namespace net_fetch;
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Dns, std.sys.Net } {
     try {
         let addrs = std.sys.Dns.resolve("localhost")?
         std.sys.Stdio.println("resolved ${addrs.len()} address(es)")
@@ -167,23 +274,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns } {
 }
 ```
 
-### Outgoing HTTP/HTTPS Client on WASI Preview 2
-
-On `wasm32-wasip2`, `pkg/http` provides `http.Client.WasiP2`, a pure-Blood `http.Client` layer backed by `wasi:http/outgoing-handler@0.2.6`. Both `http://` and `https://` work using the host runtime's HTTP and TLS stack — your package does not need `.Ffi` capability:
+Outgoing HTTP/HTTPS uses `http.Client.WasiP2` on `wasm32-wasip2` or streaming `http.Client.WasiP3` on `wasm32-wasip3` (`pkg/http`), delegating HTTP and TLS to the host runtime without requiring `.Ffi`:
 
 ```blood
 namespace fetch_demo;
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { http.Client = http.Client.WasiP2 } {
+    provide { http.Client = http.Client.WasiP3 } { // or http.Client.WasiP2 on wasm32-wasip2
         try {
             let req = http.ClientRequest.get("https://example.com/")
-            let resp = http.Client.send(req)?
-            std.sys.Stdio.println("status=${resp.status} bytes=${resp.body.len()}")
+            let resp = http.Client.execute(req)?
+            let _ = try std.sys.Stdio.write_out("status=${resp.status} bytes=${resp.body.len()}\n")
             0u8
         } catch {
-            e => {
-                std.sys.Stdio.eprintln("http error: $e")
+            _ => {
+                std.sys.Stdio.eprintln("http error")
                 1u8
             }
         }
@@ -191,11 +296,255 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-Enable outbound HTTP in your WASI runtime when running the resulting component.
+---
 
-### Incoming HTTP Proxy Server (`wasi:http/proxy@0.2.6`)
+### 2. Pure Code-First Component (Zero `.wit` Files + Stateful Exported Resource)
 
-To build a serverless / proxy HTTP handler targeting `wasi:http/proxy@0.2.6`, export `wasi:http/incoming-handler@0.2.6#handle` with `@wasm_export` and delegate to `http.wasi_p2_serve_incoming`:
+This package exports a stateful `Counter` resource (no `@derive(Clone)` required!), a co-located `CounterSnapshot` record, a fallible static factory using `fails { CounterError }`, a mutating method (`mut c`), an owned-handle-consuming method (`move other`), a `@wit(name: ...)` rename override, and an automatic host-triggered `[dtor]` — with **zero `.wit` files**:
+
+```blood
+// app/package.blood
+Package {
+    name: "counter_provider",
+    version: "0.1.0",
+}
+```
+
+```blood
+// app/main.blood
+namespace counter_provider;
+
+@component_resource("demo:res/counters@0.1.0")
+pub struct Counter {
+    pub value: u32
+    pub label: str
+}
+
+pub struct CounterSnapshot {
+    pub label: str
+    pub value: u32
+}
+
+pub struct CounterError {
+    pub message: str
+}
+
+@component_export("demo:res/counters@0.1.0", resource: Counter)
+pub service CounterApi {
+    @wit(constructor)
+    fn new(init: u32, label: str) -> Counter
+    fn try_new(init: u32, label: str) -> Counter fails { CounterError }
+    fn inc(mut c: Counter, by: u32) -> u32
+    fn absorb(mut c: Counter, move other: Counter) -> u32
+    fn get(c: Counter) -> u32
+    fn snapshot(c: Counter) -> CounterSnapshot
+    @wit(name: "format-counter")
+    fn describe(c: Counter) -> str
+    fn default_start() -> u32
+}
+
+@component_export
+pub layer MyCounter: CounterApi {
+    fn new(init: u32, label: str) -> Counter {
+        Counter { value: init, label: label.clone() }
+    }
+    fn try_new(init: u32, label: str) -> Counter fails { CounterError } {
+        if label == "" { fail CounterError { message: "empty label" } }
+        Counter { value: init, label: label.clone() }
+    }
+    fn inc(mut c: Counter, by: u32) -> u32 {
+        c.value = c.value + by
+        c.value
+    }
+    fn absorb(mut c: Counter, move other: Counter) -> u32 {
+        c.value = c.value + other.value
+        c.value
+    }
+    fn get(c: Counter) -> u32 {
+        c.value
+    }
+    fn snapshot(c: Counter) -> CounterSnapshot {
+        CounterSnapshot { label: c.label.clone(), value: c.value }
+    }
+    fn describe(c: Counter) -> str {
+        "${c.label}=${c.value}"
+    }
+    fn default_start() -> u32 {
+        100u32
+    }
+}
+```
+
+A second Code-First component can import `Counter` as a `linear struct` (compiler-enforced `.close()` cleanup) and compose directly with `counter-provider.wasm`:
+
+```blood
+namespace counter_driver;
+
+@component_resource("demo:res/counters@0.1.0")
+pub linear struct Counter {
+    priv handle: u32
+}
+
+pub struct CounterSnapshot {
+    pub label: str
+    pub value: u32
+}
+
+pub struct CounterError {
+    pub message: str
+}
+
+@component_import("demo:res/counters@0.1.0", resource: Counter)
+pub service CounterApi default CounterApi.Live {
+    @wit(constructor)
+    fn new(init: u32, label: str) -> Counter
+    fn try_new(init: u32, label: str) -> Counter fails { CounterError }
+    fn inc(c: Counter, by: u32) -> u32
+    fn absorb(c: Counter, move other: Counter) -> u32
+    fn get(c: Counter) -> u32
+    fn snapshot(c: Counter) -> CounterSnapshot
+    @wit(name: "format-counter")
+    fn describe(c: Counter) -> str
+    fn default_start() -> u32
+}
+
+@component_export("wasi:cli/run@0.2.6")
+pub service Run {
+    fn run() -> Result<(), ()>
+}
+
+@component_export
+pub layer MyRun: Run needs { CounterApi } {
+    fn run() -> Result<(), ()> {
+        let c1 = CounterApi.new(10u32, "hits")
+        let c2 = CounterApi.new(50u32, "misses")
+        let _ = CounterApi.inc(c1, 12u32)
+        // `move c2` transfers ownership (`own<counter>`) into `c1` — `c2` is consumed cleanly!
+        let total = CounterApi.absorb(c1, move c2)
+        let ok = total == 72u32 && CounterApi.describe(c1) == "hits=72"
+        Counter.close(move c1)
+        if ok { Result.Ok(()) } else { Result.Err(()) }
+    }
+}
+```
+
+Build both components and optionally emit the synthesized WIT contract:
+
+```sh
+blood build counter_provider --target wasm32-wasip2 --emit component --emit-wit counters.wit -o counter-provider.wasm
+blood build counter_driver   --target wasm32-wasip2 --emit component -o counter-driver.wasm
+```
+
+---
+
+### 3. Pure WIT-First Component (Zero Generated Files on Disk)
+
+Place your external `.wit` files (and any `deps/` sub-packages) under `wit/` and declare them in `package.blood`:
+
+```wit
+// app/wit/world.wit
+package demo:greeter@0.1.0;
+
+interface types {
+    record user { id: u64, name: string }
+    enum role { guest, admin }
+}
+
+interface api {
+    use types.{user, role};
+    greet: func(u: user, r: role) -> result<string, string>;
+}
+
+world greeter {
+    export api;
+}
+```
+
+```blood
+// app/package.blood
+Package {
+    name: "wit_greeter",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "greeter", ns: "greeter.wit" }],
+}
+```
+
+```blood
+// app/main.blood
+namespace wit_greeter;
+
+@component_export
+pub layer MyApi: greeter.wit.Api {
+    fn greet(u: greeter.wit.User, r: greeter.wit.Role) -> Result<str, str> {
+        if u.name == "" { return Result.Err("empty name") }
+        let tag = match r {
+            greeter.wit.Role.Guest => "guest"
+            greeter.wit.Role.Admin => "admin"
+        }
+        Result.Ok("Hello ${u.name}#${u.id} [${tag}]")
+    }
+}
+```
+
+Build with zero `--wit` flags — Blood reads `package.blood` automatically:
+
+```sh
+blood build wit_greeter --target wasm32-wasip2 --emit component -o greeter.wasm
+```
+
+---
+
+### 4. Hybrid Component (WIT-First + Code-First + `std.sys.Clock` + `--emit-wit`)
+
+Combine an external WIT world (`wit/world.wit`), an additional Code-First exported interface (`demo:admin/health@0.1.0`), and Blood's standard `std.sys.Clock` service in one package:
+
+```blood
+// app/package.blood
+Package {
+    name: "hybrid_svc",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "svc", ns: "svc.wit" }],
+}
+```
+
+```blood
+// app/main.blood
+namespace hybrid_svc;
+
+// Implements the external WIT-First interface `demo:app/api@0.1.0`.
+@component_export
+pub layer MyApi: svc.wit.Api {
+    fn echo(msg: str) -> str { "echo:${msg}" }
+}
+
+// Adds a Code-First interface not present in `wit/world.wit`.
+@component_export("demo:admin/health@0.1.0")
+pub service Health {
+    @wit(name: "check-now")
+    fn check_status() -> i64
+}
+
+// Declaring `needs { std.sys.Clock }` automatically wires `std.sys.Clock.Live`
+// in the component entry bridge AND merges `wasi:clocks/wall-clock@0.2.6` into the world!
+@component_export
+pub layer MyHealth: Health needs { std.sys.Clock } {
+    fn check_status() -> i64 {
+        std.sys.Clock.wall().ns
+    }
+}
+```
+
+```sh
+blood build hybrid_svc --target wasm32-wasip2 --emit component --emit-wit hybrid-svc.wit -o hybrid-svc.wasm
+```
+
+The emitted `hybrid-svc.wit` and the packaged `hybrid-svc.wasm` both contain `export demo:app/api@0.1.0`, `export demo:admin/health@0.1.0`, and `import wasi:clocks/wall-clock@0.2.6`.
+
+---
+
+### 5. WASI HTTP Proxy (`0.2.6`) & WASI Preview 3 Async Component (`0.3.0`)
+
+#### WASI 0.2.6 Incoming HTTP Proxy
 
 ```blood
 namespace api;
@@ -219,216 +568,156 @@ pub fn handle_http(req_h: u32, response_out_h: u32) {
 }
 ```
 
-Compile with `--emit component`:
-
 ```sh
 blood build api.handle_http --target wasm32-wasip2 --emit component -o api.wasm
 ```
 
-When Blood detects a `wasi:http/incoming-handler@0.2.6#handle` export during `--emit component` linking on `wasm32-wasip2`, it automatically wraps the linked core module into a valid `wasi:http/proxy@0.2.6` Component Model binary ready to serve with any `wasi:http/proxy`-compatible HTTP runtime.
+Blood detects the `wasi:http/incoming-handler@0.2.6#handle` export and automatically packages a `wasi:http/proxy@0.2.6` component (and similarly auto-packages `wasi:http/service@0.3.0` on `wasm32-wasip3`).
 
----
-
-## Working with WIT & the Component Model
-
-Blood's compiler includes a full WIT 0.2 frontend (`blood.wit`), binding generator (`blood.wit.generate_interface_bindings`, `blood.wit.generate_world_bindings`), and Component Model encoder (`blood.wasm.encode_component`), paired with safe Canonical ABI primitives in `std.wasm.cabi`.
-
-### Supported WIT Features
-
-`blood.wit` supports the full WIT 0.2 grammar and resolution semantics:
-
-- **Packages & multi-file layouts:** `package ns:name@semver;`, multi-file package directories, and nested `deps/` sub-packages (resolved recursively via `resolve_wit_dir`).
-- **Interfaces & worlds:** multiple worlds per package, world-level and interface-level `import` and `export` items, inline anonymous interfaces, and `include <world> with { a as b, ... }` (including resource method renaming).
-- **Cross-interface references:** `use pkg:iface.{a, b as c};`, top-level `use`, and chained `use` across interfaces and packages.
-- **Types:** all primitives (`bool`, `u8`..`u64`, `s8`..`s64`, `f32`, `f64`, `char`, `string`), `record`, `variant`, `enum`, `flags`, `tuple`, `option`, `result`, `list<T>`, fixed-size `list<T, N>`, `own<R>`, `borrow<R>`, and `%escaped` identifiers.
-- **Resources:** constructors (including fallible constructors), instance methods, and static methods.
-
-### How WIT Maps to Blood
-
-Blood maps Component Model concepts directly onto its type, effect, and linear ownership systems with zero `std.Unsafe`:
-
-| WIT construct | Blood mapping | Notes |
-| --- | --- | --- |
-| `record` | `pub struct` | Kebab-case field names become `snake_case` |
-| `variant` | `pub enum` | Payload cases become struct-like or tuple variants |
-| `enum` | `@derive(std.Eq, Copy) pub enum` | Unit variants in PascalCase |
-| `flags` | `@derive(std.Eq, Copy) pub struct` | Bitmask constants (`SCREAMING_SNAKE_CASE`) & bitwise helpers |
-| `resource` | `pub linear struct` | Owned handle; `.close(move self)` calls `[resource-drop]` so handles can never leak |
-| `option<T>` | `Option<T>` | Standard Blood `Option` |
-| `result<T, E>` | `Result<T, E>` (or `fails { E }`) | Idiomatic error propagation |
-| `list<T>` / `string` | `Vec<T>` / `[T]` / `str` | UTF-8 validated on lift via `std.wasm.cabi` |
-| Imported `interface` | Typed Blood `service` + `<Iface>Live` layer + `linear struct` resource methods | Hides the private `@wasm_import` layer completely; testable with mock layers in `provide` |
-| Exported `func` | Typed Blood function (e.g. `api_greet(...)`) | Generated `@wasm_export` + `cabi_post_*` bridges marshal Canonical ABI automatically |
-
-### End-to-End Example: Building a Custom WIT Component
-
-Users never need to write `@wasm_import`, `@wasm_export`, `cabi_post_*`, `retptr` buffer math, or `ffi` declarations in `package.blood`. Sandboxed WebAssembly imports require zero native FFI grants.
-
-#### 1. Define your WIT world (`wit/world.wit`)
-
-```wit
-package demo:app@0.1.0;
-
-interface types {
-    record user {
-        id: u64,
-        name: string,
-        tags: list<string>,
-        active: bool,
-    }
-    enum role { guest, member, admin }
-    flags perms { read, write, exec }
-    variant status { ok(user), not-found, err(string) }
-}
-
-interface store {
-    use types.{user, status, perms};
-    resource bucket {
-        constructor(name: string);
-        get: func(key: string) -> option<list<u8>>;
-        put: func(key: string, val: list<u8>) -> result<_, string>;
-    }
-    lookup: func(id: u64, p: perms) -> status;
-}
-
-interface api {
-    use types.{user, role};
-    greet: func(u: user, r: role) -> result<string, string>;
-}
-
-world greeter {
-    import store;
-    export api;
-}
-```
-
-#### 2. Generate typed Blood bindings (`blood wit bindgen`)
-
-```sh
-blood wit bindgen wit/world.wit --world greeter --namespace greeter -o greeter/bindings.blood
-```
-
-Use `--target wasip3` when targeting `wasm32-wasip3`. `blood wit bindgen` accepts either a single `.wit` file or a WIT package directory (including `deps/`), automatically resolves transitive `use` dependencies, and generates:
-- Blood data types (`User`, `Role`, `Perms`, `Status`) and `linear struct Bucket` (with `Bucket.new`, `Bucket.get`, `Bucket.put`, and `Bucket.close`).
-- A typed `Store` service + `StoreLive` layer + `store_lookup` helper for freestanding imports.
-- Automatic `@wasm_export("demo:app/api@0.1.0#greet")` + `cabi_post_*` adapters that lift the host's arguments, call your typed `api_greet` function, and lower the result.
-
-#### 3. Implement your component in plain Blood (`greeter/main.blood`)
+#### WASI 0.3.0 Streaming HTTP Service (`wasi:http/service@0.3.0`)
 
 ```blood
-namespace greeter;
+namespace api_p3;
 
-pub fn api_greet(u: User, r: Role) -> Result<str, str> {
-    let b = Bucket.new("users")
-    defer b.close()
-    let _ = Bucket.put(b, "last", [1u8, 2u8, 3u8])
-    let cached = Bucket.get(b, u.name)
-    let st = store_lookup(u.id, Perms { bits: Perms.READ | Perms.WRITE })
-    let role_s = match r {
-        Role.Guest => "guest"
-        Role.Member => "member"
-        Role.Admin => "admin"
-    }
-    match st {
-        Status.Ok { value } => Result.Ok("Hello ${value.name} (${role_s}), cached=${cached is Option.Some}!")
-        Status.NotFound => Result.Ok("Hello ${u.name} (${role_s}), tags=${u.tags.len()}!")
-        Status.Err { value } => Result.Err("lookup failed: ${value}")
-    }
-}
-```
-
-`greeter/package.blood` needs no `ffi` section:
-
-```blood
-Package {
-    name: "greeter",
-    version: "0.1.0",
-}
-```
-
-#### 4. Build and package the Component Model binary (`blood build --wit --world`)
-
-```sh
-blood build greeter \
-    --target wasm32-wasip2 \
-    --emit component \
-    --wit wit/world.wit \
-    --world greeter \
-    -o greeter.wasm
-```
-
-- For `wasi:cli/command@0.2.6` (`--emit exe`), `wasi:cli/command@0.3.0` (`--target wasm32-wasip3 --emit exe`), and `wasi:http/proxy@0.2.6` (`--emit component` exporting `wasi:http/incoming-handler@0.2.6#handle`), `blood build` packages the component automatically without `--wit`.
-- For any custom WIT world (single `.wit` file or multi-file directory with `deps/`), pass `--wit <PATH>` (and `--world <NAME>` when the WIT package defines more than one world). `blood build` links the core Wasm module and encodes the final Component Model binary (`greeter.wasm`) in one step.
-
-### Safe Canonical ABI Primitives (`std.wasm.cabi`)
-
-Generated bindings use `std.wasm.cabi`, which provides bounds-checked, zero-`std.Unsafe` helpers for lifting and lowering Canonical ABI values:
-
-- `std.wasm.cabi.Block` — `linear struct` owning a linear-memory allocation (`alloc_zeroed(size, align)`, `ptr32()`, `slice()`, `free(move self)`, `into_raw32(move self)`).
-- `std.wasm.cabi.Slice` — bounds-checked view over linear memory (`read_u8`, `read_u16_le`, `read_u32_le`, `read_u64_le`, `write_u8`, `write_u16`, `write_u32`, `write_u64`, `from_raw32`).
-- `std.wasm.cabi.lower_str(s)` / `lift_str(ptr, len)` — UTF-8 lowering and validated lifting.
-- `std.wasm.cabi.lower_bytes(bs)` / `lift_bytes(ptr, len)` — byte-list lowering and lifting.
-- `std.wasm.cabi.validate_char(cp)` — Unicode scalar value validation.
-- `std.wasm.cabi.free_raw32(ptr, len)` — frees host-allocated return buffers after lifting.
-
-Because `std` owns `std.wasm.cabi`, user packages and libraries can host WIT bindings without enabling `.Ffi` or `std.Unsafe`.
-
----
-
-## Runtime Behavior
-
-- **Zero Preview 1 adapter on `wasm32-wasip2`:** `wasm32-wasip2` links a pure core module with zero `wasi_snapshot_preview1` imports, exports `memory` and a native `cabi_realloc` backed by Blood's 32-bit allocator, and emits a standalone Component Model binary (`\0asm\x0d\x00\x01\x00`).
-- **Minimal imports:** `wasm-ld --gc-sections` strips unused WASI imports automatically. Only the interfaces your program actually reaches are imported by the emitted component or module.
-- **Exit codes:** On `wasm32-wasip2`, `wasi:cli/run@0.2.6#run` invokes `main()` and returns `Ok(())` for `0u8` or `Err(())` for non-zero; explicit `std.sys.Process.exit(code)` calls `wasi:cli/exit@0.2.6#exit`. On `wasm32-wasip1`, returning `0u8` returns cleanly from `_start` and non-zero calls `wasi_snapshot_preview1::proc_exit(code)`.
-- **Trap diagnostics:** Runtime traps (`assert`, bounds checks, integer overflow, etc.) write `blood trap: <kind> in <fn>` directly to stderr and terminate cleanly, even if the program never imports `std.sys.Stdio`.
-- **Single-threaded execution:** `wasm32-wasip1` and `wasm32-wasip2` run on one thread (`Tasks.width() == 1`; `PoolTasks` runs inline).
-- **SIMD128:** Enabled by default (`std.simd.*` compiles to WebAssembly SIMD128 instructions). Pass `BLOOD_CPU=-mno-simd128` to disable it.
-
----
-
-## Custom Host Imports (`@wasm_import`) and Core Exports (`@export`)
-
-To import custom host functions from any WebAssembly module or WIT interface name, annotate `extern service` operations with `@wasm_import("module", "name")`:
-
-```blood
-namespace my_plugin;
-
-@target(os = "wasip1")
-priv shareable extern service HostMath {
-    @wasm_import("host", "add")
-    fn add(a: i32, b: i32) -> i32;
-}
-
-@export("compute")
-pub fn compute(x: i32) -> i32 {
-    if std.os.wasm_env() is .WasiP1 {
-        provide { HostMath } { HostMath.add(x, 10i32) }
+priv fn route(method: http.Method, path: str, headers: http.ClientHeaders, body: Vec<u8>) -> (u16, http.ClientHeaders, Vec<u8>) {
+    let rh = http.ClientHeaders.new()
+    let _ = (try rh.append("content-type", "text/plain")).ok()
+    if method is http.Method.Post && path == "/echo" {
+        (200u16, rh, body)
     } else {
-        x + 10i32
+        (200u16, rh, [111u8, 107u8]) // "ok"
+    }
+}
+
+priv fn handle_body(req_h: i32) {
+    http.wasi_p3_serve_incoming(req_h.to_u32(), route)
+}
+
+@wasm_export("[async-lift]wasi:http/handler@0.3.0#handle")
+pub fn handle(req_h: i32) -> i32 {
+    std.wasm.p3.task_group_enter()
+    handle_body(req_h)
+    std.wasm.p3.task_group_exit_or_wait()
+}
+
+@wasm_export("[callback][async-lift]wasi:http/handler@0.3.0#handle")
+pub fn handle_cb(ev: i32, waitable: i32, payload: i32) -> i32 {
+    std.wasm.p3.task_group_on_callback(ev.to_u32(), waitable.to_u32(), payload.to_u32())
+}
+```
+
+```sh
+blood build api_p3.handle --target wasm32-wasip3 --emit component -o api-p3.wasm
+```
+
+#### WASI Preview 3 Streaming, Futures & Concurrent Tasks (`.wasm` Binary Import)
+
+Point `package.blood` directly at a compiled `.wasm` component binary with `invert: true` to import its exported async interfaces with zero `.wit` files:
+
+```blood
+// driver/package.blood
+Package {
+    name: "stream_driver",
+    version: "0.1.0",
+    wit: [Wit { path: "deps/worker.wasm", ns: "worker.wit", target: "wasip3", invert: true }],
+}
+```
+
+```blood
+// worker/main.blood — colourless async consumer reading stream<u8> and future<str>
+namespace worker;
+
+@component_export("demo:pipe/worker@0.1.0")
+pub service Worker {
+    @wit(async)
+    fn consume(move data: std.wasm.p3.ByteStreamReader, move note: std.wasm.p3.FutureReader<str>) -> str
+}
+
+@component_export
+pub layer LiveWorker: Worker {
+    fn consume(move data: std.wasm.p3.ByteStreamReader, move note: std.wasm.p3.FutureReader<str>) -> str {
+        let body = (try std.text.from_utf8_slice(data.read_all()[..])).ok() ?? ""
+        let tag = std.wasm.p3.string_future_read(move note) ?? "missing"
+        "${tag}:${body}"
     }
 }
 ```
 
-Declare both the `"module#name"` import and exported symbol names in `package.blood` (and pass `--allow-undefined` when building a `cdylib` whose host imports are satisfied at instantiation time):
-
 ```blood
-Package {
-    name: "my_plugin",
-    version: "0.1.0",
-    ffi: .Some { value: Ffi {
-        symbols: ["host#add", "compute"],
-        common: Link { ld_flags: ["--allow-undefined"] },
-    } },
+// driver/main.blood — non-blocking [async-lower] start_consume + streaming writes + future resolution
+namespace stream_driver;
+
+@component_export("wasi:cli/run@0.3.0")
+pub service Run {
+    @wit(async)
+    fn run() -> Result<(), ()>
+}
+
+@component_export
+pub layer MyRun: Run {
+    fn run() -> Result<(), ()> {
+        let (sw, sr) = std.wasm.p3.byte_stream_new()
+        let (fw, fr) = std.wasm.p3.string_future_new()
+        let task = worker.wit.Worker.start_consume(move sr, move fr)
+        let _ = sw.write_all([104u8, 105u8]) // "hi"
+        sw.close()
+        let _ = std.wasm.p3.string_future_write(move fw, "ok")
+        if task.await_result() == "ok:hi" { Result.Ok(()) } else { Result.Err(()) }
+    }
 }
 ```
 
-### `@wasm_import` Rules & ABI
+Blood's colourless LLVM coroutine pass (`compiler/bir/coro/`) automatically transforms every function that transitively suspends (such as `read_all`, `write_all`, `string_future_read`, `monotonic_clock_wait_for`, `wait_all_waitables`, `std.sys.Fs`, `std.sys.Net`, and `http.Client.WasiP3`) into stackless continuations driven by the Component Model Async callback loop — no `async`/`await` keywords in Blood code.
 
-- Both module and import names must be non-empty strings with no ASCII control characters.
-- `@wasm_import` cannot be combined with `= "c_sym"`, `@indirect`, `@objc*`, `@c_symbol`, varargs (`...`), `fails { std.os.Errno }`, or callback parameters.
-- Slices (`[T]` / `mut [T]`) cross the ABI as `(ptr: i32, len: i32)`. Prefix with `@ptr` to pass a single `ptr: i32`.
-- Scalar `mut` parameters pass a non-null `ptr: i32` out-parameter without `std.Unsafe`.
-- Two different modules importing the same function name never collide in LLVM IR or `wasm-ld`.
-- `@export("name")` emits `"wasm-export-name"="name"` and pins the symbol with `@llvm.used`. Building with `--emit cdylib` also exports linear memory (`--export-memory`) and makes `blood_alloc`/`blood_free`/`__blood_last_trap_ptr` available to the host.
+---
 
-See also: [`targets.md`](targets.md) and [`guide/ffi.md`](guide/ffi.md).
+### 6. Native Host Unit-Testing of Components (Zero Wasm Runtime Required)
+
+Because component imports are ordinary Blood `service`s with `.Live` layers and component exports are ordinary `layer`s, you can unit-test your entire component natively with `blood test` by swapping `.Live` and `std.sys.*` layers via `provide`:
+
+```blood
+namespace hybrid_svc;
+
+priv layer FixedClock: std.sys.Clock {
+    fn now() -> u64 { 1_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 } }
+    fn zone_offset(_: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_: std.time.Duration) {}
+}
+
+test "hybrid component logic runs natively with fake Clock" {
+    provide { MyApi, MyHealth, std.sys.Clock = FixedClock } {
+        assert svc.wit.Api.echo("hi") == "echo:hi"
+        assert Health.check_status() == 1_700_000_000_000_000_000i64
+    }
+}
+```
+
+Run natively in milliseconds:
+
+```sh
+blood test app/
+```
+
+---
+
+## Low-Level Escape Hatches & Internal Modules
+
+Normal component authors should use `@component_import`, `@component_export`, `@component_resource`, `@wit(...)`, and `package.blood` `wit: [...]`. For custom host ABIs, freestanding `wasm32-unknown-unknown` modules, or compiler work, the lower-level building blocks are also available:
+
+- **`@wasm_import("module", "name")`**: binds an `extern service` op to a core WebAssembly import `(module, name)`.
+- **`@wasm_export("name")`**: exports a top-level function under the exact WebAssembly export name (including Canonical ABI names such as `wasi:http/incoming-handler@0.2.6#handle` or `[async-lift]...`).
+- **`std.wasm.cabi`**: zero-`std.Unsafe` Canonical ABI `Block` / `Slice` linear-memory helpers (`lower_str`, `lift_str`, `lower_bytes`, `lift_bytes`, `cabi_realloc`, `free_raw32`).
+- **`std.wasm.ResourceTable<T>`**: zero-`std.Unsafe` 1-based `u32` guest resource slab (`insert`, `take_slot`, `restore_slot`, `take_remove`, `get_opt`, `get_cloned`, `set`, `with_mut`, `remove`).
+- **`std.wasm.p3`**: WASI Preview 3 Component Model Async primitives (`WaitableSet`, `Subtask`, `ErrorContext`, `FutureReader`/`Writer`, `ByteStreamReader`/`Writer`, `TaskGroup`).
+
+> [!NOTE]
+> **Compiler Bootstrap Note:** `std/sys/pal/wasi/p2/wit_p2.blood` and `std/sys/pal/wasi/p3/p3_wit.blood` remain checked in as pre-generated Blood sources so the `std` package continues to compile cleanly when bootstrapping from an older host seed binary that precedes declarative `package.blood` `wit: [...]`. Once the host seed compiler is updated, `std` can switch directly to declarative `wit: [...]` with zero API changes.
+
+---
+
+## Current Limitations
+
+- **Single-threaded execution:** `std.sys.Thread` / `std.tasks` spawn fails cleanly with `ENOSYS` on `wasm32-*` targets (use `std.wasm.p3.TaskGroup` for cooperative concurrency on `wasm32-wasip3`).
+- **Build knobs:** `--lto` and `--pgo` are refused on `wasm32-*` targets; `--dev` and `--release` (with `--opt 0|1|2|3|s|z`) are supported.
+- **No dynamic `dlopen` / hot-reload:** use `--emit exe`, `--emit component`, or `--emit cdylib` (`--emit dylib` and `--emit staticlib` are native-only).

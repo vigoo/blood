@@ -9,6 +9,7 @@
 namespace blood.wit;
 
 pub const MAX_FLAT_PARAMS: u64 = 16u64
+pub const MAX_FLAT_ASYNC_PARAMS: u64 = 4u64
 pub const MAX_FLAT_RESULTS: u64 = 1u64
 
 /// Core WebAssembly value type produced by Canonical ABI flattening.
@@ -284,6 +285,39 @@ pub fn cabi_wasm_sig(res: WitResolve, func: ResolvedFunc, dir: AbiDirection) -> 
     }
 
     CabiSig { params, results, indirect_params, retptr, params_area, result_area }
+}
+
+/// Compute the core-Wasm signature of an `[async-lower]` import (`canon lower async`).
+///
+/// Component Model Async caps flat parameters at `MAX_FLAT_ASYNC_PARAMS = 4`, always passes any
+/// result via an appended `retptr: i32` parameter, and returns a single `i32` (packed status|subtask).
+pub fn cabi_async_lower_sig(res: WitResolve, func: ResolvedFunc) -> CabiSig {
+    let flat_params: Vec<WasmValType> = []
+    for p in func.params {
+        cabi_flatten_type(res, p.ty, mut flat_params)
+    }
+    let param_tys: Vec<ResolvedType> = [p.ty for p in func.params]
+    let (params_area, _) = cabi_record_layout(res, param_tys[..])
+
+    let indirect_params = flat_params.len() > MAX_FLAT_ASYNC_PARAMS
+    let params: Vec<WasmValType> = if indirect_params { [WasmValType.I32] } else { flat_params }
+
+    let retptr = func.result is Option.Some
+    let result_area = match func.result {
+        Option.Some(rt) => cabi_layout(res, rt)
+        Option.None => CabiLayout { size: 0u32, align: 1u32 }
+    }
+    if retptr {
+        params.push(WasmValType.I32)
+    }
+    CabiSig {
+        params,
+        results: [WasmValType.I32],
+        indirect_params,
+        retptr,
+        params_area,
+        result_area,
+    }
 }
 
 /// Whether values of `ty` own linear-memory allocations (strings or lists) requiring `cabi_post_*` cleanup.

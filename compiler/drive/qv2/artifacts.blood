@@ -785,6 +785,8 @@ priv fn qv2_binary_archived(
     move backing_objs: Option<str>,
     move std_archive: Option<blood.emit.StdArchiveRef>,
     output_mode: blood.drive_core.LinkOutputMode = .Default,
+    wit_entries: [blood.drive_core.PkgWitEntry] = [],
+    component_wits: [blood.drive_core.PkgComponentWit] = [],
 ) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .Emit)
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
@@ -906,12 +908,86 @@ priv fn qv2_binary_archived(
     defer {
         if staged_hdr is .Some(tmp) { std.sys.Fs.remove(tmp) ?? () }
     }
-    let (plan_wit_path, plan_wit_world) = match cmd {
-        Command.Build { wit_path, wit_world, .. } => (wit_path.clone(), wit_world.clone())
-        _ => (Option<str>.None, Option<str>.None)
+    let (plan_wit_path, plan_wit_world, plan_emit_wit) = match cmd {
+        Command.Build { wit_path, wit_world, emit_wit, .. } => (wit_path.clone(), wit_world.clone(), emit_wit.clone())
+        _ => (Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let explicit_cli_wit = plan_wit_path is Option.Some
+    let plan_wit_invert = false
+    let plan_wit_text: Option<str> = Option.None
+    if !explicit_cli_wit && kind is blood.drive_core.LinkKind.Component && wit_entries.len() > 0u64 {
+        let target_tag = if target.spec is compiler.TargetSpec.Wasm32(.WasiP3) { "wasip3" } else if target.spec is compiler.TargetSpec.Wasm32(.WasiP2) { "wasip2" } else { "" }
+        let owner_chosen: Option<blood.drive_core.PkgWitEntry> = Option.None
+        let owner_len: u64 = 0u64
+        let fallback_chosen: Option<blood.drive_core.PkgWitEntry> = Option.None
+        let compat_count: u64 = 0u64
+        for entry in wit_entries {
+            let et = entry.spec.target
+            let target_ok = et == "" || et == target_tag || (target_tag == "wasip2" && et == "wasm32-wasip2") || (target_tag == "wasip3" && et == "wasm32-wasip3")
+            if !target_ok { continue }
+            compat_count = compat_count + 1u64
+            if compat_count == 1u64 {
+                fallback_chosen = Option.Some(entry.clone())
+            } else {
+                fallback_chosen = Option.None
+            }
+            if root.path != "" {
+                let (owns, match_len) = if entry.pkg_dir == "." {
+                    (true, 1u64)
+                } else if root.path.starts_with("${entry.pkg_dir}/") {
+                    (true, entry.pkg_dir.len() + 2u64)
+                } else {
+                    (false, 0u64)
+                }
+                if owns && match_len > owner_len {
+                    owner_len = match_len
+                    owner_chosen = Option.Some(entry.clone())
+                }
+            }
+        }
+        let chosen = if owner_chosen is Option.Some { owner_chosen } else { fallback_chosen }
+        if chosen is Option.Some(entry) {
+            plan_wit_path = Option.Some(entry.phys_path.clone())
+            plan_wit_world = entry.spec.world.clone()
+            plan_wit_invert = entry.spec.invert
+        }
+    }
+    // Always populate Code-First synthesized WIT when present (even alongside `package.blood` `wit:`
+    // so Hybrid mode merges the external WIT world with Code-First interfaces cleanly!).
+    if !explicit_cli_wit && kind is blood.drive_core.LinkKind.Component && component_wits.len() > 0u64 {
+        let owner_cw: Option<blood.drive_core.PkgComponentWit> = Option.None
+        let owner_len: u64 = 0u64
+        for cw in component_wits {
+            if root.path != "" {
+                let (owns, match_len) = if cw.pkg_dir == "." {
+                    (true, 1u64)
+                } else if root.path.starts_with("${cw.pkg_dir}/") {
+                    (true, cw.pkg_dir.len() + 2u64)
+                } else {
+                    (false, 0u64)
+                }
+                if owns && match_len > owner_len {
+                    owner_len = match_len
+                    owner_cw = Option.Some(cw.clone())
+                }
+            }
+        }
+        let chosen_cw: Option<blood.drive_core.PkgComponentWit> = if owner_cw is Option.Some {
+            owner_cw
+        } else if component_wits.len() == 1u64 {
+            Option.Some(component_wits[0].clone())
+        } else {
+            Option.None
+        }
+        if chosen_cw is Option.Some(cw) {
+            plan_wit_text = Option.Some(cw.wit_text.clone())
+            if plan_wit_path is Option.None {
+                plan_wit_world = Option.Some(cw.world_name.clone())
+            }
+        }
     }
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode, header: plan_header, wit_path: plan_wit_path, wit_world: plan_wit_world }
+    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode, header: plan_header, wit_path: plan_wit_path, wit_world: plan_wit_world, wit_invert: plan_wit_invert, wit_text: plan_wit_text, emit_wit: plan_emit_wit }
     let native_host_cache: Option<str> = if blood.emit.emit_receipt_oracle(cold_oracle) {
         .None
     } else {
@@ -1643,7 +1719,7 @@ fn qv2_artifacts(
         } else {
             .None
         }
-        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode)?
+        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, env.program.wit_entries.view_of(), env.program.component_wits.view_of())?
         return .Built { text: "ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }

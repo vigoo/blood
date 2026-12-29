@@ -169,6 +169,12 @@ priv fn emit_direct_wave_slim(table: EmitFrozenTable, need_u: Set<blood.link.Uni
     for (nlh, nlbl) in table.nominal_labels {
         if need_n.contains(nlh) { nominal_labels.push((nlh, nlbl.clone())) }
     }
+    let may_suspend_ids = Set.new<blood.link.UnitId>()
+    if table.may_suspend_ids.len() > 0u64 {
+        for uid in need_u.items_view() {
+            if table.may_suspend_ids.contains(uid) { let _ = may_suspend_ids.insert(uid) }
+        }
+    }
     EmitFrozenTable {
         target: table.target.clone(), emitter: table.emitter.clone(),
         unchecked_bounds: table.unchecked_bounds, recoverable_handles: table.recoverable_handles, rt_mode: table.rt_mode,
@@ -176,7 +182,7 @@ priv fn emit_direct_wave_slim(table: EmitFrozenTable, need_u: Set<blood.link.Uni
         rt_failures: table.rt_failures.clone(), rt_by_name: table.rt_by_name.clone(),
         callees, consts, nominals, labels, blame_hashes, nominal_labels,
         debug_labels: [(id, name.clone()) for (id, name) in table.debug_labels if need_n.contains(id)], apple_objc: table.apple_objc, simd_isa: table.simd_isa,
-        target_attrs: table.target_attrs.clone(),
+        target_attrs: table.target_attrs.clone(), may_suspend_ids,
     }
 }
 

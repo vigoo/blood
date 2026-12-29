@@ -30,7 +30,74 @@ pub const OPS_WITH_PRIV: u64 = 4294967292
 /// Omitted when empty so existing bytes and hashes stay unchanged. Chosen disjoint from all
 /// `SERVICE_*`, `LAYER_*`, `TRAIT_*`, and `OPS_*` markers (notably `SERVICE_SHAREABLE` = 4294967291).
 pub const OPS_WITH_PARAM_ATTRS: u64 = 4294967282
+/// Opens a service's optional Component Model metadata (`@component_import`/`@component_export`,
+/// `@wit(...)` on the service and ops) inside the interface zone.
+pub const SERVICE_COMPONENT: u64 = 4294967281
+/// Opens a layer's optional `@component_export` metadata right before its members.
+pub const LAYER_COMPONENT: u64 = 4294967280
+/// Opens a struct's or enum's optional `@component_resource` / `@wit(...)` metadata tail.
+pub const NOMINAL_COMPONENT_WIT: u64 = 4294967279
 pub const OPS_MAX: u64 = 16777215
+
+pub fn put_wit_meta(m: blood.WitMeta, mut out: Vec<u8>) fails { Malformed } {
+    let flags: u8 = (if m.is_constructor { 1u8 } else { 0u8 })
+        | (if m.is_async { 2u8 } else { 0u8 })
+        | (if m.is_flags { 4u8 } else { 0u8 })
+        | (if m.name != "" { 8u8 } else { 0u8 })
+    out.push(flags)
+    if m.name != "" { put_item_text(m.name, mut out)? }
+}
+
+pub fn read_wit_meta(bs: [u8], mut r: Reader) -> blood.WitMeta fails { Malformed } {
+    let flags = read_le(bs, mut r, 1)?
+    if flags > 15 { fail Malformed { at: r.at - 1 } }
+    let name = if (flags & 8) != 0 { item_text(bs, mut r)? } else { "" }
+    blood.WitMeta {
+        name,
+        is_constructor: (flags & 1) != 0,
+        is_async: (flags & 2) != 0,
+        is_flags: (flags & 4) != 0,
+    }
+}
+
+pub fn put_component_attr(d: blood.Def, c: blood.DefComponentAttr, mut out: Vec<u8>) fails { Malformed, Unsupported } {
+    match c {
+        blood.DefComponentAttr.Import { iface, resource } => {
+            out.push(1u8)
+            put_item_text(iface, mut out)?
+            put_opt_not_self(d, resource, mut out)?
+        }
+        blood.DefComponentAttr.Export { iface, resource } => {
+            out.push(2u8)
+            put_item_text(iface, mut out)?
+            put_opt_not_self(d, resource, mut out)?
+        }
+        blood.DefComponentAttr.Resource { iface, wit_name } => {
+            out.push(3u8)
+            put_item_text(iface, mut out)?
+            put_item_text(wit_name, mut out)?
+        }
+    }
+}
+
+pub fn read_component_attr(bs: [u8], mut r: Reader, mut d: blood.Def) -> blood.DefComponentAttr fails { Malformed, Unsupported } {
+    let tag = read_le(bs, mut r, 1)?
+    if tag == 1 {
+        let iface = item_text(bs, mut r)?
+        let resource = read_opt_not_self(bs, mut r, mut d)?
+        blood.DefComponentAttr.Import { iface, resource }
+    } else if tag == 2 {
+        let iface = item_text(bs, mut r)?
+        let resource = read_opt_not_self(bs, mut r, mut d)?
+        blood.DefComponentAttr.Export { iface, resource }
+    } else if tag == 3 {
+        let iface = item_text(bs, mut r)?
+        let wit_name = item_text(bs, mut r)?
+        blood.DefComponentAttr.Resource { iface, wit_name }
+    } else {
+        fail Malformed { at: r.at - 1 }
+    }
+}
 
 /// Shared `SERVICE_BODIES` ordinal-list reader for Service and Trait decoding.
 priv fn read_default_ordinals(bs: [u8], mut r: Reader, ops: Vec<blood.DefOpSig>, kind: SigKind) -> Vec<u32> fails { Malformed } {
@@ -72,6 +139,24 @@ priv fn read_service_core(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: 
         if xs.len() == 0 { fail Malformed { at } }
         xs
     } else { [] }
+    let component: Option<blood.DefComponentAttr> = Option.None
+    let svc_wit: Option<blood.WitMeta> = Option.None
+    if r.at + 4 <= bs.len && peek_marker(bs, mut r, SERVICE_COMPONENT)? {
+        let comp_at = r.at - 4
+        let has_comp = nominal_flag(bs, mut r)?
+        if has_comp { component = Option.Some(read_component_attr(bs, mut r, mut d)?) }
+        let has_wit = nominal_flag(bs, mut r)?
+        if has_wit { svc_wit = Option.Some(read_wit_meta(bs, mut r)?) }
+        let n_op_wits = compound_count(bs, mut r)?
+        if !has_comp && !has_wit && n_op_wits == 0u64 { fail Malformed { at: comp_at } }
+        let prev_idx: Option<u64> = Option.None
+        for _ in 0..n_op_wits {
+            let idx = read_le(bs, mut r, 4)?
+            if idx >= ops.len() || (prev_idx is Option.Some(p) && idx <= p) { fail Malformed { at: r.at - 4 } }
+            prev_idx = Option.Some(idx)
+            ops[idx].wit = Option.Some(read_wit_meta(bs, mut r)?)
+        }
+    }
     // Presence affects layer coverage. The expressions and their references
     // follow the projection, including the implicit need for this service.
     let ordinals = read_default_ordinals(bs, mut r, ops, SigKind.Service)?
@@ -81,7 +166,7 @@ priv fn read_service_core(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: 
     let defaults = read_defaults(bs, mut r, mut d, ops, ordinals)?
     let default_layer: Option<std.meta.Def> = if r.at + 4 <= bs.len && peek_marker(bs, mut r, SERVICE_DEFAULT_LAYER)? { Option.Some { value: read_not_self(bs, mut r, mut d)? } } else { Option.None }
     r.in_iface = true
-    (blood.DefKind.Service { origin, ops, shareable, default_layer, defaults, attrs }, iface_end)
+    (blood.DefKind.Service { origin, ops, shareable, default_layer, defaults, attrs, component, wit: svc_wit }, iface_end)
 }
 
 pub fn read_table_item(kind: DefTag, bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>) -> blood.DefKind fails { Unsupported, Malformed } {
@@ -126,8 +211,11 @@ pub fn read_layer(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>)
         layer_forward_need(d, targets, services, r.at - 4)?
         blood.LayerRest.Forward
     } else { blood.LayerRest.Closed }
+    let component: Option<blood.DefComponentAttr> = if r.at + 4 <= bs.len && peek_marker(bs, mut r, LAYER_COMPONENT)? {
+        Option.Some(read_component_attr(bs, mut r, mut d)?)
+    } else { Option.None }
     let ops = read_members(bs, mut r, mut d, mut iface, MemberKind.Layer)?
-    blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest }
+    blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest, component }
 }
 
 fn layer_forward_need(d: blood.Def, targets: Vec<std.meta.Def>, needs: Vec<std.meta.Def>, at: u64) fails { Malformed } {
@@ -239,16 +327,36 @@ priv fn put_defaults(mut out: Vec<u8>, d: blood.Def, ops: Vec<blood.DefOpSig>, d
 
 pub fn put_table_item(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malformed } {
     match d.kind {
-        blood.DefKind.Service { origin, ops, shareable, default_layer, defaults, attrs } => {
+        blood.DefKind.Service { origin, ops, shareable, default_layer, defaults, attrs, component, wit } => {
             out.push(def_tag_byte(DefTag.Service))
             put_origin(mut out, origin)
             if shareable { put_le(mut out, SERVICE_SHAREABLE, 4) }
             put_sigs(d, ops, mut out, SigKind.Service)?
             if attrs.len() != 0 { put_le(mut out, SERVICE_ATTRS, 4); put_attrs(d, attrs, mut out)? }
+            let op_wits: Vec<(u64, blood.WitMeta)> = []
+            for oi in 0..ops.len() {
+                if ops[oi].wit is Option.Some(wm) { op_wits.push((oi, wm.clone())) }
+            }
+            if component is Option.Some || wit is Option.Some || op_wits.len() != 0u64 {
+                put_le(mut out, SERVICE_COMPONENT, 4)
+                match component {
+                    Option.Some(c) => { out.push(1u8); put_component_attr(d, c, mut out)? }
+                    Option.None => out.push(0u8)
+                }
+                match wit {
+                    Option.Some(wm) => { out.push(1u8); put_wit_meta(wm, mut out)? }
+                    Option.None => out.push(0u8)
+                }
+                nominal_put_count(mut out, op_wits.len())?
+                for (oi, wm) in op_wits {
+                    put_le(mut out, oi, 4)
+                    put_wit_meta(wm, mut out)?
+                }
+            }
             put_defaults(mut out, d, ops, defaults, SigKind.Service)?
             if default_layer is .Some(value) { put_le(mut out, SERVICE_DEFAULT_LAYER, 4); put_not_self(d, value, mut out)? }
         }
-        blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest } => {
+        blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest, component } => {
             out.push(def_tag_byte(DefTag.Layer))
             if targets.len() == 1 { put_not_self(d, targets[0], mut out)? }
             else if targets.len() > 1 { put_le(mut out, LAYER_MULTI_TARGET, 4); put_ref_set(d, targets, mut out)? }
@@ -277,6 +385,10 @@ pub fn put_table_item(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malfo
             if rest is .Forward {
                 layer_forward_need(d, targets, services, out.len())?
                 put_le(mut out, LAYER_FORWARD, 4)
+            }
+            if component is Option.Some(c) {
+                put_le(mut out, LAYER_COMPONENT, 4)
+                put_component_attr(d, c, mut out)?
             }
             put_members(d, ops, mut out, MemberKind.Layer, params.len() + lets)?
         }

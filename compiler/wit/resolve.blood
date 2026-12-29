@@ -872,8 +872,13 @@ pub fn resolve_wit(src: str) -> WitResolve fails { WitError } {
     resolve_wit_docs([doc][..])?
 }
 
-/// Parse and resolve a single `.wit` file or a WIT package directory (including `deps/`).
+/// Parse and resolve a single `.wit` file, a compiled `.wasm` WebAssembly Component binary,
+/// or a WIT package directory (including `deps/`).
 pub fn resolve_wit_path(path: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+    if path.ends_with(".wasm") {
+        let bytes = std.sys.Fs.read(path)?
+        return decode_component_wit(bytes[..])?
+    }
     if path.ends_with(".wit") {
         let src = std.sys.Fs.read_text(path)?
         return resolve_wit(src)?

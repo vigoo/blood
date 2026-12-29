@@ -100,3 +100,76 @@ pub fn std.rt.wasi_p3_random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
     if n == 0u64 { return [] }
     std.wasi_p3.random_get_random_bytes(n)
 }
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3StdioRaw {
+    @wasm_import("wasi:cli/stdout@0.3.0", "write-via-stream")
+    fn stdout_write(stream_h: i32) -> i32;
+    @wasm_import("wasi:cli/stderr@0.3.0", "write-via-stream")
+    fn stderr_write(stream_h: i32) -> i32;
+    @wasm_import("wasi:cli/stdin@0.3.0", "read-via-stream")
+    fn stdin_read(retptr: i32);
+    @wasm_import("$$root", "[async-future-read]result<_,wasi:cli/types@0.3.0#error-code>")
+    fn cli_err_future_read(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]result<_,wasi:cli/types@0.3.0#error-code>")
+    fn cli_err_future_drop(readable: u32);
+}
+
+/// Write `bytes` to WASI 0.3.0 stdout (`fd == 1`) or stderr (`fd == 2`) via `write-via-stream`.
+pub fn std.rt.wasi_p3_stdio_write(fd: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd != 1i32 && fd != 2i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if bytes.len() == 0u64 {
+        written = 0u64
+        return
+    }
+    let (bw, br) = std.wasm.p3.byte_stream_new()
+    let rh = br.into_drop_handle().to_i32()
+    let fut_h = (if fd == 1i32 {
+        provide { WasiP3StdioRaw } { WasiP3StdioRaw.stdout_write(rh) }
+    } else {
+        provide { WasiP3StdioRaw } { WasiP3StdioRaw.stderr_write(rh) }
+    }).to_u32()
+    let ok = if bytes.len() > 0u64 { bw.write_all(bytes) } else { true }
+    bw.close()
+    if fut_h != 0u32 {
+        let ret = std.wasm.cabi.Block.alloc_zeroed(4u64, 1u64)
+        defer ret.free()
+        let raw_st = provide { WasiP3StdioRaw } { WasiP3StdioRaw.cli_err_future_read(fut_h, ret.ptr32()) }
+        if std.wasm.p3.decode_async_op_status(raw_st) is std.wasm.p3.AsyncOpStatus.Blocked {
+            let _ = std.wasm.p3.wait_single_async_op(fut_h)
+        }
+        provide { WasiP3StdioRaw } { WasiP3StdioRaw.cli_err_future_drop(fut_h) }
+        let disc = (try ret.slice().read_u8(0u64)).ok() ?? 0u8
+        if disc != 0u8 {
+            let ec = (try ret.slice().read_u8(1u64)).ok() ?? 0u8
+            fail std.os.Errno { code: if ec == 2u8 { std.os.EPIPE } else { std.os.EIO } }
+        }
+    }
+    if !ok { fail std.os.Errno { code: std.os.EPIPE } }
+    written = bytes.len()
+}
+
+/// Read up to `want` bytes from WASI 0.3.0 stdin via `wasi:cli/stdin@0.3.0#read-via-stream`.
+pub fn std.rt.wasi_p3_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    provide { WasiP3StdioRaw } { WasiP3StdioRaw.stdin_read(ret.ptr32().to_i32()) }
+    let sl = ret.slice()
+    let sh = (try sl.read_u32_le(0u64)).ok() ?? 0u32
+    let fh = (try sl.read_u32_le(4u64)).ok() ?? 0u32
+    let sr = std.wasm.p3.ByteStreamReader.wrap(sh)
+    let got: u64 = match sr.read_chunk(want) {
+        Option.Some(chunk) => {
+            if chunk.len() > 0u64 { into.push_bytes(chunk[..]) }
+            chunk.len()
+        }
+        Option.None => 0u64
+    }
+    sr.close()
+    if fh != 0u32 {
+        provide { WasiP3StdioRaw } { WasiP3StdioRaw.cli_err_future_drop(fh) }
+    }
+    got
+}

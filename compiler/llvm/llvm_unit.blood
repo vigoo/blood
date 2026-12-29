@@ -356,6 +356,9 @@ priv fn emit_unit_body_in(
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
     let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
+    if target is LlvmTarget.Wasm32WasiP3 {
+        wasi_p3_apply_coro_lowering(input, run.ctx.f, m, mut e, mut body_def, mut bodies)?
+    }
     let clmul_attr = push_clmul_unit_bodies(
         mut e, mut run, m, move body_def, ret_sig, run_linkage,
         cdec.all_twins, move clmul_action, mut bodies,

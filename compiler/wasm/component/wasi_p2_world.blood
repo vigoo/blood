@@ -462,6 +462,11 @@ package wasi:cli@0.2.6 {
 }
 "
 
+/// Built-in WASI 0.2.6 standard WIT corpus (CLI, clocks, io, random, filesystem, sockets, HTTP).
+pub fn wasi_p2_standard_wit() -> str {
+    WASI_P2_COMMAND_WIT
+}
+
 /// Wrap a `wasm-ld`-linked `wasm32-wasip2` CLI core module into a standalone WASI 0.2.6 Command Component.
 pub fn encode_wasi_p2_command_component(core_wasm: [u8]) -> Vec<u8> fails { ComponentError } {
     let res = try { blood.wit.resolve_wit(WASI_P2_COMMAND_WIT)? } catch {

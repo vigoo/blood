@@ -77,6 +77,29 @@ pub fn sn_budget(b: Option<blood.DefBudget>) -> Option<blood.SigBudget> {
     }
 }
 
+priv fn sn_component_attr(d: blood.Def, comp: Option<blood.DefComponentAttr>) -> Option<blood.SigComponentAttr> fails { blood.Unsupported } {
+    match comp {
+        Option.None => Option.None
+        Option.Some(blood.DefComponentAttr.Import { iface, resource }) => {
+            let rslot: Option<blood.SlotPath> = match resource {
+                Option.Some(rd) => Option.Some(sn_path(d, rd)?)
+                Option.None => Option.None
+            }
+            Option.Some(blood.SigComponentAttr.Import { iface: iface.clone(), resource: rslot })
+        }
+        Option.Some(blood.DefComponentAttr.Export { iface, resource }) => {
+            let rslot: Option<blood.SlotPath> = match resource {
+                Option.Some(rd) => Option.Some(sn_path(d, rd)?)
+                Option.None => Option.None
+            }
+            Option.Some(blood.SigComponentAttr.Export { iface: iface.clone(), resource: rslot })
+        }
+        Option.Some(blood.DefComponentAttr.Resource { iface, wit_name }) => {
+            Option.Some(blood.SigComponentAttr.Resource { iface: iface.clone(), wit_name: wit_name.clone() })
+        }
+    }
+}
+
 pub fn sn_origin(bytes: [u8; 16]) -> blood.NominalOrigin { blood.NominalOrigin.from_bytes(bytes) }
 
 priv fn sn_args_ix(d: blood.Def, deps: blood.Sigs, args: Vec<std.meta.Ty>, mut types: blood.Types, mut ix: TypeInterner) -> Vec<blood.TyId> fails { blood.Unsupported } {
@@ -368,23 +391,27 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
             if intrinsic is Option.Some(value) && blood.intrinsics.host_caps_of(value) != 0u32 { fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: func.body.id.to_u32() }, code: blood.Code.InvalidIntrinsicSignature, args: [blood.DiagArg.Word { text: value.clone() }] }] } }
             sn_fn_header_ix(d, deps, func, move intrinsic, true, mut types, mut ix, mut generics, mut values, mut wants)?
         }
-        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut, attrs } => {
+        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut, attrs, component, wit } => {
             sn_generics_with_ix(d, deps, type_params, true, mut types, mut ix, mut generics)?
             let has_def = sig_generics_have_defaults(generics)
             if has_def { ty_ix_set_own_defaults(mut ix, generics, Option<blood.Types>.None) }
             defer { if has_def { ty_ix_clear_own_defaults(mut ix) } }
-            blood.SigNode.Struct { origin: sn_origin(origin), fields: sn_fields_ix(d, deps, fields, mut types, mut ix, mut values, mut wants)?, ownership, repr, align, interior_mut, lang: d.lang.clone(), attrs: sn_attrs(d, attrs)? }
+            let sig_fields = sn_fields_ix(d, deps, fields, mut types, mut ix, mut values, mut wants)?
+            let sig_comp = sn_component_attr(d, component)?
+            blood.check.check_component_struct(deps, generics, types, sig_fields, sig_comp, wit)?
+            blood.SigNode.Struct { origin: sn_origin(origin), fields: sig_fields, ownership, repr, align, interior_mut, lang: d.lang.clone(), attrs: sn_attrs(d, attrs)?, component: sig_comp, wit: wit.clone() }
         }
-        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs } => {
+        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs, wit } => {
             sn_generics_with_ix(d, deps, type_params, true, mut types, mut ix, mut generics)?
             let has_def = sig_generics_have_defaults(generics)
             if has_def { ty_ix_set_own_defaults(mut ix, generics, Option<blood.Types>.None) }
             defer { if has_def { ty_ix_clear_own_defaults(mut ix) } }
             let out: Vec<blood.SigVariant> = []
             for v in variants {
-                out.push(blood.SigVariant { name: v.name.clone(), fields: sn_fields_ix(d, deps, v.fields, mut types, mut ix, mut values, mut wants)?, private: v.private, attrs: sn_attrs(d, v.attrs)? })
+                out.push(blood.SigVariant { name: v.name.clone(), fields: sn_fields_ix(d, deps, v.fields, mut types, mut ix, mut values, mut wants)?, private: v.private, attrs: sn_attrs(d, v.attrs)?, wit: v.wit.clone() })
             }
-            blood.SigNode.Enum { origin: sn_origin(origin), variants: out, ownership, repr, align, lang: d.lang.clone(), attrs: sn_attrs(d, attrs)? }
+            blood.check.check_component_enum(out)?
+            blood.SigNode.Enum { origin: sn_origin(origin), variants: out, ownership, repr, align, lang: d.lang.clone(), attrs: sn_attrs(d, attrs)?, wit: wit.clone() }
         }
         blood.DefKind.Const { origin, ty, value, export_name, .. } => {
             let t = resolve_type_with(d, deps, ty, mut types, mut ix)?
@@ -425,17 +452,19 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
                 blood.SigNode.Test { params: sig_params }
             }
         }
-        blood.DefKind.Service { origin, ops, shareable, defaults } => {
+        blood.DefKind.Service { origin, ops, shareable, defaults, component, wit, .. } => {
             let foreign: bool = def_service_foreign(ops)
             let projected = sn_ops_ix(d, deps, ops, foreign, false, mut types, mut ix, mut values, mut wants)?
             if foreign { sn_extern_binders(projected, types)? }
+            let sig_comp = sn_component_attr(d, component)?
+            blood.check.check_component_service(deps, types, projected, foreign, sig_comp)?
             let ordinals: Vec<u32> = match defaults {
                 .Some(methods) => [m.op for m in methods.bodies]
                 .None => []
             }
-            blood.SigNode.Service { origin: sn_origin(origin), ops: projected, foreign, shareable, defaults: ordinals }
+            blood.SigNode.Service { origin: sn_origin(origin), ops: projected, foreign, shareable, defaults: ordinals, component: sig_comp, wit: wit.clone() }
         }
-        blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest } => {
+        blood.DefKind.Layer { targets, self_type, params, steps, services, ops, fails, rest, component } => {
             let self_ty: Option<blood.TyId> = match self_type {
                 Option.Some(value) => Option.Some(resolve_type_with(d, deps, value, mut types, mut ix)?)
                 Option.None => Option.None
@@ -451,7 +480,9 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
             let ambient_caps = sn_layer_ambient_caps(deps, out, needs, ops)
             let routes = sn_layer_routes(d, deps, out, needs, ops, rest)?
             let (sig_state, cleanups) = sn_layer_steps_ix(d, deps, sig_params, steps, mut types, mut ix, mut values, mut wants)?
-            blood.SigNode.Layer { services: out, self_ty, params: sig_params, needs, ambient_caps, routes, state: sig_state, fails: blood.check.sn_fails(d, deps, fails)?, cleanups }
+            let raw_comp = sn_component_attr(d, component)?
+            let sig_comp = blood.check.check_component_layer(deps, out, sig_params, raw_comp)?
+            blood.SigNode.Layer { services: out, self_ty, params: sig_params, needs, ambient_caps, routes, state: sig_state, fails: blood.check.sn_fails(d, deps, fails)?, cleanups, component: sig_comp }
         }
         blood.DefKind.Trait { origin, type_params, ops, attr_owner, defaults, .. } => {
             if attr_owner is Option.Some(ao) && ao.id < d.refs.len() && d.refs[ao.id] is blood.DefRef.External { slot } && slot.to_u64() < deps.slot.len() {

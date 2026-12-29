@@ -202,7 +202,7 @@ priv fn emit_build_nom_closure(nom_dig: Map<blood.link.LayoutId, blood.Hash>, no
 /// One non-runtime callee's `b2.shard.callee.v3` digest beside the nominals its ABI and failure
 /// set name, reusing caller scratch `cb` and the compile-time BLAKE3 context CV. v3 packs
 /// `CalleeAbi.fork_role` alongside the proved effect summary in the frozen callee entry.
-priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<blood.link.UnitId, str>, mut cb: Vec<u8>) -> (blood.Hash, Vec<blood.link.LayoutId>) {
+priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<blood.link.UnitId, str>, may_suspend: bool, mut cb: Vec<u8>) -> (blood.Hash, Vec<blood.link.LayoutId>) {
     let ns: Vec<blood.link.LayoutId> = match ce.failure {
         Option.None => ce.abi.defs.clone()
         Option.Some(fs) => {
@@ -217,6 +217,7 @@ priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<bloo
     cb.clear()
     bind.Pack.pack(ce, mut cb.items)
     if label_by_id.get_view(ce.id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut cb.items) }
+    if may_suspend { cb.push(1u8) }
     (emit_digest_cv(EMIT_CALLEE_DEP_CV, cb.view_of()), ns)
 }
 
@@ -259,7 +260,10 @@ priv fn emit_callee_dep_range(table: EmitFrozenTable, label_by_id: Map<blood.lin
     let hi = span.end.to_u64()
     let out: Vec<(blood.Hash, Vec<blood.link.LayoutId>)> = Vec.with_capacity(if hi > lo { hi - lo } else { 0u64 })
     let cb: Vec<u8> = if hi > lo { Vec.with_capacity_u8(256u64) } else { [] }
-    for pos in lo..hi { out.push(emit_callee_dep_digest_into(table.callees[cands[pos]], label_by_id, mut cb)) }
+    for pos in lo..hi {
+        let ce = table.callees[cands[pos]]
+        out.push(emit_callee_dep_digest_into(ce, label_by_id, table.may_suspend_ids.contains(ce.id), mut cb))
+    }
     out
 }
 

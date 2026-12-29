@@ -1,0 +1,1269 @@
+/// Generated WIT world bindings for `wasi:pal/http-imports@0.3.0`.
+namespace std.wasi_p3_http;
+
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Other { value: str },
+}
+
+pub enum Scheme {
+    HTTP,
+    HTTPS,
+    Other { value: str },
+}
+
+pub struct DNSErrorPayload {
+    pub rcode: Option<str>,
+    pub info_code: Option<u16>,
+}
+
+pub struct TLSAlertReceivedPayload {
+    pub alert_id: Option<u8>,
+    pub alert_message: Option<str>,
+}
+
+pub struct FieldSizePayload {
+    pub field_name: Option<str>,
+    pub field_size: Option<u32>,
+}
+
+pub enum ErrorCode {
+    DNSTimeout,
+    DNSError { value: DNSErrorPayload },
+    DestinationNotFound,
+    DestinationUnavailable,
+    DestinationIPProhibited,
+    DestinationIPUnroutable,
+    ConnectionRefused,
+    ConnectionTerminated,
+    ConnectionTimeout,
+    ConnectionReadTimeout,
+    ConnectionWriteTimeout,
+    ConnectionLimitReached,
+    TLSProtocolError,
+    TLSCertificateError,
+    TLSAlertReceived { value: TLSAlertReceivedPayload },
+    HTTPRequestDenied,
+    HTTPRequestLengthRequired,
+    HTTPRequestBodySize { value: Option<u64> },
+    HTTPRequestMethodInvalid,
+    HTTPRequestURIInvalid,
+    HTTPRequestURITooLong,
+    HTTPRequestHeaderSectionSize { value: Option<u32> },
+    HTTPRequestHeaderSize { value: Option<FieldSizePayload> },
+    HTTPRequestTrailerSectionSize { value: Option<u32> },
+    HTTPRequestTrailerSize { value: FieldSizePayload },
+    HTTPResponseIncomplete,
+    HTTPResponseHeaderSectionSize { value: Option<u32> },
+    HTTPResponseHeaderSize { value: FieldSizePayload },
+    HTTPResponseBodySize { value: Option<u64> },
+    HTTPResponseTrailerSectionSize { value: Option<u32> },
+    HTTPResponseTrailerSize { value: FieldSizePayload },
+    HTTPResponseTransferCoding { value: Option<str> },
+    HTTPResponseContentCoding { value: Option<str> },
+    HTTPResponseTimeout,
+    HTTPUpgradeFailed,
+    HTTPProtocolError,
+    LoopDetected,
+    ConfigurationError,
+    InternalError { value: Option<str> },
+}
+
+pub enum HeaderError {
+    InvalidSyntax,
+    Forbidden,
+    Immutable,
+    SizeExceeded,
+    Other { value: Option<str> },
+}
+
+pub enum RequestOptionsError {
+    NotSupported,
+    Immutable,
+    Other { value: Option<str> },
+}
+
+pub linear struct Fields {
+    priv handle: u32,
+}
+
+pub fn Fields.raw_handle(r: Fields) -> u32 { r.handle }
+pub fn Fields.from_raw_handle(handle: u32) -> Fields { Fields { handle } }
+pub fn Fields.into_raw_handle(move r: Fields) -> u32 {
+    let Fields { handle } = move r
+    handle
+}
+pub fn Fields.close(move r: Fields) {
+    let Fields { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.drop_fields(handle) }
+    }
+}
+
+pub linear struct Request {
+    priv handle: u32,
+}
+
+pub fn Request.raw_handle(r: Request) -> u32 { r.handle }
+pub fn Request.from_raw_handle(handle: u32) -> Request { Request { handle } }
+pub fn Request.into_raw_handle(move r: Request) -> u32 {
+    let Request { handle } = move r
+    handle
+}
+pub fn Request.close(move r: Request) {
+    let Request { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.drop_request(handle) }
+    }
+}
+
+pub linear struct RequestOptions {
+    priv handle: u32,
+}
+
+pub fn RequestOptions.raw_handle(r: RequestOptions) -> u32 { r.handle }
+pub fn RequestOptions.from_raw_handle(handle: u32) -> RequestOptions { RequestOptions { handle } }
+pub fn RequestOptions.into_raw_handle(move r: RequestOptions) -> u32 {
+    let RequestOptions { handle } = move r
+    handle
+}
+pub fn RequestOptions.close(move r: RequestOptions) {
+    let RequestOptions { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.drop_request_options(handle) }
+    }
+}
+
+pub linear struct Response {
+    priv handle: u32,
+}
+
+pub fn Response.raw_handle(r: Response) -> u32 { r.handle }
+pub fn Response.from_raw_handle(handle: u32) -> Response { Response { handle } }
+pub fn Response.into_raw_handle(move r: Response) -> u32 {
+    let Response { handle } = move r
+    handle
+}
+pub fn Response.close(move r: Response) {
+    let Response { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.drop_response(handle) }
+    }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiHttpTypes030 {
+    @wasm_import("wasi:http/types@0.3.0", "[constructor]fields")
+    fn fields_new() -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[static]fields.from-list")
+    fn fields_from_list(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.get")
+    fn fields_get(p0: i32, p1: i32, p2: i32, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.has")
+    fn fields_has(p0: i32, p1: i32, p2: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.set")
+    fn fields_set(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.delete")
+    fn fields_delete(p0: i32, p1: i32, p2: i32, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.get-and-delete")
+    fn fields_get_and_delete(p0: i32, p1: i32, p2: i32, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.append")
+    fn fields_append(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.copy-all")
+    fn fields_copy_all(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]fields.clone")
+    fn fields_clone(p0: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[static]request.new")
+    fn request_new(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-method")
+    fn request_get_method(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.set-method")
+    fn request_set_method(p0: i32, p1: i32, p2: i32, p3: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-path-with-query")
+    fn request_get_path_with_query(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.set-path-with-query")
+    fn request_set_path_with_query(p0: i32, p1: i32, p2: i32, p3: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-scheme")
+    fn request_get_scheme(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.set-scheme")
+    fn request_set_scheme(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-authority")
+    fn request_get_authority(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.set-authority")
+    fn request_set_authority(p0: i32, p1: i32, p2: i32, p3: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-options")
+    fn request_get_options(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request.get-headers")
+    fn request_get_headers(p0: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[static]request.consume-body")
+    fn request_consume_body(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[constructor]request-options")
+    fn request_options_new() -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.get-connect-timeout")
+    fn request_options_get_connect_timeout(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.set-connect-timeout")
+    fn request_options_set_connect_timeout(p0: i32, p1: i32, p2: i64, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.get-first-byte-timeout")
+    fn request_options_get_first_byte_timeout(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.set-first-byte-timeout")
+    fn request_options_set_first_byte_timeout(p0: i32, p1: i32, p2: i64, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.get-between-bytes-timeout")
+    fn request_options_get_between_bytes_timeout(p0: i32, p1: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.set-between-bytes-timeout")
+    fn request_options_set_between_bytes_timeout(p0: i32, p1: i32, p2: i64, p3: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]request-options.clone")
+    fn request_options_clone(p0: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[static]response.new")
+    fn response_new(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[method]response.get-status-code")
+    fn response_get_status_code(p0: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]response.set-status-code")
+    fn response_set_status_code(p0: i32, p1: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[method]response.get-headers")
+    fn response_get_headers(p0: i32) -> i32;
+    @wasm_import("wasi:http/types@0.3.0", "[static]response.consume-body")
+    fn response_consume_body(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:http/types@0.3.0", "[resource-drop]fields")
+    fn drop_fields(handle: u32);
+    @wasm_import("wasi:http/types@0.3.0", "[resource-drop]request")
+    fn drop_request(handle: u32);
+    @wasm_import("wasi:http/types@0.3.0", "[resource-drop]request-options")
+    fn drop_request_options(handle: u32);
+    @wasm_import("wasi:http/types@0.3.0", "[resource-drop]response")
+    fn drop_response(handle: u32);
+}
+
+pub fn Fields.new() -> Fields {
+    let __raw_ret_3 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_new() }
+    let __lf_4 = Fields.from_raw_handle((__raw_ret_3).to_u32())
+    move __lf_4
+}
+
+pub fn Fields.from_list(entries: Vec<(str, Vec<u8>)>) -> Result<Fields, HeaderError> {
+    let __cleanup_5: Vec<(u32, u32)> = []
+    let __cnt_10 = entries.len()
+    let __lblk_7 = std.wasm.cabi.Block.alloc_zeroed(__cnt_10 * 16u64, 4u64)
+    let __esl_12 = __lblk_7.slice()
+    for __i_11 in 0..__cnt_10 {
+        let (__te_13, __te_14) = entries[__i_11]
+        let __sblk_15 = std.wasm.cabi.lower_str(__te_13)
+        let (__sp_16, __sl_17) = __sblk_15.into_raw32()
+        __cleanup_5.push((__sp_16, __sl_17))
+        let _ = (try __esl_12.write_u32((__i_11 * 16u64) + 0u64, __sp_16)).ok()
+        let _ = (try __esl_12.write_u32(((__i_11 * 16u64) + 0u64) + 4u64, __sl_17)).ok()
+        let __lblk_18 = std.wasm.cabi.lower_bytes(__te_14[..])
+        let (__lp_19, __ll_20) = __lblk_18.into_raw32()
+        __cleanup_5.push((__lp_19, __ll_20))
+        let _ = (try __esl_12.write_u32((__i_11 * 16u64) + 8u64, __lp_19)).ok()
+        let _ = (try __esl_12.write_u32(((__i_11 * 16u64) + 8u64) + 4u64, __ll_20)).ok()
+    }
+    let (__lp_8, __ll_9) = __lblk_7.into_raw32()
+    __cleanup_5.push((__lp_8, __ll_9))
+    let __ret_21 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_21.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_from_list(__lp_8.to_i32(), __cnt_10.to_u32().to_i32(), __ret_21.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_5 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_22 = __ret_21.slice()
+    let __disc_24 = ((try __rsl_22.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_23: Result<Fields, HeaderError> = if __disc_24 == 0u32 {
+        let __ld_25 = Fields.from_raw_handle((try __rsl_22.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_25)
+    } else {
+        let __ld_26 = __cabi_load_t6(__rsl_22, (0u64) + 4u64)
+        Result.Err(__ld_26)
+    }
+    move __ld_23
+}
+
+pub fn Fields.get(self_res: Fields, name: str) -> Vec<Vec<u8>> {
+    let __cleanup_33: Vec<(u32, u32)> = []
+    let __sblk_35 = std.wasm.cabi.lower_str(name)
+    let (__sp_36, __sl_37) = __sblk_35.into_raw32()
+    __cleanup_33.push((__sp_36, __sl_37))
+    let __ret_38 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_38.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_get((Fields.raw_handle(self_res)).to_i32(), __sp_36.to_i32(), __sl_37.to_i32(), __ret_38.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_33 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_39 = __ret_38.slice()
+    let __lp_41 = (try __rsl_39.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_42 = (try __rsl_39.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_40: Vec<Vec<u8>> = Vec.with_capacity(__ll_42.to_u64())
+    let __esl_43 = std.wasm.cabi.Slice.from_raw32(__lp_41, __ll_42 * 8u32)
+    for __i_44 in 0..__ll_42.to_u64() {
+        let __lp_46 = (try __esl_43.read_u32_le(__i_44 * 8u64)).ok() ?? 0u32
+        let __ll_47 = (try __esl_43.read_u32_le((__i_44 * 8u64) + 4u64)).ok() ?? 0u32
+        let __ld_45 = std.wasm.cabi.lift_bytes(__lp_46, __ll_47)
+        std.wasm.cabi.free_raw32(__lp_46, __ll_47)
+        __ld_40.push(__ld_45)
+    }
+    std.wasm.cabi.free_raw32(__lp_41, __ll_42 * 8u32)
+    __ld_40
+}
+
+pub fn Fields.has(self_res: Fields, name: str) -> bool {
+    let __cleanup_48: Vec<(u32, u32)> = []
+    let __sblk_50 = std.wasm.cabi.lower_str(name)
+    let (__sp_51, __sl_52) = __sblk_50.into_raw32()
+    __cleanup_48.push((__sp_51, __sl_52))
+    let __raw_ret_54 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_has((Fields.raw_handle(self_res)).to_i32(), __sp_51.to_i32(), __sl_52.to_i32()) }
+    for (cp, cl) in __cleanup_48 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __lf_55 = (__raw_ret_54) != 0i32
+    __lf_55
+}
+
+pub fn Fields.set(self_res: Fields, name: str, value: Vec<Vec<u8>>) -> Result<(), HeaderError> {
+    let __cleanup_56: Vec<(u32, u32)> = []
+    let __sblk_58 = std.wasm.cabi.lower_str(name)
+    let (__sp_59, __sl_60) = __sblk_58.into_raw32()
+    __cleanup_56.push((__sp_59, __sl_60))
+    let __cnt_64 = value.len()
+    let __lblk_61 = std.wasm.cabi.Block.alloc_zeroed(__cnt_64 * 8u64, 4u64)
+    let __esl_66 = __lblk_61.slice()
+    for __i_65 in 0..__cnt_64 {
+        let __lblk_67 = std.wasm.cabi.lower_bytes(value[__i_65][..])
+        let (__lp_68, __ll_69) = __lblk_67.into_raw32()
+        __cleanup_56.push((__lp_68, __ll_69))
+        let _ = (try __esl_66.write_u32(__i_65 * 8u64, __lp_68)).ok()
+        let _ = (try __esl_66.write_u32((__i_65 * 8u64) + 4u64, __ll_69)).ok()
+    }
+    let (__lp_62, __ll_63) = __lblk_61.into_raw32()
+    __cleanup_56.push((__lp_62, __ll_63))
+    let __ret_70 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_70.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_set((Fields.raw_handle(self_res)).to_i32(), __sp_59.to_i32(), __sl_60.to_i32(), __lp_62.to_i32(), __cnt_64.to_u32().to_i32(), __ret_70.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_56 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_71 = __ret_70.slice()
+    let __disc_73 = ((try __rsl_71.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_72: Result<(), HeaderError> = if __disc_73 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_74 = __cabi_load_t6(__rsl_71, (0u64) + 4u64)
+        Result.Err(__ld_74)
+    }
+    __ld_72
+}
+
+pub fn Fields.delete(self_res: Fields, name: str) -> Result<(), HeaderError> {
+    let __cleanup_75: Vec<(u32, u32)> = []
+    let __sblk_77 = std.wasm.cabi.lower_str(name)
+    let (__sp_78, __sl_79) = __sblk_77.into_raw32()
+    __cleanup_75.push((__sp_78, __sl_79))
+    let __ret_80 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_80.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_delete((Fields.raw_handle(self_res)).to_i32(), __sp_78.to_i32(), __sl_79.to_i32(), __ret_80.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_75 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_81 = __ret_80.slice()
+    let __disc_83 = ((try __rsl_81.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_82: Result<(), HeaderError> = if __disc_83 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_84 = __cabi_load_t6(__rsl_81, (0u64) + 4u64)
+        Result.Err(__ld_84)
+    }
+    __ld_82
+}
+
+pub fn Fields.get_and_delete(self_res: Fields, name: str) -> Result<Vec<Vec<u8>>, HeaderError> {
+    let __cleanup_85: Vec<(u32, u32)> = []
+    let __sblk_87 = std.wasm.cabi.lower_str(name)
+    let (__sp_88, __sl_89) = __sblk_87.into_raw32()
+    __cleanup_85.push((__sp_88, __sl_89))
+    let __ret_90 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_90.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_get_and_delete((Fields.raw_handle(self_res)).to_i32(), __sp_88.to_i32(), __sl_89.to_i32(), __ret_90.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_85 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_91 = __ret_90.slice()
+    let __disc_93 = ((try __rsl_91.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_92: Result<Vec<Vec<u8>>, HeaderError> = if __disc_93 == 0u32 {
+        let __lp_95 = (try __rsl_91.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __ll_96 = (try __rsl_91.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_94: Vec<Vec<u8>> = Vec.with_capacity(__ll_96.to_u64())
+        let __esl_97 = std.wasm.cabi.Slice.from_raw32(__lp_95, __ll_96 * 8u32)
+        for __i_98 in 0..__ll_96.to_u64() {
+            let __lp_100 = (try __esl_97.read_u32_le(__i_98 * 8u64)).ok() ?? 0u32
+            let __ll_101 = (try __esl_97.read_u32_le((__i_98 * 8u64) + 4u64)).ok() ?? 0u32
+            let __ld_99 = std.wasm.cabi.lift_bytes(__lp_100, __ll_101)
+            std.wasm.cabi.free_raw32(__lp_100, __ll_101)
+            __ld_94.push(__ld_99)
+        }
+        std.wasm.cabi.free_raw32(__lp_95, __ll_96 * 8u32)
+        Result.Ok(__ld_94)
+    } else {
+        let __ld_102 = __cabi_load_t6(__rsl_91, (0u64) + 4u64)
+        Result.Err(__ld_102)
+    }
+    __ld_92
+}
+
+pub fn Fields.append(self_res: Fields, name: str, value: Vec<u8>) -> Result<(), HeaderError> {
+    let __cleanup_103: Vec<(u32, u32)> = []
+    let __sblk_105 = std.wasm.cabi.lower_str(name)
+    let (__sp_106, __sl_107) = __sblk_105.into_raw32()
+    __cleanup_103.push((__sp_106, __sl_107))
+    let __lblk_108 = std.wasm.cabi.lower_bytes(value[..])
+    let (__lp_109, __ll_110) = __lblk_108.into_raw32()
+    __cleanup_103.push((__lp_109, __ll_110))
+    let __ret_111 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_111.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_append((Fields.raw_handle(self_res)).to_i32(), __sp_106.to_i32(), __sl_107.to_i32(), __lp_109.to_i32(), __ll_110.to_i32(), __ret_111.ptr32().to_i32()) }
+    for (cp, cl) in __cleanup_103 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_112 = __ret_111.slice()
+    let __disc_114 = ((try __rsl_112.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_113: Result<(), HeaderError> = if __disc_114 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_115 = __cabi_load_t6(__rsl_112, (0u64) + 4u64)
+        Result.Err(__ld_115)
+    }
+    __ld_113
+}
+
+pub fn Fields.copy_all(self_res: Fields) -> Vec<(str, Vec<u8>)> {
+    let __ret_118 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_118.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_copy_all((Fields.raw_handle(self_res)).to_i32(), __ret_118.ptr32().to_i32()) }
+    let __rsl_119 = __ret_118.slice()
+    let __lp_121 = (try __rsl_119.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_122 = (try __rsl_119.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_120: Vec<(str, Vec<u8>)> = Vec.with_capacity(__ll_122.to_u64())
+    let __esl_123 = std.wasm.cabi.Slice.from_raw32(__lp_121, __ll_122 * 16u32)
+    for __i_124 in 0..__ll_122.to_u64() {
+        let __sp_127 = (try __esl_123.read_u32_le((__i_124 * 16u64) + 0u64)).ok() ?? 0u32
+        let __sl_128 = (try __esl_123.read_u32_le(((__i_124 * 16u64) + 0u64) + 4u64)).ok() ?? 0u32
+        let __ld_126 = (try std.wasm.cabi.lift_str(__sp_127, __sl_128)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_127, __sl_128)
+        let __lp_130 = (try __esl_123.read_u32_le((__i_124 * 16u64) + 8u64)).ok() ?? 0u32
+        let __ll_131 = (try __esl_123.read_u32_le(((__i_124 * 16u64) + 8u64) + 4u64)).ok() ?? 0u32
+        let __ld_129 = std.wasm.cabi.lift_bytes(__lp_130, __ll_131)
+        std.wasm.cabi.free_raw32(__lp_130, __ll_131)
+        let __ld_125 = (__ld_126, __ld_129)
+        __ld_120.push(__ld_125)
+    }
+    std.wasm.cabi.free_raw32(__lp_121, __ll_122 * 16u32)
+    __ld_120
+}
+
+pub fn Fields.duplicate(self_res: Fields) -> Fields {
+    let __raw_ret_135 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.fields_clone((Fields.raw_handle(self_res)).to_i32()) }
+    let __lf_136 = Fields.from_raw_handle((__raw_ret_135).to_u32())
+    move __lf_136
+}
+
+pub fn Request.new(move headers: Fields, move contents: Option<std.wasm.p3.ByteStreamReader>, move trailers: std.wasm.p3.FutureReader<Result<Option<Fields>, ErrorCode>>, move options: Option<RequestOptions>) -> (Request, std.wasm.p3.FutureReader<Result<(), ErrorCode>>) {
+    let __os_139: i32 = 0i32
+    let __os_140: i32 = 0i32
+    match move contents {
+        Option.None => { __os_139 = 0i32 }
+        Option.Some(__ov_141) => {
+            __os_139 = 1i32
+            __os_140 = ((__ov_141).into_drop_handle()).to_i32()
+        }
+    }
+    let __os_142: i32 = 0i32
+    let __os_143: i32 = 0i32
+    match move options {
+        Option.None => { __os_142 = 0i32 }
+        Option.Some(__ov_144) => {
+            __os_142 = 1i32
+            __os_143 = (RequestOptions.into_raw_handle(move __ov_144)).to_i32()
+        }
+    }
+    let __ret_145 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_145.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_new((Fields.into_raw_handle(move headers)).to_i32(), __os_139, __os_140, ((trailers).into_drop_handle()).to_i32(), __os_142, __os_143, __ret_145.ptr32().to_i32()) }
+    let __rsl_146 = __ret_145.slice()
+    let __ld_148 = Request.from_raw_handle((try __rsl_146.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_149 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((try __rsl_146.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_147 = (move __ld_148, move __ld_149)
+    move __ld_147
+}
+
+pub fn Request.get_method(self_res: Request) -> Method {
+    let __ret_152 = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer __ret_152.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_method((Request.raw_handle(self_res)).to_i32(), __ret_152.ptr32().to_i32()) }
+    let __rsl_153 = __ret_152.slice()
+    let __ld_154 = __cabi_load_t0(__rsl_153, 0u64)
+    __ld_154
+}
+
+pub fn Request.set_method(self_res: Request, method: Method) -> Result<(), ()> {
+    let __cleanup_159: Vec<(u32, u32)> = []
+    let __vs_161: i32 = 0i32
+    let __vs_162: i32 = 0i32
+    let __vs_163: i32 = 0i32
+    match method {
+        Method.Get => { __vs_161 = 0i32 }
+        Method.Head => { __vs_161 = 1i32 }
+        Method.Post => { __vs_161 = 2i32 }
+        Method.Put => { __vs_161 = 3i32 }
+        Method.Delete => { __vs_161 = 4i32 }
+        Method.Connect => { __vs_161 = 5i32 }
+        Method.Options => { __vs_161 = 6i32 }
+        Method.Trace => { __vs_161 = 7i32 }
+        Method.Patch => { __vs_161 = 8i32 }
+        Method.Other { value: __vp_164 } => {
+            __vs_161 = 9i32
+            let __sblk_165 = std.wasm.cabi.lower_str(__vp_164)
+            let (__sp_166, __sl_167) = __sblk_165.into_raw32()
+            __cleanup_159.push((__sp_166, __sl_167))
+            __vs_162 = __sp_166.to_i32()
+            __vs_163 = __sl_167.to_i32()
+        }
+    }
+    let __raw_ret_169 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_set_method((Request.raw_handle(self_res)).to_i32(), __vs_161, __vs_162, __vs_163) }
+    for (cp, cl) in __cleanup_159 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __lf_170: Result<(), ()> = if (__raw_ret_169) == 0i32 {
+        Result.Ok(())
+    } else {
+        Result.Err(())
+    }
+    __lf_170
+}
+
+pub fn Request.get_path_with_query(self_res: Request) -> Option<str> {
+    let __ret_173 = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer __ret_173.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_path_with_query((Request.raw_handle(self_res)).to_i32(), __ret_173.ptr32().to_i32()) }
+    let __rsl_174 = __ret_173.slice()
+    let __disc_176 = ((try __rsl_174.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_175: Option<str> = if __disc_176 == 0u32 {
+        Option.None
+    } else {
+        let __sp_178 = (try __rsl_174.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __sl_179 = (try __rsl_174.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_177 = (try std.wasm.cabi.lift_str(__sp_178, __sl_179)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_178, __sl_179)
+        Option.Some(__ld_177)
+    }
+    __ld_175
+}
+
+pub fn Request.set_path_with_query(self_res: Request, path_with_query: Option<str>) -> Result<(), ()> {
+    let __cleanup_180: Vec<(u32, u32)> = []
+    let __os_182: i32 = 0i32
+    let __os_183: i32 = 0i32
+    let __os_184: i32 = 0i32
+    match path_with_query {
+        Option.None => { __os_182 = 0i32 }
+        Option.Some(__ov_185) => {
+            __os_182 = 1i32
+            let __sblk_186 = std.wasm.cabi.lower_str(__ov_185)
+            let (__sp_187, __sl_188) = __sblk_186.into_raw32()
+            __cleanup_180.push((__sp_187, __sl_188))
+            __os_183 = __sp_187.to_i32()
+            __os_184 = __sl_188.to_i32()
+        }
+    }
+    let __raw_ret_190 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_set_path_with_query((Request.raw_handle(self_res)).to_i32(), __os_182, __os_183, __os_184) }
+    for (cp, cl) in __cleanup_180 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __lf_191: Result<(), ()> = if (__raw_ret_190) == 0i32 {
+        Result.Ok(())
+    } else {
+        Result.Err(())
+    }
+    __lf_191
+}
+
+pub fn Request.get_scheme(self_res: Request) -> Option<Scheme> {
+    let __ret_194 = std.wasm.cabi.Block.alloc_zeroed(16u64, 4u64)
+    defer __ret_194.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_scheme((Request.raw_handle(self_res)).to_i32(), __ret_194.ptr32().to_i32()) }
+    let __rsl_195 = __ret_194.slice()
+    let __disc_197 = ((try __rsl_195.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_196: Option<Scheme> = if __disc_197 == 0u32 {
+        Option.None
+    } else {
+        let __ld_198 = __cabi_load_t1(__rsl_195, (0u64) + 4u64)
+        Option.Some(__ld_198)
+    }
+    __ld_196
+}
+
+pub fn Request.set_scheme(self_res: Request, scheme: Option<Scheme>) -> Result<(), ()> {
+    let __cleanup_203: Vec<(u32, u32)> = []
+    let __os_205: i32 = 0i32
+    let __os_206: i32 = 0i32
+    let __os_207: i32 = 0i32
+    let __os_208: i32 = 0i32
+    match scheme {
+        Option.None => { __os_205 = 0i32 }
+        Option.Some(__ov_209) => {
+            __os_205 = 1i32
+            let __vs_210: i32 = 0i32
+            let __vs_211: i32 = 0i32
+            let __vs_212: i32 = 0i32
+            match __ov_209 {
+                Scheme.HTTP => { __vs_210 = 0i32 }
+                Scheme.HTTPS => { __vs_210 = 1i32 }
+                Scheme.Other { value: __vp_213 } => {
+                    __vs_210 = 2i32
+                    let __sblk_214 = std.wasm.cabi.lower_str(__vp_213)
+                    let (__sp_215, __sl_216) = __sblk_214.into_raw32()
+                    __cleanup_203.push((__sp_215, __sl_216))
+                    __vs_211 = __sp_215.to_i32()
+                    __vs_212 = __sl_216.to_i32()
+                }
+            }
+            __os_206 = __vs_210
+            __os_207 = __vs_211
+            __os_208 = __vs_212
+        }
+    }
+    let __raw_ret_218 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_set_scheme((Request.raw_handle(self_res)).to_i32(), __os_205, __os_206, __os_207, __os_208) }
+    for (cp, cl) in __cleanup_203 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __lf_219: Result<(), ()> = if (__raw_ret_218) == 0i32 {
+        Result.Ok(())
+    } else {
+        Result.Err(())
+    }
+    __lf_219
+}
+
+pub fn Request.get_authority(self_res: Request) -> Option<str> {
+    let __ret_222 = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer __ret_222.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_authority((Request.raw_handle(self_res)).to_i32(), __ret_222.ptr32().to_i32()) }
+    let __rsl_223 = __ret_222.slice()
+    let __disc_225 = ((try __rsl_223.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_224: Option<str> = if __disc_225 == 0u32 {
+        Option.None
+    } else {
+        let __sp_227 = (try __rsl_223.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __sl_228 = (try __rsl_223.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_226 = (try std.wasm.cabi.lift_str(__sp_227, __sl_228)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_227, __sl_228)
+        Option.Some(__ld_226)
+    }
+    __ld_224
+}
+
+pub fn Request.set_authority(self_res: Request, authority: Option<str>) -> Result<(), ()> {
+    let __cleanup_229: Vec<(u32, u32)> = []
+    let __os_231: i32 = 0i32
+    let __os_232: i32 = 0i32
+    let __os_233: i32 = 0i32
+    match authority {
+        Option.None => { __os_231 = 0i32 }
+        Option.Some(__ov_234) => {
+            __os_231 = 1i32
+            let __sblk_235 = std.wasm.cabi.lower_str(__ov_234)
+            let (__sp_236, __sl_237) = __sblk_235.into_raw32()
+            __cleanup_229.push((__sp_236, __sl_237))
+            __os_232 = __sp_236.to_i32()
+            __os_233 = __sl_237.to_i32()
+        }
+    }
+    let __raw_ret_239 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_set_authority((Request.raw_handle(self_res)).to_i32(), __os_231, __os_232, __os_233) }
+    for (cp, cl) in __cleanup_229 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __lf_240: Result<(), ()> = if (__raw_ret_239) == 0i32 {
+        Result.Ok(())
+    } else {
+        Result.Err(())
+    }
+    __lf_240
+}
+
+pub fn Request.get_options(self_res: Request) -> Option<RequestOptions> {
+    let __ret_243 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_243.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_options((Request.raw_handle(self_res)).to_i32(), __ret_243.ptr32().to_i32()) }
+    let __rsl_244 = __ret_243.slice()
+    let __disc_246 = ((try __rsl_244.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_245: Option<RequestOptions> = if __disc_246 == 0u32 {
+        Option.None
+    } else {
+        let __ld_247 = RequestOptions.from_raw_handle((try __rsl_244.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Option.Some(move __ld_247)
+    }
+    move __ld_245
+}
+
+pub fn Request.get_headers(self_res: Request) -> Fields {
+    let __raw_ret_251 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_get_headers((Request.raw_handle(self_res)).to_i32()) }
+    let __lf_252 = Fields.from_raw_handle((__raw_ret_251).to_u32())
+    move __lf_252
+}
+
+pub fn Request.consume_body(move this: Request, move res: std.wasm.p3.FutureReader<Result<(), ErrorCode>>) -> (std.wasm.p3.ByteStreamReader, std.wasm.p3.FutureReader<Result<Option<Fields>, ErrorCode>>) {
+    let __ret_255 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_255.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_consume_body((Request.into_raw_handle(move this)).to_i32(), ((res).into_drop_handle()).to_i32(), __ret_255.ptr32().to_i32()) }
+    let __rsl_256 = __ret_255.slice()
+    let __ld_258 = std.wasm.p3.ByteStreamReader.wrap((try __rsl_256.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_259 = std.wasm.p3.FutureReader.wrap<Result<Option<Fields>, ErrorCode>>((try __rsl_256.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_257 = (move __ld_258, move __ld_259)
+    move __ld_257
+}
+
+pub fn RequestOptions.new() -> RequestOptions {
+    let __raw_ret_263 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_new() }
+    let __lf_264 = RequestOptions.from_raw_handle((__raw_ret_263).to_u32())
+    move __lf_264
+}
+
+pub fn RequestOptions.get_connect_timeout(self_res: RequestOptions) -> Option<u64> {
+    let __ret_267 = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
+    defer __ret_267.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_get_connect_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __ret_267.ptr32().to_i32()) }
+    let __rsl_268 = __ret_267.slice()
+    let __disc_270 = ((try __rsl_268.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_269: Option<u64> = if __disc_270 == 0u32 {
+        Option.None
+    } else {
+        let __ld_271 = (try __rsl_268.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Option.Some(__ld_271)
+    }
+    __ld_269
+}
+
+pub fn RequestOptions.set_connect_timeout(self_res: RequestOptions, duration: Option<u64>) -> Result<(), RequestOptionsError> {
+    let __os_274: i32 = 0i32
+    let __os_275: i64 = 0i64
+    match duration {
+        Option.None => { __os_274 = 0i32 }
+        Option.Some(__ov_276) => {
+            __os_274 = 1i32
+            __os_275 = (__ov_276).to_i64()
+        }
+    }
+    let __ret_277 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_277.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_set_connect_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __os_274, __os_275, __ret_277.ptr32().to_i32()) }
+    let __rsl_278 = __ret_277.slice()
+    let __disc_280 = ((try __rsl_278.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_279: Result<(), RequestOptionsError> = if __disc_280 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_281 = __cabi_load_t7(__rsl_278, (0u64) + 4u64)
+        Result.Err(__ld_281)
+    }
+    __ld_279
+}
+
+pub fn RequestOptions.get_first_byte_timeout(self_res: RequestOptions) -> Option<u64> {
+    let __ret_290 = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
+    defer __ret_290.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_get_first_byte_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __ret_290.ptr32().to_i32()) }
+    let __rsl_291 = __ret_290.slice()
+    let __disc_293 = ((try __rsl_291.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_292: Option<u64> = if __disc_293 == 0u32 {
+        Option.None
+    } else {
+        let __ld_294 = (try __rsl_291.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Option.Some(__ld_294)
+    }
+    __ld_292
+}
+
+pub fn RequestOptions.set_first_byte_timeout(self_res: RequestOptions, duration: Option<u64>) -> Result<(), RequestOptionsError> {
+    let __os_297: i32 = 0i32
+    let __os_298: i64 = 0i64
+    match duration {
+        Option.None => { __os_297 = 0i32 }
+        Option.Some(__ov_299) => {
+            __os_297 = 1i32
+            __os_298 = (__ov_299).to_i64()
+        }
+    }
+    let __ret_300 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_300.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_set_first_byte_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __os_297, __os_298, __ret_300.ptr32().to_i32()) }
+    let __rsl_301 = __ret_300.slice()
+    let __disc_303 = ((try __rsl_301.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_302: Result<(), RequestOptionsError> = if __disc_303 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_304 = __cabi_load_t7(__rsl_301, (0u64) + 4u64)
+        Result.Err(__ld_304)
+    }
+    __ld_302
+}
+
+pub fn RequestOptions.get_between_bytes_timeout(self_res: RequestOptions) -> Option<u64> {
+    let __ret_307 = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
+    defer __ret_307.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_get_between_bytes_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __ret_307.ptr32().to_i32()) }
+    let __rsl_308 = __ret_307.slice()
+    let __disc_310 = ((try __rsl_308.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_309: Option<u64> = if __disc_310 == 0u32 {
+        Option.None
+    } else {
+        let __ld_311 = (try __rsl_308.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Option.Some(__ld_311)
+    }
+    __ld_309
+}
+
+pub fn RequestOptions.set_between_bytes_timeout(self_res: RequestOptions, duration: Option<u64>) -> Result<(), RequestOptionsError> {
+    let __os_314: i32 = 0i32
+    let __os_315: i64 = 0i64
+    match duration {
+        Option.None => { __os_314 = 0i32 }
+        Option.Some(__ov_316) => {
+            __os_314 = 1i32
+            __os_315 = (__ov_316).to_i64()
+        }
+    }
+    let __ret_317 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_317.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_set_between_bytes_timeout((RequestOptions.raw_handle(self_res)).to_i32(), __os_314, __os_315, __ret_317.ptr32().to_i32()) }
+    let __rsl_318 = __ret_317.slice()
+    let __disc_320 = ((try __rsl_318.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_319: Result<(), RequestOptionsError> = if __disc_320 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_321 = __cabi_load_t7(__rsl_318, (0u64) + 4u64)
+        Result.Err(__ld_321)
+    }
+    __ld_319
+}
+
+pub fn RequestOptions.duplicate(self_res: RequestOptions) -> RequestOptions {
+    let __raw_ret_325 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.request_options_clone((RequestOptions.raw_handle(self_res)).to_i32()) }
+    let __lf_326 = RequestOptions.from_raw_handle((__raw_ret_325).to_u32())
+    move __lf_326
+}
+
+pub fn Response.new(move headers: Fields, move contents: Option<std.wasm.p3.ByteStreamReader>, move trailers: std.wasm.p3.FutureReader<Result<Option<Fields>, ErrorCode>>) -> (Response, std.wasm.p3.FutureReader<Result<(), ErrorCode>>) {
+    let __os_329: i32 = 0i32
+    let __os_330: i32 = 0i32
+    match move contents {
+        Option.None => { __os_329 = 0i32 }
+        Option.Some(__ov_331) => {
+            __os_329 = 1i32
+            __os_330 = ((__ov_331).into_drop_handle()).to_i32()
+        }
+    }
+    let __ret_332 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_332.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.response_new((Fields.into_raw_handle(move headers)).to_i32(), __os_329, __os_330, ((trailers).into_drop_handle()).to_i32(), __ret_332.ptr32().to_i32()) }
+    let __rsl_333 = __ret_332.slice()
+    let __ld_335 = Response.from_raw_handle((try __rsl_333.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_336 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((try __rsl_333.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_334 = (move __ld_335, move __ld_336)
+    move __ld_334
+}
+
+pub fn Response.get_status_code(self_res: Response) -> u16 {
+    let __raw_ret_340 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.response_get_status_code((Response.raw_handle(self_res)).to_i32()) }
+    let __lf_341 = (__raw_ret_340).to_u16()
+    __lf_341
+}
+
+pub fn Response.set_status_code(self_res: Response, status_code: u16) -> Result<(), ()> {
+    let __raw_ret_345 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.response_set_status_code((Response.raw_handle(self_res)).to_i32(), (status_code).to_i32()) }
+    let __lf_346: Result<(), ()> = if (__raw_ret_345) == 0i32 {
+        Result.Ok(())
+    } else {
+        Result.Err(())
+    }
+    __lf_346
+}
+
+pub fn Response.get_headers(self_res: Response) -> Fields {
+    let __raw_ret_350 = provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.response_get_headers((Response.raw_handle(self_res)).to_i32()) }
+    let __lf_351 = Fields.from_raw_handle((__raw_ret_350).to_u32())
+    move __lf_351
+}
+
+pub fn Response.consume_body(move this: Response, move res: std.wasm.p3.FutureReader<Result<(), ErrorCode>>) -> (std.wasm.p3.ByteStreamReader, std.wasm.p3.FutureReader<Result<Option<Fields>, ErrorCode>>) {
+    let __ret_354 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_354.free()
+    provide { RawWasiHttpTypes030 } { RawWasiHttpTypes030.response_consume_body((Response.into_raw_handle(move this)).to_i32(), ((res).into_drop_handle()).to_i32(), __ret_354.ptr32().to_i32()) }
+    let __rsl_355 = __ret_354.slice()
+    let __ld_357 = std.wasm.p3.ByteStreamReader.wrap((try __rsl_355.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_358 = std.wasm.p3.FutureReader.wrap<Result<Option<Fields>, ErrorCode>>((try __rsl_355.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_356 = (move __ld_357, move __ld_358)
+    move __ld_356
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiHttpClient030 {
+    @wasm_import("wasi:http/client@0.3.0", "[async-lower]send")
+    fn async_send(p0: i32, retptr: i32) -> i32;
+}
+
+pub service Client default Client.Live {
+    fn send(move request: Request) -> Result<Response, ErrorCode>;
+}
+
+pub layer Client.Live: Client {
+    fn send(move request: Request) -> Result<Response, ErrorCode> {
+    let __ret_361 = std.wasm.cabi.Block.alloc_zeroed(40u64, 8u64)
+    defer __ret_361.free()
+    let __ast_362 = provide { RawWasiHttpClient030 } { RawWasiHttpClient030.async_send((Request.into_raw_handle(move request)).to_i32(), __ret_361.ptr32().to_i32()) }
+    let (__acode_363, __asub_364) = std.wasm.p3.decode_subtask_result(__ast_362.to_u32())
+    if !(__acode_363 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_364)
+    }
+    let __rsl_365 = __ret_361.slice()
+    let __disc_367 = ((try __rsl_365.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_366: Result<Response, ErrorCode> = if __disc_367 == 0u32 {
+        let __ld_368 = Response.from_raw_handle((try __rsl_365.read_u32_le((0u64) + 8u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_368)
+    } else {
+        let __ld_369 = __cabi_load_t5(__rsl_365, (0u64) + 8u64)
+        Result.Err(__ld_369)
+    }
+    move __ld_366
+    }
+}
+
+pub fn client_send(move request: Request) -> Result<Response, ErrorCode> {
+    provide { Client.Live } { Client.send(move request) }
+}
+
+pub linear struct ClientSendTask {
+    priv subtask: u32,
+    priv done: bool,
+    priv ret_blk: std.wasm.cabi.Block,
+    priv cleanup: Vec<(u32, u32)>,
+}
+
+pub fn ClientSendTask.handle(t: ClientSendTask) -> u32 { t.subtask }
+
+pub fn Client.start_send(move request: Request) -> ClientSendTask {
+    let __acln_436: Vec<(u32, u32)> = []
+    let __arblk_437 = std.wasm.cabi.Block.alloc_zeroed(40u64, 8u64)
+    let __packed = provide { RawWasiHttpClient030 } { RawWasiHttpClient030.async_send((Request.into_raw_handle(move request)).to_i32(), __arblk_437.ptr32().to_i32()) }
+    let (__st, __sub) = std.wasm.p3.decode_subtask_result(__packed.to_u32())
+    let __done = __st is std.wasm.p3.SubtaskStatus.Returned || __st is std.wasm.p3.SubtaskStatus.ReturnedCancelled
+    ClientSendTask { subtask: __sub, done: __done, ret_blk: move __arblk_437, cleanup: __acln_436 }
+}
+
+pub fn ClientSendTask.await_result(move t: ClientSendTask) -> Result<Response, ErrorCode> {
+    let ClientSendTask { subtask, done, ret_blk, cleanup } = move t
+    if !done && subtask != 0u32 {
+        std.wasm.p3.wait_subtask(subtask)
+    }
+    for (__cp, __cl) in cleanup { std.wasm.cabi.free_raw32(__cp, __cl) }
+    let __arsl_438 = ret_blk.slice()
+    let __disc_440 = ((try __arsl_438.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_439: Result<Response, ErrorCode> = if __disc_440 == 0u32 {
+        let __ld_441 = Response.from_raw_handle((try __arsl_438.read_u32_le((0u64) + 8u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_441)
+    } else {
+        let __ld_442 = __cabi_load_t5(__arsl_438, (0u64) + 8u64)
+        Result.Err(__ld_442)
+    }
+    ret_blk.free()
+    move __ld_439
+}
+
+priv fn __cabi_load_t6(__sl: std.wasm.cabi.Slice, __off: u64) -> HeaderError {
+    let __disc_27 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_27 {
+        0u32 => HeaderError.InvalidSyntax
+        1u32 => HeaderError.Forbidden
+        2u32 => HeaderError.Immutable
+        3u32 => HeaderError.SizeExceeded
+        4u32 => {
+            let __disc_29 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_28: Option<str> = if __disc_29 == 0u32 {
+                Option.None
+            } else {
+                let __sp_31 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_32 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_30 = (try std.wasm.cabi.lift_str(__sp_31, __sl_32)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_31, __sl_32)
+                Option.Some(__ld_30)
+            }
+            HeaderError.Other { value: __ld_28 }
+        }
+        _ => HeaderError.InvalidSyntax
+    }
+}
+
+priv fn __cabi_load_t0(__sl: std.wasm.cabi.Slice, __off: u64) -> Method {
+    let __disc_155 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_155 {
+        0u32 => Method.Get
+        1u32 => Method.Head
+        2u32 => Method.Post
+        3u32 => Method.Put
+        4u32 => Method.Delete
+        5u32 => Method.Connect
+        6u32 => Method.Options
+        7u32 => Method.Trace
+        8u32 => Method.Patch
+        9u32 => {
+            let __sp_157 = (try __sl.read_u32_le(__off + 4u64)).ok() ?? 0u32
+            let __sl_158 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+            let __ld_156 = (try std.wasm.cabi.lift_str(__sp_157, __sl_158)).ok() ?? ""
+            std.wasm.cabi.free_raw32(__sp_157, __sl_158)
+            Method.Other { value: __ld_156 }
+        }
+        _ => Method.Get
+    }
+}
+
+priv fn __cabi_load_t1(__sl: std.wasm.cabi.Slice, __off: u64) -> Scheme {
+    let __disc_199 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_199 {
+        0u32 => Scheme.HTTP
+        1u32 => Scheme.HTTPS
+        2u32 => {
+            let __sp_201 = (try __sl.read_u32_le(__off + 4u64)).ok() ?? 0u32
+            let __sl_202 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+            let __ld_200 = (try std.wasm.cabi.lift_str(__sp_201, __sl_202)).ok() ?? ""
+            std.wasm.cabi.free_raw32(__sp_201, __sl_202)
+            Scheme.Other { value: __ld_200 }
+        }
+        _ => Scheme.HTTP
+    }
+}
+
+priv fn __cabi_load_t7(__sl: std.wasm.cabi.Slice, __off: u64) -> RequestOptionsError {
+    let __disc_282 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_282 {
+        0u32 => RequestOptionsError.NotSupported
+        1u32 => RequestOptionsError.Immutable
+        2u32 => {
+            let __disc_284 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_283: Option<str> = if __disc_284 == 0u32 {
+                Option.None
+            } else {
+                let __sp_286 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_287 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_285 = (try std.wasm.cabi.lift_str(__sp_286, __sl_287)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_286, __sl_287)
+                Option.Some(__ld_285)
+            }
+            RequestOptionsError.Other { value: __ld_283 }
+        }
+        _ => RequestOptionsError.NotSupported
+    }
+}
+
+priv fn __cabi_load_t2(__sl: std.wasm.cabi.Slice, __off: u64) -> DNSErrorPayload {
+    let __disc_373 = ((try __sl.read_u8(__off + 0u64)).ok() ?? 0u8).to_u32()
+    let __ld_372: Option<str> = if __disc_373 == 0u32 {
+        Option.None
+    } else {
+        let __sp_375 = (try __sl.read_u32_le((__off + 0u64) + 4u64)).ok() ?? 0u32
+        let __sl_376 = (try __sl.read_u32_le(((__off + 0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_374 = (try std.wasm.cabi.lift_str(__sp_375, __sl_376)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_375, __sl_376)
+        Option.Some(__ld_374)
+    }
+    let __disc_378 = ((try __sl.read_u8(__off + 12u64)).ok() ?? 0u8).to_u32()
+    let __ld_377: Option<u16> = if __disc_378 == 0u32 {
+        Option.None
+    } else {
+        let __ld_379 = (try __sl.read_u16_le((__off + 12u64) + 2u64)).ok() ?? 0u16
+        Option.Some(__ld_379)
+    }
+    DNSErrorPayload { rcode: __ld_372, info_code: __ld_377 }
+}
+
+priv fn __cabi_load_t3(__sl: std.wasm.cabi.Slice, __off: u64) -> TLSAlertReceivedPayload {
+    let __disc_382 = ((try __sl.read_u8(__off + 0u64)).ok() ?? 0u8).to_u32()
+    let __ld_381: Option<u8> = if __disc_382 == 0u32 {
+        Option.None
+    } else {
+        let __ld_383 = (try __sl.read_u8((__off + 0u64) + 1u64)).ok() ?? 0u8
+        Option.Some(__ld_383)
+    }
+    let __disc_385 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+    let __ld_384: Option<str> = if __disc_385 == 0u32 {
+        Option.None
+    } else {
+        let __sp_387 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+        let __sl_388 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_386 = (try std.wasm.cabi.lift_str(__sp_387, __sl_388)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_387, __sl_388)
+        Option.Some(__ld_386)
+    }
+    TLSAlertReceivedPayload { alert_id: __ld_381, alert_message: __ld_384 }
+}
+
+priv fn __cabi_load_t4(__sl: std.wasm.cabi.Slice, __off: u64) -> FieldSizePayload {
+    let __disc_399 = ((try __sl.read_u8(__off + 0u64)).ok() ?? 0u8).to_u32()
+    let __ld_398: Option<str> = if __disc_399 == 0u32 {
+        Option.None
+    } else {
+        let __sp_401 = (try __sl.read_u32_le((__off + 0u64) + 4u64)).ok() ?? 0u32
+        let __sl_402 = (try __sl.read_u32_le(((__off + 0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_400 = (try std.wasm.cabi.lift_str(__sp_401, __sl_402)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_401, __sl_402)
+        Option.Some(__ld_400)
+    }
+    let __disc_404 = ((try __sl.read_u8(__off + 12u64)).ok() ?? 0u8).to_u32()
+    let __ld_403: Option<u32> = if __disc_404 == 0u32 {
+        Option.None
+    } else {
+        let __ld_405 = (try __sl.read_u32_le((__off + 12u64) + 4u64)).ok() ?? 0u32
+        Option.Some(__ld_405)
+    }
+    FieldSizePayload { field_name: __ld_398, field_size: __ld_403 }
+}
+
+priv fn __cabi_load_t5(__sl: std.wasm.cabi.Slice, __off: u64) -> ErrorCode {
+    let __disc_370 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_370 {
+        0u32 => ErrorCode.DNSTimeout
+        1u32 => {
+            let __ld_371 = __cabi_load_t2(__sl, __off + 8u64)
+            ErrorCode.DNSError { value: __ld_371 }
+        }
+        2u32 => ErrorCode.DestinationNotFound
+        3u32 => ErrorCode.DestinationUnavailable
+        4u32 => ErrorCode.DestinationIPProhibited
+        5u32 => ErrorCode.DestinationIPUnroutable
+        6u32 => ErrorCode.ConnectionRefused
+        7u32 => ErrorCode.ConnectionTerminated
+        8u32 => ErrorCode.ConnectionTimeout
+        9u32 => ErrorCode.ConnectionReadTimeout
+        10u32 => ErrorCode.ConnectionWriteTimeout
+        11u32 => ErrorCode.ConnectionLimitReached
+        12u32 => ErrorCode.TLSProtocolError
+        13u32 => ErrorCode.TLSCertificateError
+        14u32 => {
+            let __ld_380 = __cabi_load_t3(__sl, __off + 8u64)
+            ErrorCode.TLSAlertReceived { value: __ld_380 }
+        }
+        15u32 => ErrorCode.HTTPRequestDenied
+        16u32 => ErrorCode.HTTPRequestLengthRequired
+        17u32 => {
+            let __disc_390 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_389: Option<u64> = if __disc_390 == 0u32 {
+                Option.None
+            } else {
+                let __ld_391 = (try __sl.read_u64_le((__off + 8u64) + 8u64)).ok() ?? 0u64
+                Option.Some(__ld_391)
+            }
+            ErrorCode.HTTPRequestBodySize { value: __ld_389 }
+        }
+        18u32 => ErrorCode.HTTPRequestMethodInvalid
+        19u32 => ErrorCode.HTTPRequestURIInvalid
+        20u32 => ErrorCode.HTTPRequestURITooLong
+        21u32 => {
+            let __disc_393 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_392: Option<u32> = if __disc_393 == 0u32 {
+                Option.None
+            } else {
+                let __ld_394 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                Option.Some(__ld_394)
+            }
+            ErrorCode.HTTPRequestHeaderSectionSize { value: __ld_392 }
+        }
+        22u32 => {
+            let __disc_396 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_395: Option<FieldSizePayload> = if __disc_396 == 0u32 {
+                Option.None
+            } else {
+                let __ld_397 = __cabi_load_t4(__sl, (__off + 8u64) + 4u64)
+                Option.Some(__ld_397)
+            }
+            ErrorCode.HTTPRequestHeaderSize { value: __ld_395 }
+        }
+        23u32 => {
+            let __disc_407 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_406: Option<u32> = if __disc_407 == 0u32 {
+                Option.None
+            } else {
+                let __ld_408 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                Option.Some(__ld_408)
+            }
+            ErrorCode.HTTPRequestTrailerSectionSize { value: __ld_406 }
+        }
+        24u32 => {
+            let __ld_409 = __cabi_load_t4(__sl, __off + 8u64)
+            ErrorCode.HTTPRequestTrailerSize { value: __ld_409 }
+        }
+        25u32 => ErrorCode.HTTPResponseIncomplete
+        26u32 => {
+            let __disc_411 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_410: Option<u32> = if __disc_411 == 0u32 {
+                Option.None
+            } else {
+                let __ld_412 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                Option.Some(__ld_412)
+            }
+            ErrorCode.HTTPResponseHeaderSectionSize { value: __ld_410 }
+        }
+        27u32 => {
+            let __ld_413 = __cabi_load_t4(__sl, __off + 8u64)
+            ErrorCode.HTTPResponseHeaderSize { value: __ld_413 }
+        }
+        28u32 => {
+            let __disc_415 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_414: Option<u64> = if __disc_415 == 0u32 {
+                Option.None
+            } else {
+                let __ld_416 = (try __sl.read_u64_le((__off + 8u64) + 8u64)).ok() ?? 0u64
+                Option.Some(__ld_416)
+            }
+            ErrorCode.HTTPResponseBodySize { value: __ld_414 }
+        }
+        29u32 => {
+            let __disc_418 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_417: Option<u32> = if __disc_418 == 0u32 {
+                Option.None
+            } else {
+                let __ld_419 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                Option.Some(__ld_419)
+            }
+            ErrorCode.HTTPResponseTrailerSectionSize { value: __ld_417 }
+        }
+        30u32 => {
+            let __ld_420 = __cabi_load_t4(__sl, __off + 8u64)
+            ErrorCode.HTTPResponseTrailerSize { value: __ld_420 }
+        }
+        31u32 => {
+            let __disc_422 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_421: Option<str> = if __disc_422 == 0u32 {
+                Option.None
+            } else {
+                let __sp_424 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                let __sl_425 = (try __sl.read_u32_le(((__off + 8u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_423 = (try std.wasm.cabi.lift_str(__sp_424, __sl_425)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_424, __sl_425)
+                Option.Some(__ld_423)
+            }
+            ErrorCode.HTTPResponseTransferCoding { value: __ld_421 }
+        }
+        32u32 => {
+            let __disc_427 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_426: Option<str> = if __disc_427 == 0u32 {
+                Option.None
+            } else {
+                let __sp_429 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                let __sl_430 = (try __sl.read_u32_le(((__off + 8u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_428 = (try std.wasm.cabi.lift_str(__sp_429, __sl_430)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_429, __sl_430)
+                Option.Some(__ld_428)
+            }
+            ErrorCode.HTTPResponseContentCoding { value: __ld_426 }
+        }
+        33u32 => ErrorCode.HTTPResponseTimeout
+        34u32 => ErrorCode.HTTPUpgradeFailed
+        35u32 => ErrorCode.HTTPProtocolError
+        36u32 => ErrorCode.LoopDetected
+        37u32 => ErrorCode.ConfigurationError
+        38u32 => {
+            let __disc_432 = ((try __sl.read_u8(__off + 8u64)).ok() ?? 0u8).to_u32()
+            let __ld_431: Option<str> = if __disc_432 == 0u32 {
+                Option.None
+            } else {
+                let __sp_434 = (try __sl.read_u32_le((__off + 8u64) + 4u64)).ok() ?? 0u32
+                let __sl_435 = (try __sl.read_u32_le(((__off + 8u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_433 = (try std.wasm.cabi.lift_str(__sp_434, __sl_435)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_434, __sl_435)
+                Option.Some(__ld_433)
+            }
+            ErrorCode.InternalError { value: __ld_431 }
+        }
+        _ => ErrorCode.DNSTimeout
+    }
+}
+

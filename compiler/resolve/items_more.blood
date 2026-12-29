@@ -456,7 +456,8 @@ priv fn reject_service_self_attrs(
 }
 
 pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.SurfaceMemberId>, shareable: bool, default_layer: Option<blood.SurfaceTyId>) -> blood.DefKind fails { blood.Rejected, blood.Unsupported } {
-    let (service_mask, rest) = item_target_mask(c, it.attrs)?
+    let (service_mask, mask_rest) = item_target_mask(c, it.attrs)?
+    let (component, service_wit, rest) = extract_service_component_attrs(mut c, mask_rest)?
     let own = service_own_hash(c, it)
     let attrs = if rest.len() == 0 { [] } else {
         let resolved = item_attrs(mut c, rest)?
@@ -489,7 +490,8 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                 }
                 if m.contracts.len() != 0 { fail member_op_contract(c, m, .Service) }
                 if needs_row is .Some(written) { fail service_op_needs(mut c, it, m, written) }
-                let (op_mask, op_attrs) = item_target_mask(c, m.attrs)?
+                let (op_mask, op_mask_rest) = item_target_mask(c, m.attrs)?
+                let (op_wit, op_attrs) = extract_wit_meta_attr(c, op_mask_rest, true, true, false, "a service operation")?
                 let attrs = item_attrs(mut c, op_attrs)?
                 reject_service_self_attrs(c.d.refs, c.d.slots, own, op_attrs, attrs)?
                 let target_mask = service_mask & op_mask
@@ -510,7 +512,7 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                     )?
                 }
                 item_param_marks(c, ps, params, "a service operation")?
-                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, attrs, from_clause: item_from_clause(m, params)? })
+                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, attrs, from_clause: item_from_clause(m, params)?, wit: op_wit })
             }
             _ => fail gap(m.span, blood.Feature.Service)
         }
@@ -527,7 +529,7 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
         },
         Option.None => Option.None,
     }
-    blood.DefKind.Service { origin: item_origin(it, c.ns, it.name, c.path), ops, shareable, default_layer: resolved_default, defaults, attrs }
+    blood.DefKind.Service { origin: item_origin(it, c.ns, it.name, c.path), ops, shareable, default_layer: resolved_default, defaults, attrs, component, wit: service_wit }
 }
 
 /// Bind the signatures first. A helper referenced by the first body cannot
@@ -596,7 +598,8 @@ fn default_bodies(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.SurfaceM
 /// and check answers each named service's ops (b3886 piece 2).
 /// Tested by items_more_tests and run_src_layer_needs_tests.
 pub fn item_more_layer(mut c: Ctx, it: blood.SurfaceItem, params: Vec<blood.SurfaceParam>, services: Vec<blood.SurfaceTyId>, needs_row: Option<Vec<blood.SurfaceTyId>>, fails_row: blood.FailsRow, members: Vec<blood.SurfaceMemberId>) -> blood.DefKind fails { blood.Rejected, blood.Unsupported } {
-    refuse_attrs(it.attrs, "a `layer` declaration")?
+    let (layer_component, remaining_attrs) = extract_layer_component_attrs(mut c, it.attrs)?
+    refuse_attrs(remaining_attrs, "a `layer` declaration")?
     let targets: Vec<std.meta.Def> = Vec.with_capacity<std.meta.Def>(services.len())
     let rows: Vec<BoundRow> = Vec.with_capacity<BoundRow>(services.len())
     for k in 0..services.len() {
@@ -653,7 +656,7 @@ pub fn item_more_layer(mut c: Ctx, it: blood.SurfaceItem, params: Vec<blood.Surf
         let m = c.s.members[mid].clone()
         ops.push(blood.DefOp { name: m.name.clone(), func: layer_op(mut c, m, captured)? })
     }
-    blood.DefKind.Layer { targets, self_type: Option.None, params: ps, steps, services: needs, ops, fails, rest }
+    blood.DefKind.Layer { targets, self_type: Option.None, params: ps, steps, services: needs, ops, fails, rest, component: layer_component }
 }
 
 /// The header's services, comma-joined as written: `A, B` for the refusal texts that name them.

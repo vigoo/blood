@@ -437,6 +437,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
             push_wasi_weak_libc_fallbacks(mut out)
         } else {
             push_wasi_p2_weak_libc_fallbacks(mut out)
+            if target is LlvmTarget.Wasm32WasiP3 {
+                push_wasi_p3_coro_runtime(mut out)
+            }
         }
         // Match `wasm_rt_ir`: tag #0/#1 with `"no-builtins"` so weak libc/math fallbacks cannot lower into self-calls.
         let suffix = target_cpu_attr_suffix(rt.target_attrs)

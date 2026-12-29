@@ -1,0 +1,80 @@
+/// Tests for `std.wasm.ResourceTable<T>` (verified under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`).
+namespace std.wasm;
+
+priv struct TestCounter {
+    priv value: u32,
+    priv labels: Vec<str>,
+}
+
+test "ResourceTable insert, get, set, with_mut, remove, slot reuse, and drop cleanup" {
+    let tbl = ResourceTable.global<TestCounter>(42u32)
+    defer tbl.clear()
+
+    assert tbl.live_count() == 0u64
+    let r1 = tbl.insert(TestCounter { value: 10u32, labels: ["alpha", "beta"] })
+    let r2 = tbl.insert(TestCounter { value: 20u32, labels: ["gamma"] })
+    assert r1 == 1u32
+    assert r2 == 2u32
+    assert tbl.live_count() == 2u64
+
+    let c1 = tbl.get_cloned(r1)
+    assert c1.value == 10u32 && c1.labels.len() == 2u64 && c1.labels[0] == "alpha"
+
+    // Mutate via `with_mut`
+    let after = tbl.with_mut(r1, { mut c =>
+        c.value = c.value + 5u32
+        c.labels.push("delta")
+        c.value
+    })
+    assert after == Option.Some(15u32)
+    assert tbl.get_cloned(r1).value == 15u32
+    assert tbl.get_cloned(r1).labels.len() == 3u64
+
+    // Replace via `set` (drops old owned strings/vec cleanly)
+    tbl.set(r2, TestCounter { value: 99u32, labels: ["replaced"] })
+    assert tbl.get_cloned(r2).value == 99u32
+    assert tbl.get_cloned(r2).labels[0] == "replaced"
+
+    // Remove r1 and verify slot reuse!
+    let dropped = tbl.remove(r1)
+    assert dropped is Option.Some(v) && v.value == 15u32
+    assert tbl.live_count() == 1u64
+    assert tbl.get_opt(r1) is Option.None
+    assert tbl.remove(r1) is Option.None
+
+    let r3 = tbl.insert(TestCounter { value: 77u32, labels: ["reused"] })
+    assert r3 == 1u32 // reused slot 1!
+    assert tbl.live_count() == 2u64
+    assert tbl.get_cloned(r3).value == 77u32
+
+    // Zero-copy take_slot + restore_slot (no Clone required!)
+    let taken = tbl.take_slot(r3)
+    taken.value = taken.value + 11u32
+    taken.labels.push("in-place")
+    tbl.restore_slot(r3, move taken)
+    assert tbl.live_count() == 2u64
+    assert tbl.get_cloned(r3).value == 88u32
+    assert tbl.get_cloned(r3).labels.len() == 2u64
+
+    // take_remove consumes and frees slot
+    let owned = tbl.take_remove(r3)
+    assert owned.value == 88u32
+    assert tbl.live_count() == 1u64
+}
+
+test "ResourceTable supports multiple independent table IDs beyond initial capacity" {
+    let t_low = ResourceTable.global<str>(0u32)
+    let t_high = ResourceTable.global<str>(25u32)
+    defer {
+        t_low.clear()
+        t_high.clear()
+    }
+    let a = t_low.insert("hello")
+    let b = t_high.insert("world")
+    assert t_low.get_cloned(a) == "hello"
+    assert t_high.get_cloned(b) == "world"
+    let _ = t_low.remove(a)
+    let _ = t_high.remove(b)
+    assert t_low.live_count() == 0u64
+    assert t_high.live_count() == 0u64
+}

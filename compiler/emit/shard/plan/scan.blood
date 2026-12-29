@@ -915,10 +915,65 @@ priv fn emit_build_frozen_table(
             if step_impure.contains(rc.id) { rc.memory = .Impure; rc.willreturn = false }
         }
     }
+    let may_suspend_ids = if compiler.target_from_triple(prog.target) is Option.Some(compiler.LlvmTarget.Wasm32WasiP3) {
+        emit_compute_wasi_p3_may_suspend(prog, labels.view_of())
+    } else {
+        Set.new<blood.link.UnitId>()
+    }
     EmitFrozenTable {
         target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false,
         rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts,
         nominals, labels, blame_hashes, nominal_labels: nom_label_rows, apple_objc, simd_isa,
-        target_attrs,
+        target_attrs, may_suspend_ids,
     }
+}
+
+/// Compute the transitive closure of `UnitId`s on `wasm32-wasip3` that reach `std.wasm.p3.suspend_current`.
+priv fn emit_compute_wasi_p3_may_suspend(prog: blood.query.ClosedBundle, labels: [(blood.link.UnitId, str)]) -> Set<blood.link.UnitId> {
+    let out = Set.new<blood.link.UnitId>()
+    let n = prog.units.len()
+    let seed_idx: Option<u64> = for pair in labels {
+        let (uid, lbl) = pair
+        if lbl == "std.wasm.p3.suspend_current" {
+            if prog.unit_by_id.get_cloned(uid) is Option.Some(idx) && idx < n {
+                break Option.Some(idx)
+            }
+        }
+    } else { Option.None }
+    if seed_idx is Option.None {
+        seed_idx = for i in 0u64..n {
+            if prog.units[i].unit.symbol is Option.Some(compiler.SymbolName.Public { qualified, .. }) && qualified == "std.wasm.p3.suspend_current" {
+                break Option.Some(i)
+            }
+        } else { Option.None }
+    }
+    let Option.Some(root_i) = seed_idx else { return out }
+
+    // Build reverse call graph (`callers[callee] -> Vec<caller>`).
+    let callers: Vec<Vec<u64>> = [[] for _ in 0u64..n]
+    for i in 0u64..n {
+        for ref_opt in prog.units[i].unit.refs {
+            if ref_opt is Option.Some(h) {
+                if prog.unit_by_hash.get_cloned(h) is Option.Some(ci) && ci < n {
+                    callers[ci].push(i)
+                }
+            }
+        }
+    }
+    let visited: Vec<bool> = [false for _ in 0u64..n]
+    let queue: Vec<u64> = [root_i]
+    visited[root_i] = true
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head = head + 1u64
+        let _ = out.insert(prog.units[cur].id)
+        for caller in callers[cur] {
+            if !visited[caller] {
+                visited[caller] = true
+                queue.push(caller)
+            }
+        }
+    }
+    out
 }

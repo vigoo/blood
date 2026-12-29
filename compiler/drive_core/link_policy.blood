@@ -46,6 +46,12 @@ pub struct LinkPlan {
     pub wit_path: Option<str> = .None
     /// Optional WIT world name inside `wit_path` (`--world NAME`; required when >1 world exists).
     pub wit_world: Option<str> = .None
+    /// When true, invert `wit_path`'s selected world so its exports become imports (for consuming a compiled `.wasm` component).
+    pub wit_invert: bool = false
+    /// Optional synthesized or merged inline `.wit` document (Code-First / hybrid component builds).
+    pub wit_text: Option<str> = .None
+    /// Optional output path to write the final merged/synthesized `.wit` document (`--emit-wit PATH`).
+    pub emit_wit: Option<str> = .None
 }
 
 /// POSIX mode policy applied to the staged primary link output before publication.

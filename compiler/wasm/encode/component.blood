@@ -8,6 +8,7 @@ namespace blood.wasm;
 // Component Model binary section IDs (Component Model spec v0.2).
 priv const SEC_CORE_MODULE: u8 = 1u8
 priv const SEC_CORE_INSTANCE: u8 = 2u8
+priv const SEC_COMPONENT: u8 = 4u8
 priv const SEC_INSTANCE: u8 = 5u8
 priv const SEC_ALIAS: u8 = 6u8
 priv const SEC_TYPE: u8 = 7u8
@@ -147,6 +148,7 @@ pub struct ComponentBuilder {
     pub next_comp_type: u32 = 0u32,
     pub next_comp_func: u32 = 0u32,
     pub next_comp_inst: u32 = 0u32,
+    pub next_comp: u32 = 0u32,
 }
 
 /// Create a new empty [[ComponentBuilder]] with the Component Model v1 binary header.
@@ -159,6 +161,77 @@ pub fn ComponentBuilder.add_core_module(mut cb: ComponentBuilder, wasm_bytes: [u
     let idx = cb.next_core_mod
     cb.next_core_mod += 1u32
     push_raw_section(mut cb.bytes, SEC_CORE_MODULE, wasm_bytes)
+    idx
+}
+
+/// Embed a nested Component Model binary and return its component index.
+pub fn ComponentBuilder.add_component(mut cb: ComponentBuilder, comp_bytes: [u8]) -> u32 {
+    let idx = cb.next_comp
+    cb.next_comp += 1u32
+    push_raw_section(mut cb.bytes, SEC_COMPONENT, comp_bytes)
+    idx
+}
+
+/// Instantiate nested component `comp_idx` with `(arg_name, sort, item_idx)` arguments,
+/// returning the new component instance index.
+pub fn ComponentBuilder.instantiate_component(
+    mut cb: ComponentBuilder,
+    comp_idx: u32,
+    args: [(str, CompSort, u32)],
+) -> u32 {
+    let body: Vec<u8> = [0x00u8]
+    push_u32_leb(mut body, comp_idx)
+    push_u32_leb(mut body, args.len().to_u32())
+    for (name, sort, item_idx) in args {
+        push_wasm_str(mut body, name)
+        body.push(comp_sort_byte(sort))
+        push_u32_leb(mut body, item_idx)
+    }
+    let idx = cb.next_comp_inst
+    cb.next_comp_inst += 1u32
+    push_vec_section(mut cb.bytes, SEC_INSTANCE, 1u32, body[..])
+    idx
+}
+
+/// Define a concrete resource type (`0x3F 0x7F [dtor]`) in this component's type index space,
+/// returning its new component type index.
+pub fn ComponentBuilder.define_resource_type(mut cb: ComponentBuilder, dtor_core_func: Option<u32>) -> u32 {
+    let body: Vec<u8> = [0x3Fu8, 0x7Fu8]
+    match dtor_core_func {
+        Option.Some(dtor) => {
+            body.push(0x01u8)
+            push_u32_leb(mut body, dtor)
+        }
+        Option.None => body.push(0x00u8)
+    }
+    let idx = cb.next_comp_type
+    cb.next_comp_type += 1u32
+    push_vec_section(mut cb.bytes, SEC_TYPE, 1u32, body[..])
+    idx
+}
+
+/// Import a `(type (sub resource))` into a component, returning its new component type index.
+pub fn ComponentBuilder.import_sub_resource_type(mut cb: ComponentBuilder, name: str) -> u32 {
+    let body: Vec<u8> = []
+    push_extern_name(mut body, name)
+    body.push(comp_sort_byte(CompSort.Type))
+    body.push(0x01u8) // TypeBounds::SubResource
+    let idx = cb.next_comp_type
+    cb.next_comp_type += 1u32
+    push_vec_section(mut cb.bytes, SEC_IMPORT, 1u32, body[..])
+    idx
+}
+
+/// Import a `(type (eq type_idx))` into a component, returning its new component type index.
+pub fn ComponentBuilder.import_eq_type(mut cb: ComponentBuilder, name: str, eq_type_idx: u32) -> u32 {
+    let body: Vec<u8> = []
+    push_extern_name(mut body, name)
+    body.push(comp_sort_byte(CompSort.Type))
+    body.push(0x00u8) // TypeBounds::Eq
+    push_u32_leb(mut body, eq_type_idx)
+    let idx = cb.next_comp_type
+    cb.next_comp_type += 1u32
+    push_vec_section(mut cb.bytes, SEC_IMPORT, 1u32, body[..])
     idx
 }
 
@@ -299,9 +372,23 @@ pub fn ComponentBuilder.canon_lower(mut cb: ComponentBuilder, comp_func_idx: u32
     idx
 }
 
-/// Emit `canon resource.drop res_type_idx`, returning the new core function index.
+/// Emit `canon resource.new res_type_idx` (`0x02`), returning the new core function index.
+pub fn ComponentBuilder.canon_resource_new(mut cb: ComponentBuilder, res_type_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x02u8]
+    push_u32_leb(mut body, res_type_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon resource.drop res_type_idx` (`0x03`), returning the new core function index.
 pub fn ComponentBuilder.canon_resource_drop(mut cb: ComponentBuilder, res_type_idx: u32) -> u32 {
     let body: Vec<u8> = [0x03u8]
+    push_u32_leb(mut body, res_type_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon resource.rep res_type_idx` (`0x04`), returning the new core function index.
+pub fn ComponentBuilder.canon_resource_rep(mut cb: ComponentBuilder, res_type_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x04u8]
     push_u32_leb(mut body, res_type_idx)
     cb_push_canon_core(mut cb, body[..])
 }
@@ -349,6 +436,116 @@ pub fn ComponentBuilder.canon_context_set(mut cb: ComponentBuilder, val_byte: u8
 /// Emit `canon subtask.drop` (`0x0d`), returning the new core function index.
 pub fn ComponentBuilder.canon_subtask_drop(mut cb: ComponentBuilder) -> u32 {
     cb_push_canon_core(mut cb, [0x0Du8][..])
+}
+
+/// Emit `canon stream.new ty_idx` (`0x0e`), returning the new core function index (`() -> i64`).
+pub fn ComponentBuilder.canon_stream_new(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x0Eu8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.read ty_idx opts` (`0x0f`), returning the new core function index (`(i32, i32, i32) -> i32`).
+pub fn ComponentBuilder.canon_stream_read(mut cb: ComponentBuilder, ty_idx: u32, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x0Fu8]
+    push_u32_leb(mut body, ty_idx)
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.write ty_idx opts` (`0x10`), returning the new core function index (`(i32, i32, i32) -> i32`).
+pub fn ComponentBuilder.canon_stream_write(mut cb: ComponentBuilder, ty_idx: u32, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x10u8]
+    push_u32_leb(mut body, ty_idx)
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.cancel-read ty_idx [async]` (`0x11`), returning the new core function index (`(i32) -> i32`).
+pub fn ComponentBuilder.canon_stream_cancel_read(mut cb: ComponentBuilder, ty_idx: u32, is_async: bool) -> u32 {
+    let body: Vec<u8> = [0x11u8]
+    push_u32_leb(mut body, ty_idx)
+    body.push(if is_async { 1u8 } else { 0u8 })
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.cancel-write ty_idx [async]` (`0x12`), returning the new core function index (`(i32) -> i32`).
+pub fn ComponentBuilder.canon_stream_cancel_write(mut cb: ComponentBuilder, ty_idx: u32, is_async: bool) -> u32 {
+    let body: Vec<u8> = [0x12u8]
+    push_u32_leb(mut body, ty_idx)
+    body.push(if is_async { 1u8 } else { 0u8 })
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.drop-readable ty_idx` (`0x13`), returning the new core function index (`(i32) -> ()`).
+pub fn ComponentBuilder.canon_stream_drop_readable(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x13u8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon stream.drop-writable ty_idx` (`0x14`), returning the new core function index (`(i32) -> ()`).
+pub fn ComponentBuilder.canon_stream_drop_writable(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x14u8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.new ty_idx` (`0x15`), returning the new core function index (`() -> i64`).
+pub fn ComponentBuilder.canon_future_new(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x15u8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.read ty_idx opts` (`0x16`), returning the new core function index (`(i32, i32) -> i32`).
+pub fn ComponentBuilder.canon_future_read(mut cb: ComponentBuilder, ty_idx: u32, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x16u8]
+    push_u32_leb(mut body, ty_idx)
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.write ty_idx opts` (`0x17`), returning the new core function index (`(i32, i32) -> i32`).
+pub fn ComponentBuilder.canon_future_write(mut cb: ComponentBuilder, ty_idx: u32, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x17u8]
+    push_u32_leb(mut body, ty_idx)
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.cancel-read ty_idx [async]` (`0x18`), returning the new core function index (`(i32) -> i32`).
+pub fn ComponentBuilder.canon_future_cancel_read(mut cb: ComponentBuilder, ty_idx: u32, is_async: bool) -> u32 {
+    let body: Vec<u8> = [0x18u8]
+    push_u32_leb(mut body, ty_idx)
+    body.push(if is_async { 1u8 } else { 0u8 })
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.cancel-write ty_idx [async]` (`0x19`), returning the new core function index (`(i32) -> i32`).
+pub fn ComponentBuilder.canon_future_cancel_write(mut cb: ComponentBuilder, ty_idx: u32, is_async: bool) -> u32 {
+    let body: Vec<u8> = [0x19u8]
+    push_u32_leb(mut body, ty_idx)
+    body.push(if is_async { 1u8 } else { 0u8 })
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.drop-readable ty_idx` (`0x1a`), returning the new core function index (`(i32) -> ()`).
+pub fn ComponentBuilder.canon_future_drop_readable(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x1Au8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon future.drop-writable ty_idx` (`0x1b`), returning the new core function index (`(i32) -> ()`).
+pub fn ComponentBuilder.canon_future_drop_writable(mut cb: ComponentBuilder, ty_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x1Bu8]
+    push_u32_leb(mut body, ty_idx)
+    cb_push_canon_core(mut cb, body[..])
 }
 
 /// Emit `canon error-context.new` (`0x1c`), returning the new core function index.
@@ -427,12 +624,47 @@ pub fn ComponentBuilder.instance_from_exports(mut cb: ComponentBuilder, exports:
 }
 
 /// Export a component item `(name, sort, idx)`.
+/// Per the Component Model binary spec, every export appends a fresh index in its sort's index space.
 pub fn ComponentBuilder.export_item(mut cb: ComponentBuilder, name: str, sort: CompSort, item_idx: u32) {
     let body: Vec<u8> = []
     push_extern_name(mut body, name)
     body.push(comp_sort_byte(sort))
     push_u32_leb(mut body, item_idx)
     body.push(0x00u8) // no type ascription
+    match sort {
+        CompSort.Func => cb.next_comp_func += 1u32
+        CompSort.Instance => cb.next_comp_inst += 1u32
+        CompSort.Type => cb.next_comp_type += 1u32
+        CompSort.Component => cb.next_comp += 1u32
+        _ => ()
+    }
+    push_vec_section(mut cb.bytes, SEC_EXPORT, 1u32, body[..])
+}
+
+/// Export a component type `(name, type_idx)` and return the newly introduced exported type index
+/// (in the Component Model binary format, exporting a type appends a fresh alias to the type index space).
+pub fn ComponentBuilder.export_type_alias(mut cb: ComponentBuilder, name: str, type_idx: u32) -> u32 {
+    let body: Vec<u8> = []
+    push_extern_name(mut body, name)
+    body.push(comp_sort_byte(CompSort.Type))
+    push_u32_leb(mut body, type_idx)
+    body.push(0x00u8) // no type ascription
+    let idx = cb.next_comp_type
+    cb.next_comp_type += 1u32
+    push_vec_section(mut cb.bytes, SEC_EXPORT, 1u32, body[..])
+    idx
+}
+
+/// Export a component function `(name, func_idx)` with explicit function type ascription `func_type_idx`.
+pub fn ComponentBuilder.export_func_ascribed(mut cb: ComponentBuilder, name: str, func_idx: u32, func_type_idx: u32) {
+    let body: Vec<u8> = []
+    push_extern_name(mut body, name)
+    body.push(comp_sort_byte(CompSort.Func))
+    push_u32_leb(mut body, func_idx)
+    body.push(0x01u8) // has type ascription
+    body.push(comp_sort_byte(CompSort.Func))
+    push_u32_leb(mut body, func_type_idx)
+    cb.next_comp_func += 1u32
     push_vec_section(mut cb.bytes, SEC_EXPORT, 1u32, body[..])
 }
 

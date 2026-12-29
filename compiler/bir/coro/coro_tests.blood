@@ -200,3 +200,64 @@ test "wasi_p3_suspend: suspend_current leaf propagates via SuspendConfig.leaf_sy
     }, "demo.p3_helper")
     assert arena_diag.contains("std.mem.Arena") && arena_diag.contains("block 2")
 }
+
+test "wasi_p3_llvm_coro: fastcc call matching, sret/attr cleanup, ptr keep anchors, phi remap, and LIFO cancel blocks" {
+    // 1. fastcc call matching (void, sret, return value, tail)
+    let m1 = coro_match_fastcc_call("  %r_5 = call fastcc i32 @blood$$demo.foo$$0123(ptr noalias sret(%T) align 4 %slot_0, i64 %r_1)")
+    assert m1 is Option.Some
+    if m1 is Option.Some(cm) {
+        assert cm.dst == "%r_5"
+        assert cm.ret_ty == "i32"
+        assert cm.sym == "@blood$$demo.foo$$0123"
+        let cleaned = coro_clean_params(cm.args)
+        assert !cleaned.contains("sret(") && !cleaned.contains("noalias")
+        assert cleaned.contains("%slot_0") && cleaned.contains("%r_1")
+        let keeps: Vec<str> = []
+        coro_emit_arg_keeps(cleaned, 0u64, mut keeps)
+        assert keeps.len() == 1u64
+        assert keeps[0u64].contains("@__blood_p3_coro_keep(ptr %slot_0)")
+    }
+
+    // 2. `{ ptr, i64 }` slice arg keep anchor extracts pointer field 0
+    let slice_keeps: Vec<str> = []
+    coro_emit_arg_keeps("{ ptr, i64 } %sl_2, i32 %n", 3u64, mut slice_keeps)
+    assert slice_keeps.len() == 2u64
+    assert slice_keeps[0u64].contains("extractvalue { ptr, i64 } %sl_2, 0")
+    assert slice_keeps[1u64].contains("@__blood_p3_coro_keep(ptr %__ckp_3_0)")
+
+    // 3. phi label remapping after basic-block splitting across suspend sites
+    let fl: Map<str, str> = Map.new()
+    fl.insert("bb_1", "__coro_done_0")
+    let remapped = coro_remap_phi_labels([
+        "  %x = phi i32 [ 0, %entry ], [ %next, %bb_1 ]",
+        "  ret i32 %x",
+    ], fl)
+    assert remapped[0u64].contains(", %__coro_done_0 ]")
+    assert remapped[1u64] == "  ret i32 %x"
+
+    // 4. LIFO cancel block drops live owned slots in reverse order before branching to __coro_cleanup
+    let p0 = BirPlace { root: 0u32, projections: [] }
+    let p1 = BirPlace { root: 1u32, projections: [] }
+    let blk = BirBlock {
+        id: 0u32, label: "entry",
+        insts: [
+            coro_test_inst(BirOp.LendPlace { dst: 1u32, place: p0.clone() }),
+            coro_test_inst(BirOp.StorePlace { place: p1.clone(), src: 1u32 }),
+            coro_test_inst(BirOp.Call { dst: 10u32, callee: 99u32, args: [] }),
+            coro_test_inst(BirOp.LoadPlace { dst: 2u32, place: p0 }),
+            coro_test_inst(BirOp.LoadPlace { dst: 3u32, place: p1 }),
+        ],
+        term: BirTerminator.Return { value: 2u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let liv = coro_compute_liveness(coro_test_fn([blk]), [
+        SuspendSite { site: SuspendCallSite { fn_def: 1u32, block_id: 0u32, inst_idx: 2u32 }, reason: SuspendReason.LeafPark },
+    ])
+    let drops: Map<str, str> = Map.new()
+    drops.insert("%slot_0", "call fastcc void @__blood_drop_str(ptr %slot_0)")
+    drops.insert("%slot_1", "call fastcc void @__blood_drop_vec(ptr %slot_1)")
+    let cblk = coro_emit_cancel_block("__coro_cancel_0", 0u64, liv, drops)
+    let p_drop1 = (try cblk.find("__blood_drop_vec(ptr %slot_1)")).ok() ?? 9999u64
+    let p_drop0 = (try cblk.find("__blood_drop_str(ptr %slot_0)")).ok() ?? 9999u64
+    assert p_drop1 < p_drop0 && cblk.contains("br label %__coro_cleanup")
+}

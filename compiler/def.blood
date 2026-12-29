@@ -22,6 +22,96 @@ pub struct TypeBound { target: std.meta.Def, args: Vec<std.meta.Ty> }
 /// `linear` is `<linear T>`: the parameter may stand for a linear type, so the body cannot discard a `T`.
 pub struct TypeParam { bounds: Vec<TypeBound>, linear: bool = false, default: Option<std.meta.Ty> = Option<std.meta.Ty>.None }
 pub struct Param { binder: std.meta.Binder, attrs: Vec<DefAttr>, default: Option<std.meta.Expr> = Option<std.meta.Expr>.None }
+/// Component Model metadata attached to a `service`, `layer`, or `struct` declaration.
+pub enum DefComponentAttr {
+    /// `@component_import("ns:pkg/iface@ver")` or `@component_import("ns:pkg/iface@ver", resource: R)`
+    Import { iface: str, resource: Option<std.meta.Def> = Option.None }
+    /// `@component_export("ns:pkg/iface@ver")`, `@component_export("ns:pkg/iface@ver", resource: R)`,
+    /// or bare `@component_export` (empty `iface` on a `layer` inherits from its target `service`).
+    Export { iface: str = "", resource: Option<std.meta.Def> = Option.None }
+    /// `@component_resource("ns:pkg/iface@ver")` (optional `name: "..."`).
+    Resource { iface: str, wit_name: str = "" }
+}
+
+/// `@wit(...)` metadata attached to a `service`, op, `struct`, `enum`, field, or variant.
+@derive(Eq, bind.Pack)
+pub struct WitMeta {
+    pub name: str = ""
+    pub is_constructor: bool = false
+    pub is_async: bool = false
+    pub is_flags: bool = false
+}
+
+/// Whether `WitMeta` carries no overrides or flags (default/empty state).
+pub fn WitMeta.is_empty(m: WitMeta) -> bool {
+    m.name == "" && !m.is_constructor && !m.is_async && !m.is_flags
+}
+
+/// Whether `s` is a valid WIT kebab-case identifier (each `-`-separated word starts with an ASCII
+/// letter and contains ASCII letters or digits, with consistent casing per word and no empty segments).
+pub fn wit_kebab_name_ok(s: str) -> bool {
+    if s == "" { return false }
+    let seg_start: u64 = 0u64
+    let n = s.len()
+    for i in 0..=n {
+        let is_sep = i == n || s.byte(i) == 45u8
+        if !is_sep { continue }
+        if i == seg_start { return false }
+        let first = s.byte(seg_start)
+        let is_lower = first >= 97u8 && first <= 122u8
+        let is_upper = first >= 65u8 && first <= 90u8
+        if !is_lower && !is_upper { return false }
+        for j in (seg_start + 1u64)..i {
+            let b = s.byte(j)
+            let ok = if is_lower {
+                (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            } else {
+                (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+            }
+            if !ok { return false }
+        }
+        seg_start = i + 1u64
+    }
+    true
+}
+
+/// Whether `s` is a valid WIT interface identifier (`ns:pkg/iface`, `ns:pkg/iface@semver`, or a
+/// plain world-level kebab-case name like `my-iface`).
+pub fn wit_iface_id_ok(s: str) -> bool {
+    if s == "" { return false }
+    if !s.contains(":") && !s.contains("/") && !s.contains("@") {
+        return wit_kebab_name_ok(s)
+    }
+    let colon: Option<u64> = for i in 0..s.len() { if s.byte(i) == 58u8 { break Option.Some(i) } } else { Option.None }
+    let slash: Option<u64> = for i in 0..s.len() { if s.byte(i) == 47u8 { break Option.Some(i) } } else { Option.None }
+    let Option.Some(ci) = colon else { return false }
+    let Option.Some(si) = slash else { return false }
+    if si <= ci + 1u64 || ci == 0u64 { return false }
+    let ns_part = s[0u64..ci]
+    let pkg_part = s[(ci + 1u64)..si]
+    if !wit_kebab_name_ok(ns_part) || !wit_kebab_name_ok(pkg_part) { return false }
+    let rest = s[(si + 1u64)..s.len()]
+    let at_pos: Option<u64> = for i in 0..rest.len() { if rest.byte(i) == 64u8 { break Option.Some(i) } } else { Option.None }
+    match at_pos {
+        Option.None => wit_kebab_name_ok(rest)
+        Option.Some(ai) => {
+            if ai == 0u64 || ai + 1u64 >= rest.len() { return false }
+            let iface_part = rest[0u64..ai]
+            let ver_part = rest[(ai + 1u64)..rest.len()]
+            if !wit_kebab_name_ok(iface_part) { return false }
+            // Semver: non-empty, ASCII digits/letters/`.`/`-`/`+`, starts with digit.
+            let b0 = ver_part.byte(0)
+            if b0 < 48u8 || b0 > 57u8 { return false }
+            for i in 0..ver_part.len() {
+                let b = ver_part.byte(i)
+                let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 46u8 || b == 45u8 || b == 43u8
+                if !ok { return false }
+            }
+            true
+        }
+    }
+}
+
 pub struct DefField {
     name: str
     ty: std.meta.Ty
@@ -31,8 +121,10 @@ pub struct DefField {
     default: Option<std.meta.Expr>
     /// A struct field's written `@align(N)`, a power of two; 0 when none is written.
     align: u32 = 0
+    /// Optional `@wit(...)` metadata for Component Model field name overrides.
+    wit: Option<WitMeta> = Option.None
 }
-pub struct DefVariant { name: str, private: bool, fields: Vec<DefField>, attrs: Vec<DefAttr> }
+pub struct DefVariant { name: str, private: bool, fields: Vec<DefField>, attrs: Vec<DefAttr>, wit: Option<WitMeta> = Option.None }
 @derive(Copy)
 pub struct DefBudget { copies: Option<u64>, allocs: Option<u64>, steps: Option<u64>, runtime: bool = false }
 
@@ -142,6 +234,8 @@ pub struct DefOpSig {
     /// in this op's params, ret or bounds means: `i` below the owner's own generics is one of
     /// those; else the op's own, at `i - owner_generics.len()`. Empty on every service op.
     generics: Vec<TypeParam> = []
+    /// Optional `@wit(...)` metadata (`name`, `constructor`, `async`).
+    wit: Option<WitMeta> = Option.None
 }
 pub struct DefOp { name: str, func: DefFn }
 
@@ -594,8 +688,8 @@ pub fn target_os_bit(os_tag: u8) -> u8 {
 pub enum DefKind {
     Fn { func: DefFn }
     /// `align` is the written `@align(N)` (a power of two), 0 when none is written.
-    Struct { origin: [u8; 16], type_params: Vec<TypeParam>, ownership: DeclOwnership, fields: Vec<DefField>, repr: StructRepr = StructRepr.Default, align: u32 = 0, interior_mut: bool = false, attrs: Vec<DefAttr> = [] }
-    Enum { origin: [u8; 16], type_params: Vec<TypeParam>, ownership: DeclOwnership, variants: Vec<DefVariant>, repr: EnumRepr = EnumRepr.Default, align: u32 = 0, attrs: Vec<DefAttr> = [] }
+    Struct { origin: [u8; 16], type_params: Vec<TypeParam>, ownership: DeclOwnership, fields: Vec<DefField>, repr: StructRepr = StructRepr.Default, align: u32 = 0, interior_mut: bool = false, attrs: Vec<DefAttr> = [], component: Option<DefComponentAttr> = Option.None, wit: Option<WitMeta> = Option.None }
+    Enum { origin: [u8; 16], type_params: Vec<TypeParam>, ownership: DeclOwnership, variants: Vec<DefVariant>, repr: EnumRepr = EnumRepr.Default, align: u32 = 0, attrs: Vec<DefAttr> = [], wit: Option<WitMeta> = Option.None }
     /// A const's written `@budget` is how its initializer may be evaluated, not what callers see:
     /// the full stem carries it (a budget change re-keys the const's remembered value) and the
     /// interface stem does not. Bytes: a trailing row, present only when written.
@@ -605,9 +699,9 @@ pub enum DefKind {
     Test { params: Vec<Param>, body: std.meta.Expr, meta: Option<TestMeta> = Option<TestMeta>.None, guard: Option<std.meta.Expr> = Option<std.meta.Expr>.None, hooks: Option<PropHooks> = Option<PropHooks>.None }
     /// `default_layer` is the layer a root builds for this service when none is provided,
     /// written `service Fs default SystemFs`; `None` when the service declares none.
-    Service { origin: [u8; 16], ops: Vec<DefOpSig>, shareable: bool = false, default_layer: Option<std.meta.Def> = Option<std.meta.Def>.None, defaults: Option<ServiceDefaults> = Option<ServiceDefaults>.None, attrs: Vec<DefAttr> = [] }
+    Service { origin: [u8; 16], ops: Vec<DefOpSig>, shareable: bool = false, default_layer: Option<std.meta.Def> = Option<std.meta.Def>.None, defaults: Option<ServiceDefaults> = Option<ServiceDefaults>.None, attrs: Vec<DefAttr> = [], component: Option<DefComponentAttr> = Option.None, wit: Option<WitMeta> = Option.None }
     /// `fails` is the header's `fails { .. }`: what the construction steps may fail with.
-    Layer { targets: Vec<std.meta.Def>, self_type: Option<std.meta.Ty>, params: Vec<Param>, steps: Vec<LayerStep>, services: Vec<std.meta.Def>, ops: Vec<DefOp>, fails: Vec<std.meta.Def> = [], rest: LayerRest = LayerRest.Closed }
+    Layer { targets: Vec<std.meta.Def>, self_type: Option<std.meta.Ty>, params: Vec<Param>, steps: Vec<LayerStep>, services: Vec<std.meta.Def>, ops: Vec<DefOp>, fails: Vec<std.meta.Def> = [], rest: LayerRest = LayerRest.Closed, component: Option<DefComponentAttr> = Option.None }
     Refined { origin: [u8; 16], base: std.meta.Ty, rule: std.meta.Expr }
     Trait { origin: [u8; 16], type_params: Vec<TypeParam>, ops: Vec<DefOpSig>, deriver_fn: Option<std.meta.Def>, attrs: Option<std.meta.Def>, uses: Vec<std.meta.Def>, outputs: Vec<DeriveOutSpec> = [], forward_derives: Vec<str> = [], attr_owner: Option<std.meta.Def> = Option<std.meta.Def>.None, expand_derives: Vec<std.meta.Def> = [], defaults: Option<ServiceDefaults> = Option<ServiceDefaults>.None }
     Impl { type_params: Vec<TypeParam>, target: std.meta.Def, args: Vec<std.meta.Ty>, self_type: std.meta.Ty, ops: Vec<DefOp>, derive_site: Option<str> }

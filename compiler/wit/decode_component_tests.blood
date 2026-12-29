@@ -1,0 +1,128 @@
+/// Unit tests for pure-Blood `.wasm` Component Model binary WIT decoding (`decode_component_wit`)
+/// and world inversion (`invert_wit_world`).
+namespace blood.wit;
+
+priv fn dc_push_str(mut out: Vec<u8>, s: str) {
+    out.push(s.len().to_u8())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn dc_push_sec(mut out: Vec<u8>, sec_id: u8, payload: [u8]) {
+    out.push(sec_id)
+    out.push(payload.len().to_u8())
+    for b in payload { out.push(b) }
+}
+
+test "decode_component_wit rejects core module and malformed headers" {
+    // Core Wasm module header: \0asm\x01\x00\x00\x00
+    let core: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let r_core = try decode_component_wit(core[..])
+    assert r_core is Result.Err
+    if r_core is Result.Err(WitError { message, .. }) {
+        assert message.contains("core WebAssembly module")
+    }
+
+    // Truncated header
+    let trunc: Vec<u8> = [0x00u8, 0x61u8, 0x73u8]
+    assert (try decode_component_wit(trunc[..])) is Result.Err
+
+    // Bad magic
+    let bad: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x0Du8, 0x00u8, 0x01u8, 0x00u8]
+    assert (try decode_component_wit(bad[..])) is Result.Err
+
+    // Truncated section length
+    let bad_sec: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x0Du8, 0x00u8, 0x01u8, 0x00u8, 0x07u8, 0x7Fu8]
+    assert (try decode_component_wit(bad_sec[..])) is Result.Err
+}
+
+test "decode_component_wit decodes sync/async interfaces, future<T>, and invert_wit_world" {
+    // Hand-encode a minimal Component binary with:
+    //   import demo:math/ops@0.1.0 { add: func(a: s32, b: s32) -> s32 }
+    //   export demo:async/api@0.1.0 { fetch: async func(url: string) -> future<string> }
+    let comp: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x0Du8, 0x00u8, 0x01u8, 0x00u8]
+
+    // Type section (id=7): 2 instance types (idx 0 = math/ops, idx 1 = async/api)
+    let ts: Vec<u8> = [2u8]
+    // Instance type 0:
+    //   decl 0: type 0 = func (a: s32, b: s32) -> s32
+    //   decl 1: export "add" -> func type 0
+    ts.push(0x42u8) // instance type
+    ts.push(2u8)    // 2 declarations
+    ts.push(0x01u8) // decl: type
+    ts.push(0x40u8) // sync func
+    ts.push(2u8)    // 2 params
+    dc_push_str(mut ts, "a")
+    ts.push(0x7Au8) // s32
+    dc_push_str(mut ts, "b")
+    ts.push(0x7Au8) // s32
+    ts.push(0x00u8) // single result
+    ts.push(0x7Au8) // s32
+    ts.push(0x04u8) // decl: export
+    ts.push(0x00u8) // kebab name
+    dc_push_str(mut ts, "add")
+    ts.push(0x01u8) // extern func
+    ts.push(0u8)    // type idx 0
+
+    // Instance type 1:
+    //   decl 0: type 0 = future<string> (0x65 0x01 0x73)
+    //   decl 1: type 1 = async func (url: string) -> type 0
+    //   decl 2: export "fetch" -> func type 1
+    ts.push(0x42u8) // instance type
+    ts.push(3u8)    // 3 declarations
+    ts.push(0x01u8) // decl: type
+    ts.push(0x65u8) // future<T>
+    ts.push(0x01u8) // Some(T)
+    ts.push(0x73u8) // string
+    ts.push(0x01u8) // decl: type
+    ts.push(0x43u8) // async func
+    ts.push(1u8)    // 1 param
+    dc_push_str(mut ts, "url")
+    ts.push(0x73u8) // string
+    ts.push(0x00u8) // single result
+    ts.push(0u8)    // type idx 0 (future<string>)
+    ts.push(0x04u8) // decl: export
+    ts.push(0x00u8) // kebab name
+    dc_push_str(mut ts, "fetch")
+    ts.push(0x01u8) // extern func
+    ts.push(1u8)    // type idx 1
+    dc_push_sec(mut comp, 7u8, ts[..])
+
+    // Import section (id=10): import "demo:math/ops@0.1.0" as instance type 0
+    let isec: Vec<u8> = [1u8, 0x00u8]
+    dc_push_str(mut isec, "demo:math/ops@0.1.0")
+    isec.push(0x05u8) // extern instance
+    isec.push(0u8)    // type idx 0
+    dc_push_sec(mut comp, 10u8, isec[..])
+
+    // Export section (id=11): export "demo:async/api@0.1.0" of instance 0 with type ascription instance type 1
+    let esec: Vec<u8> = [1u8, 0x00u8]
+    dc_push_str(mut esec, "demo:async/api@0.1.0")
+    esec.push(0x05u8) // sort: instance
+    esec.push(0u8)    // instance idx 0
+    esec.push(0x01u8) // has extern desc
+    esec.push(0x05u8) // extern instance
+    esec.push(1u8)    // type idx 1
+    dc_push_sec(mut comp, 11u8, esec[..])
+
+    let res = decode_component_wit(comp[..])?
+    assert res.worlds.len() == 1u64
+    let w = res.worlds[0u64]
+    assert w.imports.len() == 1u64
+    assert w.exports.len() == 1u64
+    let printed = print_wit(res, Option.Some(0u32))
+    assert printed.contains("import demo:math/ops@0.1.0")
+    assert printed.contains("export demo:%async/api@0.1.0")
+    assert printed.contains("async func(url: string) -> future<string>")
+
+    // Verify re-parse round-trip
+    let reparsed = resolve_wit(printed)?
+    assert reparsed.worlds.len() == 1u64
+
+    // Verify world inversion (provider exports -> consumer imports)
+    let inv = invert_wit_world(res, 0u32)
+    assert inv.worlds[0u64].imports.len() == 1u64
+    assert inv.worlds[0u64].exports.len() == 0u64
+    let inv_printed = print_wit(inv, Option.Some(0u32))
+    assert inv_printed.contains("import demo:%async/api@0.1.0")
+    assert !inv_printed.contains("demo:math/ops@0.1.0")
+}

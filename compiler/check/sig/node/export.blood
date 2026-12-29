@@ -28,7 +28,7 @@ priv fn sn_fields_ix(d: blood.Def, deps: blood.Sigs, fields: Vec<blood.DefField>
             }
             .None => Option<u32>.None
         }
-        out.push(blood.SigField { name: f.name.clone(), ty: fty, has_default: f.default is Option.Some, private: f.private, align: f.align, attrs: blood.check.sn_attrs(d, f.attrs)?, default })
+        out.push(blood.SigField { name: f.name.clone(), ty: fty, has_default: f.default is Option.Some, private: f.private, align: f.align, attrs: blood.check.sn_attrs(d, f.attrs)?, default, wit: f.wit.clone() })
     }
     out
 }
@@ -66,7 +66,7 @@ priv fn sn_ops_ix(d: blood.Def, deps: blood.Sigs, ops: Vec<blood.DefOpSig>, fore
                 }
             }
         }
-        out.push(blood.SigOp { name: op.name.clone(), params, ret, fails: blood.check.sn_fails(d, deps, op.errors)?, symbol: op.symbol.clone(), private: op.private, variadic_from: op.variadic_from , from, target_mask: op.target_mask, ptr_params: op.ptr_params, defaults })
+        out.push(blood.SigOp { name: op.name.clone(), params, ret, fails: blood.check.sn_fails(d, deps, op.errors)?, symbol: op.symbol.clone(), private: op.private, variadic_from: op.variadic_from , from, target_mask: op.target_mask, ptr_params: op.ptr_params, defaults, wit: op.wit.clone() })
     }
     out
 }

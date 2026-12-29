@@ -81,6 +81,11 @@ priv fn wasi_stdio_write(fd: i32, label: str, bytes: [u8], mut written: u64) fai
                 std.os.Errno { code } => fail std.sys.io_of(code, label),
             }
         }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_stdio_write(fd, bytes, mut written)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, label),
+            }
+        }
         _ => fail std.sys.io_of(std.os.ENOSYS, label),
     }
 }
@@ -99,6 +104,11 @@ priv fn wasi_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std
         }
         .WasiP2 => {
             try { std.rt.wasi_p2_stdio_read(want, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_stdio_read(want, mut into)? } catch {
                 std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
             }
         }

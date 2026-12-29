@@ -1393,6 +1393,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--target" { return ["build", "app.main", "-o", "out", "--target", "x86_64-unknown-linux-gnu"] }
         if flag == "--wit" { return ["build", "app", "-o", "out.wasm", "--emit", "component", "--wit", "wit/world.wit"] }
         if flag == "--world" { return ["build", "app", "-o", "out.wasm", "--emit", "component", "--wit", "wit/world.wit", "--world", "greeter"] }
+        if flag == "--emit-wit" { return ["build", "app", "-o", "out.wasm", "--emit", "component", "--emit-wit", "out.wit"] }
         return ["build", "app.main", "-o", "out", flag.clone()]
     }
     if verb == "wit" {
@@ -2678,6 +2679,14 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     }
     assert try { let _ = pa(["build", "app", "-o", "out.wasm", "--emit=component", "--world", "greeter"])?; false } catch {
         CliError.BadOperand { verb: "build", arg: "--world", refusal: true, .. } => true
+        _ => ?
+    }
+    match pa(["build", "app", "-o", "out.wasm", "--emit=component", "--target", "wasm32-wasip2", "--emit-wit", "out.wit"])?.cmd {
+        Command.Build { kind, emit_wit, .. } => assert kind is blood.drive_core.LinkKind.Component && emit_wit == Option.Some("out.wit")
+        _ => assert false
+    }
+    assert try { let _ = pa(["build", "app", "-o", "out.wasm", "--emit-wit", "out.wit"])?; false } catch {
+        CliError.BadOperand { verb: "build", arg: "--emit-wit", refusal: true, .. } => true
         _ => ?
     }
     match pa(["wit", "bindgen", "wit/world.wit", "--world", "greeter", "--namespace", "my_app", "--target", "wasip3", "-o", "gen.blood"])?.cmd {

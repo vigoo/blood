@@ -46,10 +46,10 @@ priv shareable extern service RawWasiClocksMonotonicClock030 {
     fn now() -> i64;
     @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "get-resolution")
     fn get_resolution() -> i64;
-    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "wait-until")
-    fn wait_until(p0: i64);
-    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "wait-for")
-    fn wait_for(p0: i64);
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-until")
+    fn wait_until_async(p0: i64) -> i32;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-for")
+    fn wait_for_async(p0: i64) -> i32;
 }
 
 pub service MonotonicClock {
@@ -71,10 +71,18 @@ pub layer MonotonicClockLive: MonotonicClock {
     __lf_9
     }
     fn wait_until(when: u64) {
-    provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_until((when).to_i64()) }
+    let __st = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_until_async((when).to_i64()) }
+    let (__code, __sub) = std.wasm.p3.decode_subtask_result(__st.to_u32())
+    if !(__code is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__sub)
+    }
     }
     fn wait_for(how_long: u64) {
-    provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_for((how_long).to_i64()) }
+    let __st = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_for_async((how_long).to_i64()) }
+    let (__code, __sub) = std.wasm.p3.decode_subtask_result(__st.to_u32())
+    if !(__code is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__sub)
+    }
     }
 }
 
@@ -92,6 +100,14 @@ pub fn monotonic_clock_wait_until(when: u64) {
 
 pub fn monotonic_clock_wait_for(how_long: u64) {
     provide { MonotonicClockLive } { MonotonicClock.wait_for(how_long) }
+}
+
+/// Start an `[async-lower]wait-for` subtask without blocking, returning its subtask handle (or `0` if already completed).
+pub fn monotonic_clock_start_wait_for(how_long: u64) -> u32 {
+    if !(std.os.wasm_env() is .WasiP3) { return 0u32 }
+    let raw = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_for_async(how_long.to_i64()) }
+    let (code, sub) = std.wasm.p3.decode_subtask_result(raw.to_u32())
+    if code is std.wasm.p3.SubtaskStatus.Returned { 0u32 } else { sub }
 }
 
 @target(os: "wasip3")

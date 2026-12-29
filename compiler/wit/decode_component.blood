@@ -1,0 +1,1341 @@
+/// Pure-Blood WebAssembly Component Model binary WIT extractor (`decode_component_wit`).
+///
+/// Decodes any WebAssembly Component binary (`\0asm\x0d\x00\x01\x00`) directly into a canonical
+/// [[WitResolve]] (packages, interfaces, records, variants, enums, flags, resources, `async func`,
+/// `future<T>`, `stream<T>`, `error-context`, and top-level world imports/exports) with zero
+/// external tooling dependency.
+namespace blood.wit;
+
+@derive(Copy)
+priv struct BinCursor {
+    priv bytes: [u8],
+    priv pos: u64 = 0u64,
+}
+
+priv fn bc_eof(c: BinCursor) -> bool {
+    c.pos >= c.bytes.len()
+}
+
+priv fn bc_byte(mut c: BinCursor) -> u8 fails { WitError } {
+    if c.pos >= c.bytes.len() {
+        fail WitError { message: "unexpected EOF in WebAssembly component binary", offset: c.pos }
+    }
+    let b = c.bytes[c.pos]
+    c.pos = c.pos + 1u64
+    b
+}
+
+priv fn bc_skip(mut c: BinCursor, n: u64) fails { WitError } {
+    if c.pos + n > c.bytes.len() {
+        fail WitError { message: "unexpected EOF skipping ${n} bytes in component binary", offset: c.pos }
+    }
+    c.pos = c.pos + n
+}
+
+priv fn bc_slice(mut c: BinCursor, n: u64) -> Vec<u8> fails { WitError } {
+    if c.pos + n > c.bytes.len() {
+        fail WitError { message: "unexpected EOF reading ${n}-byte slice in component binary", offset: c.pos }
+    }
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(c.bytes[c.pos + i])
+    }
+    c.pos = c.pos + n
+    out
+}
+
+priv fn bc_u32(mut c: BinCursor) -> u32 fails { WitError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    for _ in 0..5u64 {
+        let b = bc_byte(mut c)?
+        result = result | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 { return result }
+        shift = shift + 7u32
+    }
+    fail WitError { message: "malformed LEB128 u32 in component binary", offset: c.pos }
+}
+
+priv fn bc_str(mut c: BinCursor) -> str fails { WitError } {
+    let n = bc_u32(mut c)?.to_u64()
+    let bs = bc_slice(mut c, n)?
+    try { std.text.from_utf8(bs)? } catch {
+        std.Malformed { .. } => fail WitError { message: "invalid UTF-8 string in component binary", offset: c.pos }
+    }
+}
+
+priv fn bc_extern_name(mut c: BinCursor) -> str fails { WitError } {
+    let disc = bc_byte(mut c)?
+    if disc == 0x00u8 || disc == 0x01u8 {
+        return bc_str(mut c)?
+    }
+    fail WitError { message: "unknown component extern name discriminant 0x${disc}", offset: c.pos }
+}
+
+/// Skip a core-Wasm sort byte (when sort == 0x00).
+priv fn bc_skip_sort(mut c: BinCursor) -> u8 fails { WitError } {
+    let s = bc_byte(mut c)?
+    if s == 0x00u8 {
+        let _ = bc_byte(mut c)?
+    }
+    s
+}
+
+/// Skip an embedded core-type entry inside a component/instance type declaration (`0x00` decl).
+priv fn bc_skip_core_type(mut c: BinCursor) fails { WitError } {
+    let tag = bc_byte(mut c)?
+    if tag == 0x60u8 {
+        // Core func type: vec(valtype) vec(valtype)
+        let np = bc_u32(mut c)?.to_u64()
+        bc_skip(mut c, np)?
+        let nr = bc_u32(mut c)?.to_u64()
+        bc_skip(mut c, nr)?
+    } else if tag == 0x50u8 {
+        // Core module type: vec(module-decl)
+        let nd = bc_u32(mut c)?.to_u64()
+        for _ in 0..nd {
+            let dk = bc_byte(mut c)?
+            if dk == 0x00u8 {
+                let _ = bc_str(mut c)?
+                let _ = bc_str(mut c)?
+                bc_skip_core_externdesc(mut c)?
+            } else if dk == 0x01u8 {
+                bc_skip_core_type(mut c)?
+            } else if dk == 0x02u8 {
+                let _ = bc_byte(mut c)? // sort
+                let target = bc_byte(mut c)?
+                if target == 0x02u8 {
+                    let _ = bc_u32(mut c)?
+                    let _ = bc_u32(mut c)?
+                }
+            } else if dk == 0x03u8 {
+                let _ = bc_str(mut c)?
+                bc_skip_core_externdesc(mut c)?
+            }
+        }
+    } else {
+        fail WitError { message: "unsupported core type tag ${tag} in component binary", offset: c.pos }
+    }
+}
+
+priv fn bc_skip_core_externdesc(mut c: BinCursor) fails { WitError } {
+    let k = bc_byte(mut c)?
+    if k == 0x00u8 {
+        let _ = bc_u32(mut c)? // func type idx
+    } else if k == 0x01u8 {
+        let _ = bc_byte(mut c)? // reftype
+        let fl = bc_byte(mut c)?
+        let _ = bc_u32(mut c)?
+        if (fl & 0x01u8) != 0u8 { let _ = bc_u32(mut c)? }
+    } else if k == 0x02u8 {
+        let fl = bc_byte(mut c)?
+        let _ = bc_u32(mut c)?
+        if (fl & 0x01u8) != 0u8 { let _ = bc_u32(mut c)? }
+    } else if k == 0x03u8 {
+        let _ = bc_byte(mut c)? // valtype
+        let _ = bc_byte(mut c)? // mutability
+    }
+}
+
+/// Skip canonical options vector (`vec(canonopt)`).
+priv fn bc_skip_canon_opts(mut c: BinCursor) fails { WitError } {
+    let n = bc_u32(mut c)?.to_u64()
+    for _ in 0..n {
+        let opt = bc_byte(mut c)?
+        if opt == 0x03u8 || opt == 0x04u8 || opt == 0x05u8 || opt == 0x07u8 || opt == 0x0Au8 {
+            // memory, realloc, post-return, callback, core-type -> u32 idx
+            let _ = bc_u32(mut c)?
+        }
+        // 0x00 utf8, 0x01 utf16, 0x02 compact-utf16, 0x06 async, 0x08/0x09 gc/etc. -> 0 payload bytes
+    }
+}
+
+/// Decoded component-level type entry inside a decoding scope.
+priv enum DecType {
+    Val { ty: ResolvedType },
+    Func { func: ResolvedFunc },
+    Instance { inst: DecInstance },
+    Component { comp: DecComponent },
+    /// Opaque / core / unrepresented placeholder to preserve exact index numbering.
+    Other,
+}
+
+/// Decoded component instance (exported types & functions).
+priv struct DecInstance {
+    pub types: Vec<(str, ResolvedType)> = [],
+    pub funcs: Vec<(str, ResolvedFunc)> = [],
+}
+
+/// Decoded component extern item (for imports & exports).
+priv enum DecExtern {
+    Type { ty: ResolvedType },
+    Func { func: ResolvedFunc },
+    Instance { inst: DecInstance },
+    Component { comp: DecComponent },
+    Other,
+}
+
+/// Decoded nested component signature (imports & exports, preserving type indices for instantiation).
+priv struct DecComponent {
+    pub imp_types: Vec<(str, ResolvedType)> = [],
+    pub imp_funcs: Vec<(str, ResolvedFunc)> = [],
+    pub exp_types: Vec<(str, ResolvedType)> = [],
+    pub exp_funcs: Vec<(str, ResolvedFunc)> = [],
+    pub exp_insts: Vec<(str, DecInstance)> = [],
+}
+
+/// Mutable state for decoding one component or instance-type scope.
+priv struct DecScope {
+    pub types: Vec<DecType> = [],
+    pub funcs: Vec<ResolvedFunc> = [],
+    pub instances: Vec<DecInstance> = [],
+    pub components: Vec<DecComponent> = [],
+    pub imports: Vec<(str, DecExtern)> = [],
+    pub exports: Vec<(str, DecExtern)> = [],
+}
+
+priv fn dec_alloc_res_type(mut out: WitResolve, kind: ResolvedTypeDefKind) -> ResolvedType {
+    let tid = out.types.len().to_u32()
+    out.types.push(ResolvedTypeDef { name: Option.None, iface: Option.None, kind: kind.clone() })
+    ResolvedType.Id { id: tid }
+}
+
+priv fn dec_parse_valtype(
+    mut c: BinCursor,
+    scope: DecScope,
+    mut out: WitResolve,
+) -> ResolvedType fails { WitError } {
+    if bc_eof(c) {
+        fail WitError { message: "unexpected EOF reading component valtype", offset: c.pos }
+    }
+    let first = c.bytes[c.pos]
+    // Negative s33 primitives in Component Model binary format (`0x64`..`0x7F` with bit 7 == 0 and bit 6 == 1).
+    if first >= 0x64u8 && first <= 0x7Fu8 {
+        c.pos = c.pos + 1u64
+        return match first {
+            0x7Fu8 => ResolvedType.Bool
+            0x7Eu8 => ResolvedType.S8
+            0x7Du8 => ResolvedType.U8
+            0x7Cu8 => ResolvedType.S16
+            0x7Bu8 => ResolvedType.U16
+            0x7Au8 => ResolvedType.S32
+            0x79u8 => ResolvedType.U32
+            0x78u8 => ResolvedType.S64
+            0x77u8 => ResolvedType.U64
+            0x76u8 => ResolvedType.F32
+            0x75u8 => ResolvedType.F64
+            0x74u8 => ResolvedType.Char
+            0x73u8 => ResolvedType.String
+            0x64u8 => ResolvedType.ErrorContext
+            _ => fail WitError { message: "unknown primitive valtype byte ${first}", offset: c.pos }
+        }
+    }
+    // Otherwise non-negative LEB128 type index into `scope.types`!
+    let idx = bc_u32(mut c)?.to_u64()
+    if idx >= scope.types.len() {
+        fail WitError { message: "component valtype index ${idx} out of range (have ${scope.types.len()})", offset: c.pos }
+    }
+    match scope.types[idx] {
+        DecType.Val { ty } => ty
+        _ => fail WitError { message: "component type index ${idx} is not a value type", offset: c.pos }
+    }
+}
+
+priv fn dec_parse_func_type(
+    mut c: BinCursor,
+    is_async: bool,
+    scope: DecScope,
+    mut out: WitResolve,
+) -> ResolvedFunc fails { WitError } {
+    let np = bc_u32(mut c)?.to_u64()
+    let params: Vec<ResolvedField> = []
+    for _ in 0..np {
+        let pname = bc_str(mut c)?
+        let pty = dec_parse_valtype(mut c, scope, mut out)?
+        params.push(ResolvedField { name: pname, ty: pty })
+    }
+    let rdisc = bc_byte(mut c)?
+    let result: Option<ResolvedType> = if rdisc == 0x00u8 {
+        Option.Some(dec_parse_valtype(mut c, scope, mut out)?)
+    } else if rdisc == 0x01u8 {
+        let nr = bc_u32(mut c)?.to_u64()
+        if nr == 0u64 {
+            Option.None
+        } else {
+            // Named multi-result list (legacy); take first if single or tuple.
+            let rts: Vec<ResolvedType> = []
+            for _ in 0..nr {
+                let _ = bc_str(mut c)?
+                rts.push(dec_parse_valtype(mut c, scope, mut out)?)
+            }
+            if rts.len() == 1u64 {
+                Option.Some(rts[0])
+            } else {
+                Option.Some(dec_alloc_res_type(mut out, ResolvedTypeDefKind.Tuple { elems: rts }))
+            }
+        }
+    } else {
+        fail WitError { message: "unknown func resultlist discriminant ${rdisc}", offset: c.pos }
+    }
+    ResolvedFunc { name: "", is_async, params, result }
+}
+
+priv fn dec_parse_type_bound(
+    mut c: BinCursor,
+    scope: DecScope,
+    mut out: WitResolve,
+) -> ResolvedType fails { WitError } {
+    let b = bc_byte(mut c)?
+    if b == 0x00u8 {
+        let tidx = bc_u32(mut c)?.to_u64()
+        if tidx < scope.types.len() {
+            if scope.types[tidx] is DecType.Val { ty } {
+                return ty
+            }
+        }
+        fail WitError { message: "type eq bound index ${tidx} out of range", offset: c.pos }
+    } else if b == 0x01u8 {
+        // (sub resource) -> fresh resource type!
+        return dec_alloc_res_type(mut out, ResolvedTypeDefKind.Resource)
+    }
+    fail WitError { message: "unknown component type bound ${b}", offset: c.pos }
+}
+
+priv fn dec_parse_externdesc(
+    mut c: BinCursor,
+    scope: DecScope,
+    mut out: WitResolve,
+) -> DecExtern fails { WitError } {
+    let sort = bc_byte(mut c)?
+    if sort == 0x00u8 {
+        let _ = bc_byte(mut c)? // core sort (0x11 = module)
+        let _ = bc_u32(mut c)?
+        return DecExtern.Other
+    }
+    if sort == 0x01u8 {
+        let tidx = bc_u32(mut c)?.to_u64()
+        if tidx < scope.types.len() {
+            if scope.types[tidx] is DecType.Func { func } {
+                return DecExtern.Func { func: func.clone() }
+            }
+        }
+        return DecExtern.Other
+    }
+    if sort == 0x03u8 {
+        let ty = dec_parse_type_bound(mut c, scope, mut out)?
+        return DecExtern.Type { ty }
+    }
+    if sort == 0x04u8 {
+        let tidx = bc_u32(mut c)?.to_u64()
+        if tidx < scope.types.len() {
+            if scope.types[tidx] is DecType.Component { comp } {
+                return DecExtern.Component { comp: comp.clone() }
+            }
+        }
+        return DecExtern.Other
+    }
+    if sort == 0x05u8 {
+        let tidx = bc_u32(mut c)?.to_u64()
+        if tidx < scope.types.len() {
+            if scope.types[tidx] is DecType.Instance { inst } {
+                return DecExtern.Instance { inst: inst.clone() }
+            }
+        }
+        return DecExtern.Other
+    }
+    if sort == 0x02u8 {
+        let _ = dec_parse_valtype(mut c, scope, mut out)?
+        return DecExtern.Other
+    }
+    fail WitError { message: "unknown component externdesc sort ${sort}", offset: c.pos }
+}
+
+priv fn dec_lookup_outer(parents: [DecScope], cur: DecScope, count: u32, idx: u64) -> DecType {
+    if count == 0u32 {
+        if idx < cur.types.len() { return cur.types[idx].clone() }
+        return DecType.Other
+    }
+    let ci = count.to_u64()
+    if ci <= parents.len() {
+        let p = parents[parents.len() - ci]
+        if idx < p.types.len() { return p.types[idx].clone() }
+    }
+    DecType.Other
+}
+
+priv fn dec_parse_instance_type(
+    mut c: BinCursor,
+    parents: [DecScope],
+    mut out: WitResolve,
+) -> DecInstance fails { WitError } {
+    let n = bc_u32(mut c)?.to_u64()
+    let iscope = DecScope {}
+    let inst = DecInstance {}
+    for _ in 0..n {
+        let dk = bc_byte(mut c)?
+        if dk == 0x00u8 {
+            bc_skip_core_type(mut c)?
+        } else if dk == 0x01u8 {
+            let dt = dec_parse_type_entry(mut c, parents, iscope, mut out)?
+            iscope.types.push(dt)
+        } else if dk == 0x02u8 {
+            let sort = bc_skip_sort(mut c)?
+            let target = bc_byte(mut c)?
+            if target == 0x00u8 {
+                let iidx = bc_u32(mut c)?.to_u64()
+                let ename = bc_str(mut c)?
+                if sort == 0x03u8 {
+                    let found: DecType = if iidx < iscope.instances.len() {
+                        for (tn, ty) in iscope.instances[iidx].types {
+                            if tn == ename { break DecType.Val { ty } }
+                        } else { DecType.Other }
+                    } else { DecType.Other }
+                    iscope.types.push(found)
+                }
+            } else if target == 0x02u8 {
+                let cnt = bc_u32(mut c)?
+                let idx = bc_u32(mut c)?.to_u64()
+                if sort == 0x03u8 {
+                    iscope.types.push(dec_lookup_outer(parents, iscope, cnt, idx))
+                }
+            }
+        } else if dk == 0x04u8 {
+            let ename = bc_extern_name(mut c)?
+            let desc = dec_parse_externdesc(mut c, iscope, mut out)?
+            match desc {
+                DecExtern.Type { ty } => {
+                    iscope.types.push(DecType.Val { ty })
+                    inst.types.push((ename, ty))
+                }
+                DecExtern.Func { func } => {
+                    iscope.funcs.push(func.clone())
+                    inst.funcs.push((ename, func))
+                }
+                DecExtern.Instance { inst: subi } => {
+                    iscope.instances.push(subi)
+                }
+                DecExtern.Component { comp } => {
+                    iscope.components.push(comp)
+                }
+                DecExtern.Other => ()
+            }
+        } else {
+            fail WitError { message: "unknown instance type decl ${dk}", offset: c.pos }
+        }
+    }
+    inst
+}
+
+priv fn dec_parse_component_type(
+    mut c: BinCursor,
+    parents: [DecScope],
+    mut out: WitResolve,
+) -> DecComponent fails { WitError } {
+    let n = bc_u32(mut c)?.to_u64()
+    let cscope = DecScope {}
+    let comp = DecComponent {}
+    let child_parents: Vec<DecScope> = [p.clone() for p in parents]
+    for _ in 0..n {
+        let dk = bc_byte(mut c)?
+        if dk == 0x00u8 {
+            bc_skip_core_type(mut c)?
+        } else if dk == 0x01u8 {
+            let cur_parents: Vec<DecScope> = [p.clone() for p in child_parents]
+            cur_parents.push(cscope.clone())
+            let dt = dec_parse_type_entry(mut c, cur_parents[..], cscope, mut out)?
+            cscope.types.push(dt)
+        } else if dk == 0x02u8 {
+            let sort = bc_skip_sort(mut c)?
+            let target = bc_byte(mut c)?
+            if target == 0x00u8 {
+                let iidx = bc_u32(mut c)?.to_u64()
+                let ename = bc_str(mut c)?
+                if sort == 0x03u8 {
+                    let found: DecType = if iidx < cscope.instances.len() {
+                        for (tn, ty) in cscope.instances[iidx].types {
+                            if tn == ename { break DecType.Val { ty } }
+                        } else { DecType.Other }
+                    } else { DecType.Other }
+                    cscope.types.push(found)
+                }
+            } else if target == 0x02u8 {
+                let cnt = bc_u32(mut c)?
+                let idx = bc_u32(mut c)?.to_u64()
+                if sort == 0x03u8 {
+                    cscope.types.push(dec_lookup_outer(child_parents[..], cscope, cnt, idx))
+                }
+            }
+        } else if dk == 0x03u8 {
+            let iname = bc_extern_name(mut c)?
+            let desc = dec_parse_externdesc(mut c, cscope, mut out)?
+            match desc {
+                DecExtern.Type { ty } => {
+                    cscope.types.push(DecType.Val { ty })
+                    comp.imp_types.push((iname, ty))
+                }
+                DecExtern.Func { func } => {
+                    cscope.funcs.push(func.clone())
+                    comp.imp_funcs.push((iname, func))
+                }
+                DecExtern.Instance { inst } => cscope.instances.push(inst)
+                DecExtern.Component { comp: sc } => cscope.components.push(sc)
+                DecExtern.Other => ()
+            }
+        } else if dk == 0x04u8 {
+            let ename = bc_extern_name(mut c)?
+            let desc = dec_parse_externdesc(mut c, cscope, mut out)?
+            match desc {
+                DecExtern.Type { ty } => {
+                    cscope.types.push(DecType.Val { ty })
+                    comp.exp_types.push((ename, ty))
+                }
+                DecExtern.Func { func } => {
+                    cscope.funcs.push(func.clone())
+                    comp.exp_funcs.push((ename, func))
+                }
+                DecExtern.Instance { inst } => {
+                    cscope.instances.push(inst.clone())
+                    comp.exp_insts.push((ename, inst))
+                }
+                DecExtern.Component { comp: sc } => cscope.components.push(sc)
+                DecExtern.Other => ()
+            }
+        } else {
+            fail WitError { message: "unknown component type decl ${dk}", offset: c.pos }
+        }
+    }
+    comp
+}
+
+priv fn dec_parse_type_entry(
+    mut c: BinCursor,
+    parents: [DecScope],
+    scope: DecScope,
+    mut out: WitResolve,
+) -> DecType fails { WitError } {
+    let tag = bc_byte(mut c)?
+    // Sync (`0x40`) or async (`0x43`) function type.
+    if tag == 0x40u8 || tag == 0x43u8 {
+        let f = dec_parse_func_type(mut c, tag == 0x43u8, scope, mut out)?
+        return DecType.Func { func: f }
+    }
+    // Instance type (`0x42`).
+    if tag == 0x42u8 {
+        let next_parents: Vec<DecScope> = [p.clone() for p in parents]
+        next_parents.push(scope.clone())
+        let inst = dec_parse_instance_type(mut c, next_parents[..], mut out)?
+        return DecType.Instance { inst }
+    }
+    // Component type (`0x41`).
+    if tag == 0x41u8 {
+        let next_parents: Vec<DecScope> = [p.clone() for p in parents]
+        next_parents.push(scope.clone())
+        let comp = dec_parse_component_type(mut c, next_parents[..], mut out)?
+        return DecType.Component { comp }
+    }
+    // Concrete resource type (`0x3F 0x7F [dtor]`).
+    if tag == 0x3Fu8 {
+        let _ = bc_byte(mut c)? // rep (0x7F = i32)
+        let has_dtor = bc_byte(mut c)?
+        if has_dtor == 0x01u8 {
+            let _ = bc_u32(mut c)?
+        }
+        return DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Resource) }
+    }
+    // Defined value types!
+    match tag {
+        0x7Fu8 => DecType.Val { ty: ResolvedType.Bool }
+        0x7Eu8 => DecType.Val { ty: ResolvedType.S8 }
+        0x7Du8 => DecType.Val { ty: ResolvedType.U8 }
+        0x7Cu8 => DecType.Val { ty: ResolvedType.S16 }
+        0x7Bu8 => DecType.Val { ty: ResolvedType.U16 }
+        0x7Au8 => DecType.Val { ty: ResolvedType.S32 }
+        0x79u8 => DecType.Val { ty: ResolvedType.U32 }
+        0x78u8 => DecType.Val { ty: ResolvedType.S64 }
+        0x77u8 => DecType.Val { ty: ResolvedType.U64 }
+        0x76u8 => DecType.Val { ty: ResolvedType.F32 }
+        0x75u8 => DecType.Val { ty: ResolvedType.F64 }
+        0x74u8 => DecType.Val { ty: ResolvedType.Char }
+        0x73u8 => DecType.Val { ty: ResolvedType.String }
+        0x64u8 => DecType.Val { ty: ResolvedType.ErrorContext }
+        0x72u8 => {
+            let nf = bc_u32(mut c)?.to_u64()
+            let fields: Vec<ResolvedField> = []
+            for _ in 0..nf {
+                let fname = bc_str(mut c)?
+                let fty = dec_parse_valtype(mut c, scope, mut out)?
+                fields.push(ResolvedField { name: fname, ty: fty })
+            }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Record { fields }) }
+        }
+        0x71u8 => {
+            let nc = bc_u32(mut c)?.to_u64()
+            let cases: Vec<ResolvedCase> = []
+            for _ in 0..nc {
+                let cname = bc_str(mut c)?
+                let has_ty = bc_byte(mut c)?
+                let cty: Option<ResolvedType> = if has_ty == 0x01u8 {
+                    Option.Some(dec_parse_valtype(mut c, scope, mut out)?)
+                } else { Option.None }
+                let has_ref = bc_byte(mut c)?
+                if has_ref == 0x01u8 { let _ = bc_u32(mut c)? }
+                cases.push(ResolvedCase { name: cname, ty: cty })
+            }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Variant { cases }) }
+        }
+        0x70u8 => {
+            let elem = dec_parse_valtype(mut c, scope, mut out)?
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.List { elem }) }
+        }
+        0x67u8 => {
+            let elem = dec_parse_valtype(mut c, scope, mut out)?
+            let len = bc_u32(mut c)?
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.FixedList { elem, len }) }
+        }
+        0x6Fu8 => {
+            let ne = bc_u32(mut c)?.to_u64()
+            let elems: Vec<ResolvedType> = []
+            for _ in 0..ne { elems.push(dec_parse_valtype(mut c, scope, mut out)?) }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Tuple { elems }) }
+        }
+        0x6Eu8 => {
+            let nf = bc_u32(mut c)?.to_u64()
+            let flags: Vec<str> = []
+            for _ in 0..nf { flags.push(bc_str(mut c)?) }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Flags { flags }) }
+        }
+        0x6Du8 => {
+            let nc = bc_u32(mut c)?.to_u64()
+            let cases: Vec<str> = []
+            for _ in 0..nc { cases.push(bc_str(mut c)?) }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Enum { cases }) }
+        }
+        0x6Bu8 => {
+            let elem = dec_parse_valtype(mut c, scope, mut out)?
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Option { elem }) }
+        }
+        0x6Au8 => {
+            let has_ok = bc_byte(mut c)?
+            let ok: Option<ResolvedType> = if has_ok == 0x01u8 { Option.Some(dec_parse_valtype(mut c, scope, mut out)?) } else { Option.None }
+            let has_err = bc_byte(mut c)?
+            let err: Option<ResolvedType> = if has_err == 0x01u8 { Option.Some(dec_parse_valtype(mut c, scope, mut out)?) } else { Option.None }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Result { ok, err }) }
+        }
+        0x69u8 => {
+            let ridx = bc_u32(mut c)?.to_u64()
+            let rtid = dec_expect_res_tid(scope, ridx, c.pos)?
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Own { resource: rtid }) }
+        }
+        0x68u8 => {
+            let ridx = bc_u32(mut c)?.to_u64()
+            let rtid = dec_expect_res_tid(scope, ridx, c.pos)?
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Borrow { resource: rtid }) }
+        }
+        0x66u8 => {
+            let has_el = bc_byte(mut c)?
+            let elem: Option<ResolvedType> = if has_el == 0x01u8 { Option.Some(dec_parse_valtype(mut c, scope, mut out)?) } else { Option.None }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Stream { elem }) }
+        }
+        0x65u8 => {
+            let has_el = bc_byte(mut c)?
+            let elem: Option<ResolvedType> = if has_el == 0x01u8 { Option.Some(dec_parse_valtype(mut c, scope, mut out)?) } else { Option.None }
+            DecType.Val { ty: dec_alloc_res_type(mut out, ResolvedTypeDefKind.Future { elem }) }
+        }
+        _ => fail WitError { message: "unknown component type tag ${tag}", offset: c.pos }
+    }
+}
+
+priv fn dec_expect_res_tid(scope: DecScope, ridx: u64, pos: u64) -> u32 fails { WitError } {
+    if ridx < scope.types.len() {
+        if scope.types[ridx] is DecType.Val { ty: ResolvedType.Id { id } } {
+            return id
+        }
+    }
+    fail WitError { message: "own/borrow resource type index ${ridx} is not a resource", offset: pos }
+}
+
+/// Remap `ResolvedType` IDs through `sub_map` when instantiating a nested shim component
+/// (so `import-type-X` aliases inside the nested component resolve to the outer component's real types).
+priv fn dec_remap_type(mut out: WitResolve, ty: ResolvedType, sub_map: Map<u32, ResolvedType>) -> ResolvedType {
+    let ResolvedType.Id { id } = ty else { return ty }
+    if sub_map.get_cloned(id) is Option.Some(mapped) {
+        return mapped
+    }
+    if id.to_u64() >= out.types.len() { return ty }
+    let td = out.types[id.to_u64()].clone()
+    let changed = false
+    let nkind: ResolvedTypeDefKind = match td.kind {
+        ResolvedTypeDefKind.Own { resource } => {
+            let nr = match sub_map.get_cloned(resource) {
+                Option.Some(ResolvedType.Id { id: nid }) => { changed = true; nid }
+                _ => resource
+            }
+            ResolvedTypeDefKind.Own { resource: nr }
+        }
+        ResolvedTypeDefKind.Borrow { resource } => {
+            let nr = match sub_map.get_cloned(resource) {
+                Option.Some(ResolvedType.Id { id: nid }) => { changed = true; nid }
+                _ => resource
+            }
+            ResolvedTypeDefKind.Borrow { resource: nr }
+        }
+        ResolvedTypeDefKind.List { elem } => {
+            let ne = dec_remap_type(mut out, elem, sub_map)
+            if ne != elem { changed = true }
+            ResolvedTypeDefKind.List { elem: ne }
+        }
+        ResolvedTypeDefKind.FixedList { elem, len } => {
+            let ne = dec_remap_type(mut out, elem, sub_map)
+            if ne != elem { changed = true }
+            ResolvedTypeDefKind.FixedList { elem: ne, len }
+        }
+        ResolvedTypeDefKind.Option { elem } => {
+            let ne = dec_remap_type(mut out, elem, sub_map)
+            if ne != elem { changed = true }
+            ResolvedTypeDefKind.Option { elem: ne }
+        }
+        ResolvedTypeDefKind.Result { ok, err } => {
+            let nok: Option<ResolvedType> = match ok {
+                Option.Some(t) => { let nt = dec_remap_type(mut out, t, sub_map); if nt != t { changed = true }; Option.Some(nt) }
+                Option.None => Option.None
+            }
+            let nerr: Option<ResolvedType> = match err {
+                Option.Some(t) => { let nt = dec_remap_type(mut out, t, sub_map); if nt != t { changed = true }; Option.Some(nt) }
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Result { ok: nok, err: nerr }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            let ne: Vec<ResolvedType> = []
+            for e in elems {
+                let re = dec_remap_type(mut out, e, sub_map)
+                if re != e { changed = true }
+                ne.push(re)
+            }
+            ResolvedTypeDefKind.Tuple { elems: ne }
+        }
+        ResolvedTypeDefKind.Future { elem } => {
+            let ne: Option<ResolvedType> = match elem {
+                Option.Some(t) => { let nt = dec_remap_type(mut out, t, sub_map); if nt != t { changed = true }; Option.Some(nt) }
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Future { elem: ne }
+        }
+        ResolvedTypeDefKind.Stream { elem } => {
+            let ne: Option<ResolvedType> = match elem {
+                Option.Some(t) => { let nt = dec_remap_type(mut out, t, sub_map); if nt != t { changed = true }; Option.Some(nt) }
+                Option.None => Option.None
+            }
+            ResolvedTypeDefKind.Stream { elem: ne }
+        }
+        ResolvedTypeDefKind.Record { fields } => {
+            let nf: Vec<ResolvedField> = []
+            for f in fields {
+                let rt = dec_remap_type(mut out, f.ty, sub_map)
+                if rt != f.ty { changed = true }
+                nf.push(ResolvedField { name: f.name.clone(), ty: rt })
+            }
+            ResolvedTypeDefKind.Record { fields: nf }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            let nc: Vec<ResolvedCase> = []
+            for cs in cases {
+                let rt: Option<ResolvedType> = match cs.ty {
+                    Option.Some(t) => { let nt = dec_remap_type(mut out, t, sub_map); if nt != t { changed = true }; Option.Some(nt) }
+                    Option.None => Option.None
+                }
+                nc.push(ResolvedCase { name: cs.name.clone(), ty: rt })
+            }
+            ResolvedTypeDefKind.Variant { cases: nc }
+        }
+        other => other
+    }
+    if !changed { return ty }
+    dec_alloc_res_type(mut out, nkind)
+}
+
+priv fn dec_remap_func(mut out: WitResolve, f: ResolvedFunc, sub_map: Map<u32, ResolvedType>) -> ResolvedFunc {
+    let np: Vec<ResolvedField> = []
+    for p in f.params {
+        np.push(ResolvedField { name: p.name.clone(), ty: dec_remap_type(mut out, p.ty, sub_map) })
+    }
+    let nr: Option<ResolvedType> = match f.result {
+        Option.Some(rt) => Option.Some(dec_remap_type(mut out, rt, sub_map))
+        Option.None => Option.None
+    }
+    ResolvedFunc { name: f.name.clone(), kind: f.kind, is_async: f.is_async, resource: f.resource, params: np, result: nr }
+}
+
+priv fn dec_skip_canon_entry(mut c: BinCursor, mut scope: DecScope) fails { WitError } {
+    let op = bc_byte(mut c)?
+    if op == 0x00u8 {
+        // canon lift: 0x00 0x00 <core_func> <opts> <type_idx>
+        let _ = bc_byte(mut c)? // 0x00
+        let _ = bc_u32(mut c)?
+        bc_skip_canon_opts(mut c)?
+        let tidx = bc_u32(mut c)?.to_u64()
+        let f = if tidx < scope.types.len() {
+            match scope.types[tidx] {
+                DecType.Func { func } => func.clone()
+                _ => ResolvedFunc { name: "" }
+            }
+        } else { ResolvedFunc { name: "" } }
+        scope.funcs.push(f)
+    } else if op == 0x01u8 {
+        // canon lower: 0x01 0x00 <func> <opts>
+        let _ = bc_byte(mut c)?
+        let _ = bc_u32(mut c)?
+        bc_skip_canon_opts(mut c)?
+    } else if op == 0x02u8 || op == 0x03u8 || op == 0x04u8
+        || op == 0x0Eu8 || op == 0x13u8 || op == 0x14u8
+        || op == 0x15u8 || op == 0x1Au8 || op == 0x1Bu8
+    {
+        // resource.{new,drop,rep}, stream.{new,drop-readable,drop-writable}, future.{new,drop-readable,drop-writable} -> single u32 idx
+        let _ = bc_u32(mut c)?
+    } else if op == 0x05u8 || op == 0x0Du8 || op == 0x1Eu8 || op == 0x1Fu8 || op == 0x22u8 || op == 0x23u8 || op == 0x24u8 || op == 0x25u8 {
+        // task.cancel (0x05), subtask.drop (0x0D), error-context.drop (0x1E), waitable-set.new (0x1F),
+        // waitable-set.drop (0x22), waitable.join (0x23), backpressure.inc (0x24), backpressure.dec (0x25) -> 0 bytes
+    } else if op == 0x06u8 {
+        // subtask.cancel -> async byte
+        let _ = bc_byte(mut c)?
+    } else if op == 0x07u8 {
+        // resource.drop async (0x07) -> single u32 idx
+        let _ = bc_u32(mut c)?
+    } else if op == 0x08u8 {
+        // backpressure.set -> 0 bytes
+    } else if op == 0x09u8 {
+        // task.return: resultlist + opts
+        let rdisc = bc_byte(mut c)?
+        if rdisc == 0x00u8 {
+            let b = bc_byte(mut c)?
+            if b < 0x64u8 || b > 0x7Fu8 {
+                c.pos = c.pos - 1u64
+                let _ = bc_u32(mut c)?
+            }
+        } else if rdisc == 0x01u8 {
+            let nr = bc_u32(mut c)?.to_u64()
+            for _ in 0..nr {
+                let _ = bc_str(mut c)?
+                let b = bc_byte(mut c)?
+                if b < 0x64u8 || b > 0x7Fu8 { c.pos = c.pos - 1u64; let _ = bc_u32(mut c)? }
+            }
+        }
+        bc_skip_canon_opts(mut c)?
+    } else if op == 0x0Au8 || op == 0x0Bu8 {
+        // context.get / context.set -> valtype byte + slot u32
+        let _ = bc_byte(mut c)?
+        let _ = bc_u32(mut c)?
+    } else if op == 0x0Cu8 {
+        // thread.yield -> cancellable byte
+        let _ = bc_byte(mut c)?
+    } else if op == 0x0Fu8 || op == 0x10u8 || op == 0x16u8 || op == 0x17u8 {
+        // stream.read/write, future.read/write -> ty_idx + opts
+        let _ = bc_u32(mut c)?
+        bc_skip_canon_opts(mut c)?
+    } else if op == 0x11u8 || op == 0x12u8 || op == 0x18u8 || op == 0x19u8 {
+        // stream/future cancel-read/cancel-write -> ty_idx + async byte
+        let _ = bc_u32(mut c)?
+        let _ = bc_byte(mut c)?
+    } else if op == 0x1Cu8 || op == 0x1Du8 {
+        // error-context.new (0x1C), error-context.debug-message (0x1D) -> opts
+        bc_skip_canon_opts(mut c)?
+    } else if op == 0x20u8 || op == 0x21u8 {
+        // waitable-set.wait (0x20), waitable-set.poll (0x21) -> async byte + mem u32
+        let _ = bc_byte(mut c)?
+        let _ = bc_u32(mut c)?
+    } else {
+        fail WitError { message: "unrecognized canonical opcode 0x${op}", offset: c.pos }
+    }
+}
+
+/// Decode a component binary (`\0asm\x0d\x00\x01\x00`) into a [[DecScope]].
+priv fn dec_component_body(
+    bytes: [u8],
+    parents: [DecScope],
+    mut out: WitResolve,
+) -> DecScope fails { WitError } {
+    if bytes.len() < 8u64 || bytes[0] != 0x00u8 || bytes[1] != 0x61u8 || bytes[2] != 0x73u8 || bytes[3] != 0x6Du8 {
+        fail WitError { message: "not a valid WebAssembly binary (missing \\0asm header)" }
+    }
+    if bytes[4] == 0x01u8 && bytes[5] == 0x00u8 && bytes[6] == 0x00u8 && bytes[7] == 0x00u8 {
+        fail WitError { message: "expected a WebAssembly Component binary (layer 0x0d/0x01), found a core WebAssembly module" }
+    }
+    if bytes[4] != 0x0Du8 || bytes[5] != 0x00u8 || bytes[6] != 0x01u8 || bytes[7] != 0x00u8 {
+        fail WitError { message: "unsupported WebAssembly Component binary version header" }
+    }
+    let c = BinCursor { bytes, pos: 8u64 }
+    let scope = DecScope {}
+
+    while !bc_eof(c) {
+        let sec_id = bc_byte(mut c)?
+        let sec_len = bc_u32(mut c)?.to_u64()
+        let sec_end = c.pos + sec_len
+        if sec_end > c.bytes.len() {
+            fail WitError { message: "component section ${sec_id} length ${sec_len} exceeds EOF", offset: c.pos }
+        }
+        if sec_id == 0u8 || sec_id == 1u8 || sec_id == 2u8 || sec_id == 3u8 || sec_id == 9u8 {
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 4u8 {
+            // Nested component binary!
+            let sub_bytes = bc_slice(mut c, sec_len)?
+            let next_parents: Vec<DecScope> = [p.clone() for p in parents]
+            next_parents.push(scope.clone())
+            let sub_scope = dec_component_body(sub_bytes[..], next_parents[..], mut out)?
+            let dc = DecComponent {}
+            for (iname, ext) in sub_scope.imports {
+                match ext {
+                    DecExtern.Type { ty } => dc.imp_types.push((iname.clone(), ty))
+                    DecExtern.Func { func } => dc.imp_funcs.push((iname.clone(), func.clone()))
+                    _ => ()
+                }
+            }
+            for (ename, ext) in sub_scope.exports {
+                match ext {
+                    DecExtern.Type { ty } => dc.exp_types.push((ename.clone(), ty))
+                    DecExtern.Func { func } => dc.exp_funcs.push((ename.clone(), func.clone()))
+                    DecExtern.Instance { inst } => dc.exp_insts.push((ename.clone(), inst.clone()))
+                    _ => ()
+                }
+            }
+            scope.components.push(dc)
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 5u8 {
+            // Component instance section
+            let count = bc_u32(mut c)?.to_u64()
+            for _ in 0..count {
+                let kind = bc_byte(mut c)?
+                if kind == 0x00u8 {
+                    let comp_idx = bc_u32(mut c)?.to_u64()
+                    let nargs = bc_u32(mut c)?.to_u64()
+                    let arg_types: Map<str, ResolvedType> = Map.new()
+                    for _ in 0..nargs {
+                        let aname = bc_str(mut c)?
+                        let asort = bc_skip_sort(mut c)?
+                        let aidx = bc_u32(mut c)?.to_u64()
+                        if asort == 0x03u8 && aidx < scope.types.len() {
+                            if scope.types[aidx] is DecType.Val { ty } {
+                                arg_types.insert(aname, ty)
+                            }
+                        }
+                    }
+                    let inst = DecInstance {}
+                    if comp_idx < scope.components.len() {
+                        let comp = scope.components[comp_idx].clone()
+                        let sub_map: Map<u32, ResolvedType> = Map.new()
+                        for (iname, ity) in comp.imp_types {
+                            if ity is ResolvedType.Id { id: imp_id } {
+                                if arg_types.get_cloned_str(iname) is Option.Some(outer_ty) {
+                                    sub_map.insert(imp_id, outer_ty)
+                                }
+                            }
+                        }
+                        for (ename, ety) in comp.exp_types {
+                            inst.types.push((ename.clone(), dec_remap_type(mut out, ety, sub_map)))
+                        }
+                        for (ename, ef) in comp.exp_funcs {
+                            inst.funcs.push((ename.clone(), dec_remap_func(mut out, ef, sub_map)))
+                        }
+                    }
+                    scope.instances.push(inst)
+                } else if kind == 0x01u8 {
+                    let nexps = bc_u32(mut c)?.to_u64()
+                    let inst = DecInstance {}
+                    for _ in 0..nexps {
+                        let ename = bc_extern_name(mut c)?
+                        let esort = bc_skip_sort(mut c)?
+                        let eidx = bc_u32(mut c)?.to_u64()
+                        if esort == 0x03u8 && eidx < scope.types.len() {
+                            if scope.types[eidx] is DecType.Val { ty } {
+                                inst.types.push((ename, ty))
+                            }
+                        } else if esort == 0x01u8 && eidx < scope.funcs.len() {
+                            inst.funcs.push((ename, scope.funcs[eidx].clone()))
+                        }
+                    }
+                    scope.instances.push(inst)
+                } else {
+                    fail WitError { message: "unknown component instance kind ${kind}", offset: c.pos }
+                }
+            }
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 6u8 {
+            // Alias section
+            let count = bc_u32(mut c)?.to_u64()
+            for _ in 0..count {
+                let sort = bc_skip_sort(mut c)?
+                let target = bc_byte(mut c)?
+                if target == 0x00u8 {
+                    let iidx = bc_u32(mut c)?.to_u64()
+                    let ename = bc_str(mut c)?
+                    if sort == 0x03u8 {
+                        let found: DecType = if iidx < scope.instances.len() {
+                            for (tn, ty) in scope.instances[iidx].types {
+                                if tn == ename { break DecType.Val { ty } }
+                            } else { DecType.Other }
+                        } else { DecType.Other }
+                        scope.types.push(found)
+                    } else if sort == 0x01u8 {
+                        let found: ResolvedFunc = if iidx < scope.instances.len() {
+                            for (fnm, f) in scope.instances[iidx].funcs {
+                                if fnm == ename { break f.clone() }
+                            } else { ResolvedFunc { name: ename } }
+                        } else { ResolvedFunc { name: ename } }
+                        scope.funcs.push(found)
+                    } else if sort == 0x05u8 {
+                        scope.instances.push(DecInstance {})
+                    } else if sort == 0x04u8 {
+                        scope.components.push(DecComponent {})
+                    }
+                } else if target == 0x01u8 {
+                    let _ = bc_u32(mut c)?
+                    let _ = bc_str(mut c)?
+                } else if target == 0x02u8 {
+                    let cnt = bc_u32(mut c)?
+                    let idx = bc_u32(mut c)?.to_u64()
+                    if sort == 0x03u8 {
+                        scope.types.push(dec_lookup_outer(parents, scope, cnt, idx))
+                    } else if sort == 0x04u8 {
+                        scope.components.push(DecComponent {})
+                    }
+                } else {
+                    fail WitError { message: "unknown alias target ${target}", offset: c.pos }
+                }
+            }
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 7u8 {
+            // Component type section
+            let count = bc_u32(mut c)?.to_u64()
+            for _ in 0..count {
+                let dt = dec_parse_type_entry(mut c, parents, scope, mut out)?
+                scope.types.push(dt)
+            }
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 8u8 {
+            // Canonical section: only `canon lift` defines a component func; resync safely to `sec_end`
+            // if a newer component spec introduces a core-only canonical builtin we do not need for WIT.
+            let count = bc_u32(mut c)?.to_u64()
+            let _ok: bool = try {
+                for _ in 0..count {
+                    dec_skip_canon_entry(mut c, mut scope)?
+                }
+                true
+            } catch { WitError { .. } => false }
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 10u8 {
+            // Component import section
+            let count = bc_u32(mut c)?.to_u64()
+            for _ in 0..count {
+                let iname = bc_extern_name(mut c)?
+                let desc = dec_parse_externdesc(mut c, scope, mut out)?
+                match desc {
+                    DecExtern.Type { ty } => scope.types.push(DecType.Val { ty })
+                    DecExtern.Func { func } => scope.funcs.push(func.clone())
+                    DecExtern.Instance { inst } => scope.instances.push(inst.clone())
+                    DecExtern.Component { comp } => scope.components.push(comp.clone())
+                    DecExtern.Other => ()
+                }
+                scope.imports.push((iname, desc))
+            }
+            c.pos = sec_end
+            continue
+        }
+        if sec_id == 11u8 {
+            // Component export section
+            let count = bc_u32(mut c)?.to_u64()
+            for _ in 0..count {
+                let ename = bc_extern_name(mut c)?
+                let sort = bc_skip_sort(mut c)?
+                let idx = bc_u32(mut c)?.to_u64()
+                let has_desc = bc_byte(mut c)?
+                let ascribed: Option<DecExtern> = if has_desc == 0x01u8 {
+                    Option.Some(dec_parse_externdesc(mut c, scope, mut out)?)
+                } else { Option.None }
+                let ext: DecExtern = match ascribed {
+                    Option.Some(ae) => ae
+                    Option.None => if sort == 0x03u8 && idx < scope.types.len() {
+                        match scope.types[idx] {
+                            DecType.Val { ty } => DecExtern.Type { ty }
+                            DecType.Component { comp } => DecExtern.Component { comp: comp.clone() }
+                            DecType.Instance { inst } => DecExtern.Instance { inst: inst.clone() }
+                            DecType.Func { func } => DecExtern.Func { func: func.clone() }
+                            DecType.Other => DecExtern.Other
+                        }
+                    } else if sort == 0x01u8 && idx < scope.funcs.len() {
+                        DecExtern.Func { func: scope.funcs[idx].clone() }
+                    } else if sort == 0x05u8 && idx < scope.instances.len() {
+                        DecExtern.Instance { inst: scope.instances[idx].clone() }
+                    } else if sort == 0x04u8 && idx < scope.components.len() {
+                        DecExtern.Component { comp: scope.components[idx].clone() }
+                    } else { DecExtern.Other }
+                }
+                // Per Component Model binary spec, every export appends to its sort's index space!
+                if sort == 0x03u8 {
+                    match ext {
+                        DecExtern.Type { ty } => scope.types.push(DecType.Val { ty })
+                        _ => scope.types.push(DecType.Other)
+                    }
+                } else if sort == 0x01u8 {
+                    match ext {
+                        DecExtern.Func { func } => scope.funcs.push(func.clone())
+                        _ => scope.funcs.push(ResolvedFunc { name: ename.clone() })
+                    }
+                } else if sort == 0x05u8 {
+                    match ext {
+                        DecExtern.Instance { inst } => scope.instances.push(inst.clone())
+                        _ => scope.instances.push(DecInstance {})
+                    }
+                } else if sort == 0x04u8 {
+                    match ext {
+                        DecExtern.Component { comp } => scope.components.push(comp.clone())
+                        _ => scope.components.push(DecComponent {})
+                    }
+                }
+                scope.exports.push((ename, ext))
+            }
+            c.pos = sec_end
+            continue
+        }
+        c.pos = sec_end
+    }
+    scope
+}
+
+/// Parse a canonical WIT interface name (`"ns:pkg/iface@ver"` or `"iface"`) into `(Option<WitPkgName>, name)`.
+priv fn dec_parse_iface_name(full: str) -> (Option<WitPkgName>, str) {
+    let colon: Option<u64> = for i in 0..full.len() { if full.byte(i) == 58u8 { break Option.Some(i) } } else { Option.None }
+    let slash: Option<u64> = for i in 0..full.len() { if full.byte(i) == 47u8 { break Option.Some(i) } } else { Option.None }
+    match (colon, slash) {
+        (Option.Some(ci), Option.Some(si)) if ci < si => {
+            let ns = full[0..ci].clone()
+            let pkg = full[(ci + 1u64)..si].clone()
+            let rest = full[(si + 1u64)..full.len()].clone()
+            let at: Option<u64> = for i in 0..rest.len() { if rest.byte(i) == 64u8 { break Option.Some(i) } } else { Option.None }
+            match at {
+                Option.Some(ai) => {
+                    let iname = rest[0..ai].clone()
+                    let ver = rest[(ai + 1u64)..rest.len()].clone()
+                    (Option.Some(WitPkgName { ns, name: pkg, version: Option.Some(ver) }), iname)
+                }
+                Option.None => (Option.Some(WitPkgName { ns, name: pkg, version: Option.None }), rest)
+            }
+        }
+        _ => (Option.None, full.clone())
+    }
+}
+
+/// Classify a decoded component instance function name (`[constructor]r`, `[method]r.m`,
+/// `[async method]r.m`, `[static]r.s`, `[async static]r.s`, `[async]f`, or freestanding).
+priv fn dec_classify_func(raw_name: str, base: ResolvedFunc, iface_types: Map<str, u32>) -> ResolvedFunc {
+    if raw_name.starts_with("[constructor]") {
+        let rname = raw_name[13..raw_name.len()].clone()
+        let rtid = iface_types.get_cloned_str(rname)
+        return ResolvedFunc {
+            name: rname,
+            kind: WitFuncKind.Constructor,
+            is_async: base.is_async,
+            resource: rtid,
+            params: base.params.clone(),
+            result: base.result,
+        }
+    }
+    if raw_name.starts_with("[async method]") || raw_name.starts_with("[method]") {
+        let prefix_len: u64 = if raw_name.starts_with("[async method]") { 14u64 } else { 8u64 }
+        let is_async = base.is_async || prefix_len == 14u64
+        let rest = raw_name[prefix_len..raw_name.len()].clone()
+        let dot: Option<u64> = for i in 0..rest.len() { if rest.byte(i) == 46u8 { break Option.Some(i) } } else { Option.None }
+        if dot is Option.Some(di) {
+            let rname = rest[0..di].clone()
+            let mname = rest[(di + 1u64)..rest.len()].clone()
+            let rtid = iface_types.get_cloned_str(rname)
+            return ResolvedFunc {
+                name: mname,
+                kind: WitFuncKind.Method,
+                is_async,
+                resource: rtid,
+                params: base.params.clone(),
+                result: base.result,
+            }
+        }
+    }
+    if raw_name.starts_with("[async static]") || raw_name.starts_with("[static]") {
+        let prefix_len: u64 = if raw_name.starts_with("[async static]") { 14u64 } else { 8u64 }
+        let is_async = base.is_async || prefix_len == 14u64
+        let rest = raw_name[prefix_len..raw_name.len()].clone()
+        let dot: Option<u64> = for i in 0..rest.len() { if rest.byte(i) == 46u8 { break Option.Some(i) } } else { Option.None }
+        if dot is Option.Some(di) {
+            let rname = rest[0..di].clone()
+            let sname = rest[(di + 1u64)..rest.len()].clone()
+            let rtid = iface_types.get_cloned_str(rname)
+            return ResolvedFunc {
+                name: sname,
+                kind: WitFuncKind.Static,
+                is_async,
+                resource: rtid,
+                params: base.params.clone(),
+                result: base.result,
+            }
+        }
+    }
+    let clean_name = if raw_name.starts_with("[async]") { raw_name[7..raw_name.len()].clone() } else { raw_name.clone() }
+    let is_async = base.is_async || raw_name.starts_with("[async]")
+    ResolvedFunc {
+        name: clean_name,
+        kind: WitFuncKind.Freestanding,
+        is_async,
+        resource: Option.None,
+        params: base.params.clone(),
+        result: base.result,
+    }
+}
+
+priv fn dec_register_instance(mut out: WitResolve, full_name: str, inst: DecInstance) -> u32 {
+    let (pkg, iname) = dec_parse_iface_name(full_name)
+    let iid = out.interfaces.len().to_u32()
+    let itypes: Map<str, u32> = Map.new()
+    for (tname, ty) in inst.types {
+        match ty {
+            ResolvedType.Id { id } => {
+                if id.to_u64() < out.types.len() {
+                    let is_nominal = match out.types[id.to_u64()].kind {
+                        ResolvedTypeDefKind.Record { .. }
+                        | ResolvedTypeDefKind.Variant { .. }
+                        | ResolvedTypeDefKind.Enum { .. }
+                        | ResolvedTypeDefKind.Flags { .. }
+                        | ResolvedTypeDefKind.Resource => true
+                        _ => false
+                    }
+                    if is_nominal && out.types[id.to_u64()].iface is Option.None {
+                        out.types[id.to_u64()].name = Option.Some(tname.clone())
+                        out.types[id.to_u64()].iface = Option.Some(iid)
+                        itypes.insert(tname.clone(), id)
+                    } else {
+                        // Already owned by an earlier interface (`use`-alias) OR an anonymous
+                        // structural type (`result<...>`, `list<...>`, `option<...>`, `tuple<...>`)
+                        // exported under a name (`type foo = result<...>;`) -> wrap in Alias!
+                        let aid = out.types.len().to_u32()
+                        out.types.push(ResolvedTypeDef {
+                            name: Option.Some(tname.clone()),
+                            iface: Option.Some(iid),
+                            kind: ResolvedTypeDefKind.Alias { target: ResolvedType.Id { id } },
+                        })
+                        itypes.insert(tname.clone(), aid)
+                    }
+                }
+            }
+            prim => {
+                let aid = out.types.len().to_u32()
+                out.types.push(ResolvedTypeDef {
+                    name: Option.Some(tname.clone()),
+                    iface: Option.Some(iid),
+                    kind: ResolvedTypeDefKind.Alias { target: prim },
+                })
+                itypes.insert(tname.clone(), aid)
+            }
+        }
+    }
+    let ifuncs: Vec<ResolvedFunc> = []
+    for (fname, f) in inst.funcs {
+        ifuncs.push(dec_classify_func(fname, f, itypes))
+    }
+    out.interfaces.push(ResolvedInterface { pkg, name: iname, types: itypes, funcs: ifuncs })
+    iid
+}
+
+/// Decode a WebAssembly Component binary (`\0asm\x0d\x00\x01\x00`) into a canonical [[WitResolve]].
+pub fn decode_component_wit(bytes: [u8]) -> WitResolve fails { WitError } {
+    let out = WitResolve {}
+    let no_parents: [DecScope; 0] = []
+    let scope = dec_component_body(bytes, no_parents[..], mut out)?
+
+    let w_imports: Vec<(str, ResolvedWorldEntry)> = []
+    let w_exports: Vec<(str, ResolvedWorldEntry)> = []
+    for (iname, ext) in scope.imports {
+        match ext {
+            DecExtern.Instance { inst } => {
+                let iid = dec_register_instance(mut out, iname, inst)
+                w_imports.push((iname.clone(), ResolvedWorldEntry.Interface { id: iid }))
+            }
+            DecExtern.Func { func } => {
+                let rf = ResolvedFunc {
+                    name: iname.clone(),
+                    kind: func.kind,
+                    is_async: func.is_async,
+                    resource: func.resource,
+                    params: func.params.clone(),
+                    result: func.result,
+                }
+                w_imports.push((iname.clone(), ResolvedWorldEntry.Func { func: rf }))
+            }
+            DecExtern.Type { ty } => {
+                if ty is ResolvedType.Id { id } {
+                    if id.to_u64() < out.types.len() && out.types[id.to_u64()].name is Option.None {
+                        out.types[id.to_u64()].name = Option.Some(iname.clone())
+                    }
+                    w_imports.push((iname.clone(), ResolvedWorldEntry.Type { id }))
+                }
+            }
+            _ => ()
+        }
+    }
+    for (ename, ext) in scope.exports {
+        match ext {
+            DecExtern.Instance { inst } => {
+                let iid = dec_register_instance(mut out, ename, inst)
+                w_exports.push((ename.clone(), ResolvedWorldEntry.Interface { id: iid }))
+            }
+            DecExtern.Func { func } => {
+                let rf = ResolvedFunc {
+                    name: ename.clone(),
+                    kind: func.kind,
+                    is_async: func.is_async,
+                    resource: func.resource,
+                    params: func.params.clone(),
+                    result: func.result,
+                }
+                w_exports.push((ename.clone(), ResolvedWorldEntry.Func { func: rf }))
+            }
+            DecExtern.Type { ty } => {
+                if ty is ResolvedType.Id { id } {
+                    if id.to_u64() < out.types.len() && out.types[id.to_u64()].name is Option.None {
+                        out.types[id.to_u64()].name = Option.Some(ename.clone())
+                    }
+                    w_exports.push((ename.clone(), ResolvedWorldEntry.Type { id }))
+                }
+            }
+            _ => ()
+        }
+    }
+
+    out.worlds.push(ResolvedWorld {
+        pkg: Option.Some(WitPkgName { ns: "root", name: "component", version: Option.None }),
+        name: "root",
+        imports: w_imports,
+        exports: w_exports,
+    })
+    out
+}
+
+/// Invert a resolved world so every exported interface/function becomes an **import** (dropping the
+/// original world's imports). Useful when `package.blood` points to a compiled provider `.wasm`
+/// component (`Wit { path: "provider.wasm", invert: true }`) whose exports you want to import and call!
+pub fn invert_wit_world(res: WitResolve, world_id: u32) -> WitResolve {
+    let dst = res.clone()
+    if world_id.to_u64() < dst.worlds.len() {
+        let exps = dst.worlds[world_id.to_u64()].exports.clone()
+        dst.worlds[world_id.to_u64()].imports = exps
+        dst.worlds[world_id.to_u64()].exports = []
+    }
+    dst
+}

@@ -1,0 +1,483 @@
+/// Automatic Canonical ABI bridge generator for native Component Model imports & exports.
+///
+/// Reuses `bindgen_cabi.blood`'s canonical lowering/lifting codegen to emit zero-`std.Unsafe`
+/// virtual `.blood` bridge files per namespace:
+/// - For Code-First `@component_import` services: private `@wasm_import` raw service +
+///   `pub layer <Service>.Live: <Service>` (converting `Result` <-> `fails { E }` when used).
+/// - For Code-First imported `@component_resource` `linear struct`s: `pub fn R.close(move r: R)`.
+/// - For BOTH Code-First and WIT-First `@component_export` layers: `@wasm_export` + `cabi_post_*`
+///   adapters invoking `provide { <Layer>, <imported Live layers...> } { <Service>.op(...) }`.
+namespace blood.wit;
+
+priv fn bridge_make_ctx(synth: SynthesizedComponent, target_os: str) -> GenCtx {
+    let flags_fields: Map<u32, str> = Map.new()
+    for (tid, (ff, _)) in synth.flags_info.entries() {
+        flags_fields.insert(tid, ff.clone())
+    }
+    let res_modes: Map<u32, ResBridgeMode> = Map.new()
+    for r in synth.resources {
+        if r.is_exported {
+            let rident = wit_to_snake_raw(r.wit_name)
+            let raw_svc = "__CompRawExpRes_${r.res_tid}"
+            let tbl_fn = "__comp_res_table_${r.res_tid}"
+            let take_own_fn = "__comp_res_take_own_${r.res_tid}"
+            res_modes.insert(r.res_tid, ResBridgeMode.ExportedGuest {
+                table_fn: tbl_fn,
+                raw_svc,
+                res_ident: rident,
+                take_own_fn,
+            })
+        } else {
+            let eff_ns = if r.ns == "" { synth.pkg_name } else { r.ns }
+            res_modes.insert(r.res_tid, ResBridgeMode.CodeFirstImport {
+                handle_field: r.handle_field.clone(),
+                into_raw_fn: "${eff_ns}.__comp_res_into_raw_${r.res_tid}",
+            })
+        }
+    }
+    GenCtx {
+        res: synth.resolve.clone(),
+        opts: BindgenOptions {
+            namespace_name: synth.pkg_name.clone(),
+            target_os: target_os.clone(),
+            priv_raw: true,
+            emit_exports: true,
+        },
+        type_names: synth.blood_type_names.clone(),
+        iface_svc_names: Map.new(),
+        iface_fn_prefixes: Map.new(),
+        member_names: synth.blood_member_names.clone(),
+        variant_fields: synth.blood_variant_fields.clone(),
+        flags_fields,
+        res_modes,
+        use_type_helpers: true,
+    }
+}
+
+priv fn bridge_push_ns(n: str, pkg_name: str, mut seen_ns: Set<str>, mut ns_order: Vec<str>) {
+    let eff = if n == "" { pkg_name.clone() } else { n.clone() }
+    if seen_ns.insert(eff.clone()) { ns_order.push(eff) }
+}
+
+/// Generate one virtual `.blood` bridge file per Blood namespace referenced by `synth`.
+/// Returns `Vec<(namespace_name, generated_blood_source)>` in deterministic order.
+pub fn generate_component_bridges(synth: SynthesizedComponent, target_os: str = "wasip2") -> Vec<(str, str)> {
+    let ns_order: Vec<str> = []
+    let seen_ns = Set.new<str>()
+    for imp in synth.imports {
+        if !imp.is_wit_first { bridge_push_ns(imp.ns, synth.pkg_name, mut seen_ns, mut ns_order) }
+    }
+    for r in synth.resources {
+        if !r.is_exported && r.is_linear && !r.has_user_close { bridge_push_ns(r.ns, synth.pkg_name, mut seen_ns, mut ns_order) }
+        if r.is_exported { bridge_push_ns(r.ns, synth.pkg_name, mut seen_ns, mut ns_order) }
+    }
+    for exp in synth.exports {
+        bridge_push_ns(exp.ns, synth.pkg_name, mut seen_ns, mut ns_order)
+    }
+
+    // Collect all imported `.Live` layer names (both Code-First & WIT-First!) so exported bridges provide them automatically!
+    let live_layers: Vec<str> = []
+    let seen_live = Set.new<str>()
+    for imp in synth.imports {
+        let live_path = "${imp.svc_full}.Live"
+        if seen_live.insert(live_path.clone()) { live_layers.push(live_path) }
+    }
+    for lv in synth.wit_first_live_layers {
+        if seen_live.insert(lv.clone()) { live_layers.push(lv.clone()) }
+    }
+
+    let out_files: Vec<(str, str)> = []
+    let ctx = bridge_make_ctx(synth, target_os)
+
+    for ns in ns_order {
+        let out: str = "/// Auto-generated Component Model Canonical ABI bridges for namespace `${ns}`.\nnamespace ${ns};\n\n"
+        let has_content = false
+
+        // 1. Imported `@component_resource` handle helpers & `.close()` drops.
+        for r in synth.resources {
+            let matches_ns = if r.ns == "" { synth.pkg_name == ns } else { r.ns == ns }
+            if !matches_ns || r.is_exported { continue }
+            has_content = true
+            out.push("pub fn __comp_res_into_raw_${r.res_tid}(move r: ${r.blood_name}) -> u32 {\n")
+            out.push("    let ${r.blood_name} { ${r.handle_field}: h } = move r\n")
+            out.push("    h\n")
+            out.push("}\n\n")
+            if r.is_linear && !r.has_user_close {
+                let raw_svc = "__CompRawResDrop_${r.res_tid}"
+                out.push("@target(os: \"${target_os}\")\npriv shareable extern service ${raw_svc} {\n")
+                out.push("    @wasm_import(\"${r.iface_full}\", \"[resource-drop]${r.wit_name}\")\n")
+                out.push("    fn drop_res(h: u32);\n")
+                out.push("}\n\n")
+                out.push("pub fn ${r.blood_name}.close(move r: ${r.blood_name}) {\n")
+                out.push("    let h = __comp_res_into_raw_${r.res_tid}(move r)\n")
+                out.push("    provide { ${raw_svc} } { ${raw_svc}.drop_res(h) }\n")
+                out.push("}\n\n")
+            }
+        }
+
+        // 2. Code-First `@component_import` raw extern services + `pub layer <Service>.Live: <Service>`.
+        for ii in 0..synth.imports.len() {
+            let imp = synth.imports[ii]
+            let matches_ns = if imp.ns == "" { synth.pkg_name == ns } else { imp.ns == ns }
+            if !matches_ns || imp.is_wit_first { continue }
+            has_content = true
+            emit_code_first_import_bridge(mut ctx, synth, imp, ii, target_os, mut out)
+        }
+
+        // 3. Exported `@component_resource` guest tables & `[export]` canon imports + `[dtor]` (Phase 4.4 hook).
+        for r in synth.resources {
+            let matches_ns = if r.ns == "" { synth.pkg_name == ns } else { r.ns == ns }
+            if !matches_ns || !r.is_exported { continue }
+            has_content = true
+            emit_exported_resource_support(r, target_os, mut out)
+        }
+
+        // 4. Unified `@component_export` layer bridges (BOTH Code-First AND WIT-First!).
+        for ei in 0..synth.exports.len() {
+            let exp = synth.exports[ei]
+            let matches_ns = if exp.ns == "" { synth.pkg_name == ns } else { exp.ns == ns }
+            if !matches_ns { continue }
+            has_content = true
+            emit_export_layer_bridge(mut ctx, synth, exp, ei, live_layers[..], target_os, mut out)
+        }
+
+        if ctx.helper_code != "" {
+            out.push(ctx.helper_code)
+            ctx.helper_code = ""
+            ctx.helper_loaded = Set.new()
+            ctx.helper_stored_keep = Set.new()
+            ctx.helper_stored_tmp = Set.new()
+            ctx.helper_freed = Set.new()
+        }
+
+        if has_content {
+            out_files.push((ns.clone(), out))
+        }
+    }
+    out_files
+}
+
+priv fn emit_code_first_import_bridge(
+    mut ctx: GenCtx,
+    synth: SynthesizedComponent,
+    imp: SynthImportBinding,
+    idx: u64,
+    target_os: str,
+    mut out: str,
+) {
+    let res = ctx.res
+    let iface = res.interfaces[imp.iface_id.to_u64()]
+    let raw_svc = "__CompRawImp_${idx}"
+    out.push("@target(os: \"${target_os}\")\npriv shareable extern service ${raw_svc} {\n")
+    for op in imp.ops {
+        let f = iface.funcs[op.func_idx.to_u64()]
+        let core_name = cabi_core_func_name(res, f)
+        let sig = cabi_wasm_sig(res, f, AbiDirection.GuestImport)
+        if f.is_async && target_os == "wasip3" {
+            emit_raw_async_import_decl(res, f, sig, imp.iface_full, core_name, "op_${op.func_idx}", mut out)
+        } else {
+            let plist: Vec<str> = ["p${pi}: ${wasm_val_blood_ty(sig.params[pi])}" for pi in 0..sig.params.len()]
+            let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+            out.push("    @wasm_import(\"${imp.iface_full}\", \"${core_name}\")\n")
+            out.push("    fn op_${op.func_idx}(${std.text.join(plist, ", ")})${ret_s};\n")
+        }
+    }
+    out.push("}\n\n")
+
+    out.push("pub layer ${imp.svc_name}.Live: ${imp.svc_name} {\n")
+    for op in imp.ops {
+        let f = iface.funcs[op.func_idx.to_u64()]
+        let sig_params: Vec<str> = []
+        let pnames: Vec<str> = []
+        for (pname, is_mv, is_mt, bty) in op.blood_params {
+            let bind_kw = if is_mv { "move " } else if is_mt { "mut " } else { "" }
+            sig_params.push("${bind_kw}${pname}: ${bty}")
+            pnames.push(pname.clone())
+        }
+        let ret_s = if op.blood_ret != "" && op.blood_ret != "()" { " -> ${op.blood_ret}" } else { "" }
+        let fails_s = if op.uses_fails { " fails { ${op.err_blood_ty} }" } else { "" }
+        out.push("    fn ${op.blood_name}(${std.text.join(sig_params, ", ")})${ret_s}${fails_s} {\n")
+        if op.uses_fails {
+            let inner_res = gen_fresh(mut ctx, "fres")
+            out.push("        let ${inner_res}: Result<${op.ok_blood_ty}, ${op.err_blood_ty}> = {\n")
+            emit_import_wrapper_body(mut ctx, f, raw_svc, "op_${op.func_idx}", pnames[..], mut out)
+            out.push("        }\n")
+            if op.ok_blood_ty == "()" {
+                out.push("        match ${inner_res} { Result.Ok(_) => (), Result.Err(e) => fail e }\n")
+            } else {
+                out.push("        match ${inner_res} { Result.Ok(v) => v, Result.Err(e) => fail e }\n")
+            }
+        } else {
+            emit_import_wrapper_body(mut ctx, f, raw_svc, "op_${op.func_idx}", pnames[..], mut out)
+        }
+        out.push("    }\n")
+    }
+    out.push("}\n\n")
+}
+
+/// Emit `[export]<iface>` `[resource-new]`/`[resource-rep]`/`[resource-drop]` imports,
+/// guest `ResourceTable<R>` cell, and `@wasm_export("[dtor]<iface>#<wit_name>")`.
+priv fn emit_exported_resource_support(r: SynthResourceBinding, target_os: str, mut out: str) {
+    let rident = wit_to_snake_raw(r.wit_name)
+    let raw_svc = "__CompRawExpRes_${r.res_tid}"
+    let tbl_fn = "__comp_res_table_${r.res_tid}"
+    let exp_mod = "[export]${r.iface_full}"
+    out.push("@target(os: \"${target_os}\")\npriv shareable extern service ${raw_svc} {\n")
+    out.push("    @wasm_import(\"${exp_mod}\", \"[resource-new]${r.wit_name}\")\n")
+    out.push("    fn res_new_${rident}(rep: u32) -> u32;\n")
+    out.push("    @wasm_import(\"${exp_mod}\", \"[resource-rep]${r.wit_name}\")\n")
+    out.push("    fn res_rep_${rident}(handle: u32) -> u32;\n")
+    out.push("    @wasm_import(\"${exp_mod}\", \"[resource-drop]${r.wit_name}\")\n")
+    out.push("    fn res_drop_${rident}(handle: u32);\n")
+    out.push("}\n\n")
+    out.push("priv fn ${tbl_fn}() -> std.wasm.ResourceTable<${r.blood_full}> {\n")
+    out.push("    std.wasm.ResourceTable.global<${r.blood_full}>(${r.res_tid}u32)\n")
+    out.push("}\n\n")
+    out.push("priv fn __comp_res_take_own_${r.res_tid}(h: u32) -> ${r.blood_full} {\n")
+    out.push("    let rep = provide { ${raw_svc} } { ${raw_svc}.res_rep_${rident}(h) }\n")
+    out.push("    let val = ${tbl_fn}().take_remove(rep)\n")
+    out.push("    provide { ${raw_svc} } { ${raw_svc}.res_drop_${rident}(h) }\n")
+    out.push("    val\n")
+    out.push("}\n\n")
+    out.push("@wasm_export(\"[dtor]${r.iface_full}#${r.wit_name}\")\n")
+    out.push("pub fn __wit_dtor_${r.res_tid}_${rident}(rep: i32) {\n")
+    out.push("    let _ = ${tbl_fn}().remove(rep.to_u32())\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_export_layer_bridge(
+    mut ctx: GenCtx,
+    synth: SynthesizedComponent,
+    exp: SynthExportBinding,
+    idx: u64,
+    live_layers: [str],
+    target_os: str,
+    mut out: str,
+) {
+    let res = ctx.res
+    let iface = res.interfaces[exp.iface_id.to_u64()]
+    // Build `provide { <Layer>, <host_layers...>, <Live1>, ... }` clause so exported layers can
+    // freely `needs { Store, std.sys.Clock, std.sys.Stdio, ... }`.
+    let provs: Vec<str> = [exp.layer_full.clone()]
+    let seen_p = Set.new<str>()
+    seen_p.insert(exp.layer_full.clone())
+    for hl in exp.host_layers {
+        if seen_p.insert(hl.clone()) { provs.push(hl.clone()) }
+    }
+    for lv in live_layers {
+        if seen_p.insert(lv.clone()) { provs.push(lv.clone()) }
+    }
+    let provide_list = std.text.join(provs, ", ")
+
+    for op in exp.ops {
+        let f = iface.funcs[op.func_idx.to_u64()]
+        let core_name = cabi_core_func_name(res, f)
+        let exp_name = cabi_export_name(exp.iface_full, core_name)
+        let sig = cabi_wasm_sig(res, f, AbiDirection.GuestExport)
+        let bridge_fn = "__wit_exp_${idx}_${op.func_idx}_${wit_to_snake_raw(op.blood_name)}"
+        let plist: Vec<str> = ["p${pi}: ${wasm_val_blood_ty(sig.params[pi])}" for pi in 0..sig.params.len()]
+        let is_p3_async = f.is_async
+
+        // For WASI P3 async exports, emit `[export]<iface>` `[task-return]<core_name>` raw import service.
+        let tr_svc = "__CompTaskRet_${idx}_${op.func_idx}"
+        let tr_flat: Vec<WasmValType> = []
+        let tr_indirect = false
+        let async_body_fn = "__wit_async_body_${idx}_${op.func_idx}_${wit_to_snake_raw(op.blood_name)}"
+        if is_p3_async {
+            if f.result is Option.Some(rt) {
+                cabi_flatten_type(res, rt, mut tr_flat)
+                if tr_flat.len() > 16u64 {
+                    tr_indirect = true
+                }
+            }
+            let tr_params: Vec<str> = if tr_indirect {
+                ["r0: i32"]
+            } else {
+                ["r${ri}: ${wasm_val_blood_ty(tr_flat[ri])}" for ri in 0..tr_flat.len()]
+            }
+            let tr_target = if target_os == "wasip3" { "wasip3" } else { "wasm" }
+            out.push("@target(os: \"${tr_target}\")\npriv shareable extern service ${tr_svc} {\n")
+            out.push("    @wasm_import(\"[export]${exp.iface_full}\", \"[task-return]${core_name}\")\n")
+            out.push("    fn task_return(${std.text.join(tr_params, ", ")});\n")
+            out.push("}\n\n")
+            out.push("priv fn ${async_body_fn}(${std.text.join(plist, ", ")}) {\n")
+        } else {
+            let ret_s = if sig.results.len() == 1u64 { " -> ${wasm_val_blood_ty(sig.results[0])}" } else { "" }
+            out.push("@wasm_export(\"${exp_name}\")\n")
+            out.push("pub fn ${bridge_fn}(${std.text.join(plist, ", ")})${ret_s} {\n")
+        }
+
+        // 1. Lift params from host.
+        // Special handling for exported guest resource methods (`take_slot` + `restore_slot`:
+        // zero-copy and works without `Clone`!). Only use `get_cloned` if another param also
+        // borrows the exact same exported resource (preventing same-handle alias conflict).
+        let is_exp_res_method = (f.kind is WitFuncKind.Method) && (exp.resource_tid is Option.Some)
+        let extra_same_borrow = false
+        if is_exp_res_method {
+            if exp.resource_tid is Option.Some(rtid) {
+                for pi in 1..f.params.len() {
+                    if f.params[pi].ty is ResolvedType.Id(tid) {
+                        if res.types[tid.to_u64()].kind is ResolvedTypeDefKind.Borrow { resource } && resource == rtid {
+                            extra_same_borrow = true
+                        }
+                    }
+                }
+            }
+        }
+        let use_take_slot = is_exp_res_method && (op.self_mut || !extra_same_borrow)
+        let self_rep_var = ""
+        let self_val_var = ""
+        let call_args: Vec<str> = []
+
+        if sig.indirect_params {
+            let ptys: Vec<ResolvedType> = [p.ty for p in f.params]
+            let (play, poffs) = cabi_record_layout(res, ptys[..])
+            let psl = gen_fresh(mut ctx, "psl")
+            out.push("    let ${psl} = std.wasm.cabi.Slice.from_raw32(p0.to_u32(), ${play.size}u32)\n")
+            for pi in 0..f.params.len() {
+                if pi == 0u64 && is_exp_res_method {
+                    if exp.resource_tid is Option.Some(rtid) {
+                        let tbl_fn = "__comp_res_table_${rtid}"
+                        self_rep_var = gen_fresh(mut ctx, "rep")
+                        self_val_var = gen_fresh(mut ctx, "selfv")
+                        out.push("    let ${self_rep_var} = (try ${psl}.read_u32_le(${poffs[0]}u64)).ok() ?? 0u32\n")
+                        if use_take_slot {
+                            out.push("    let ${self_val_var} = ${tbl_fn}().take_slot(${self_rep_var})\n")
+                        } else {
+                            out.push("    let ${self_val_var} = ${tbl_fn}().get_cloned(${self_rep_var})\n")
+                        }
+                        if op.self_mut { call_args.push("mut ${self_val_var}") } else { call_args.push(self_val_var.clone()) }
+                    }
+                } else {
+                    let lv = emit_mem_load(mut ctx, f.params[pi].ty, psl, "${poffs[pi]}u64", 1u32, mut out)
+                    let mv = if pi < op.blood_params.len() && op.blood_params[pi].1 { "move " } else { "" }
+                    call_args.push("${mv}${lv}")
+                }
+            }
+            out.push("    std.wasm.cabi.free_raw32(p0.to_u32(), ${play.size}u32)\n")
+        } else {
+            let pslots: Vec<str> = ["p${pi}" for pi in 0..sig.params.len()]
+            let pc: u64 = 0u64
+            for pi in 0..f.params.len() {
+                if pi == 0u64 && is_exp_res_method {
+                    if exp.resource_tid is Option.Some(rtid) {
+                        let tbl_fn = "__comp_res_table_${rtid}"
+                        let hslot = pslots[pc]; pc += 1u64
+                        self_rep_var = gen_fresh(mut ctx, "rep")
+                        self_val_var = gen_fresh(mut ctx, "selfv")
+                        out.push("    let ${self_rep_var} = (${hslot}).to_u32()\n")
+                        if use_take_slot {
+                            out.push("    let ${self_val_var} = ${tbl_fn}().take_slot(${self_rep_var})\n")
+                        } else {
+                            out.push("    let ${self_val_var} = ${tbl_fn}().get_cloned(${self_rep_var})\n")
+                        }
+                        if op.self_mut { call_args.push("mut ${self_val_var}") } else { call_args.push(self_val_var.clone()) }
+                    }
+                } else {
+                    let lv = emit_flat_lift(mut ctx, f.params[pi].ty, pslots[..], mut pc, 1u32, mut out)
+                    let mv = if pi < op.blood_params.len() && op.blood_params[pi].1 { "move " } else { "" }
+                    call_args.push("${mv}${lv}")
+                }
+            }
+        }
+
+        // 2. Call the user's layer via `provide { <Layer>, <Live...> } { <Service>.<op>(...) }`.
+        let raw_call = "${exp.svc_full}.${op.blood_name}(${std.text.join(call_args, ", ")})"
+        let writeback = if use_take_slot {
+            match exp.resource_tid {
+                Option.Some(rtid) => "    __comp_res_table_${rtid}().restore_slot(${self_rep_var}, move ${self_val_var})\n"
+                Option.None => ""
+            }
+        } else { "" }
+
+        match f.result {
+            Option.None => {
+                out.push("    provide { ${provide_list} } { ${raw_call} }\n")
+                if writeback != "" { out.push(writeback) }
+                if is_p3_async {
+                    out.push("    provide { ${tr_svc} } { ${tr_svc}.task_return() }\n")
+                }
+            }
+            Option.Some(rt) => {
+                let rv = gen_fresh(mut ctx, "res")
+                if op.uses_fails {
+                    let ok_body = if op.ok_blood_ty == "()" {
+                        "provide { ${provide_list} } { ${raw_call}? }; Result.Ok(())"
+                    } else {
+                        "Result.Ok(provide { ${provide_list} } { ${raw_call}? })"
+                    }
+                    out.push("    let ${rv}: Result<${op.ok_blood_ty}, ${op.err_blood_ty}> = try { ${ok_body} } catch { __e => Result.Err(__e) }\n")
+                } else {
+                    out.push("    let ${rv} = provide { ${provide_list} } { ${raw_call} }\n")
+                }
+                if writeback != "" { out.push(writeback) }
+                if is_p3_async {
+                    let cln = gen_fresh(mut ctx, "trcln")
+                    out.push("    let ${cln}: Vec<(u32, u32)> = []\n")
+                    if tr_indirect {
+                        let rlay = cabi_layout(res, rt)
+                        let rblk = gen_fresh(mut ctx, "ret")
+                        let rsl = gen_fresh(mut ctx, "rsl")
+                        let rptr = gen_fresh(mut ctx, "rptr")
+                        out.push("    let ${rblk} = std.wasm.cabi.Block.alloc_zeroed(${rlay.size}u64, ${rlay.align}u64)\n")
+                        out.push("    let ${rsl} = ${rblk}.slice()\n")
+                        emit_mem_store(mut ctx, rt, rv, rsl, "0u64", cln, false, 1u32, mut out)
+                        out.push("    let (${rptr}, _) = ${rblk}.into_raw32()\n")
+                        out.push("    provide { ${tr_svc} } { ${tr_svc}.task_return(${rptr}.to_i32()) }\n")
+                        out.push("    std.wasm.cabi.free_raw32(${rptr}, ${rlay.size}u32)\n")
+                    } else {
+                        let rslots: Vec<str> = []
+                        emit_flat_lower(mut ctx, rt, rv, cln, false, 1u32, mut rslots, mut out)
+                        out.push("    provide { ${tr_svc} } { ${tr_svc}.task_return(${std.text.join(rslots, ", ")}) }\n")
+                    }
+                    out.push("    for (__fp, __fl) in ${cln} { std.wasm.cabi.free_raw32(__fp, __fl) }\n")
+                } else if sig.retptr {
+                    let rblk = gen_fresh(mut ctx, "ret")
+                    let rsl = gen_fresh(mut ctx, "rsl")
+                    let rptr = gen_fresh(mut ctx, "rptr")
+                    out.push("    let ${rblk} = std.wasm.cabi.Block.alloc_zeroed(${sig.result_area.size}u64, ${sig.result_area.align}u64)\n")
+                    out.push("    let ${rsl} = ${rblk}.slice()\n")
+                    emit_mem_store(mut ctx, rt, rv, rsl, "0u64", "", true, 1u32, mut out)
+                    out.push("    let (${rptr}, _) = ${rblk}.into_raw32()\n")
+                    out.push("    ${rptr}.to_i32()\n")
+                } else {
+                    let rslots: Vec<str> = []
+                    emit_flat_lower(mut ctx, rt, rv, "", true, 1u32, mut rslots, mut out)
+                    if rslots.len() == 1u64 {
+                        out.push("    ${rslots[0]}\n")
+                    }
+                }
+            }
+        }
+        out.push("}\n\n")
+
+        // 3. Emit `[async-lift]` + `[callback][async-lift]` entry/callback wrappers for WASI P3 async exports,
+        //    or `cabi_post_*` for sync `retptr` exports.
+        if is_p3_async {
+            let raw_pnames: Vec<str> = ["p${pi}" for pi in 0..sig.params.len()]
+            out.push("@wasm_export(\"${cabi_async_export_name(exp.iface_full, core_name)}\")\n")
+            out.push("pub fn ${bridge_fn}(${std.text.join(plist, ", ")}) -> i32 {\n")
+            out.push("    std.wasm.p3.task_group_enter()\n")
+            out.push("    ${async_body_fn}(${std.text.join(raw_pnames, ", ")})\n")
+            out.push("    std.wasm.p3.task_group_exit_or_wait()\n")
+            out.push("}\n\n")
+            out.push("@wasm_export(\"${cabi_async_callback_name(exp.iface_full, core_name)}\")\n")
+            out.push("pub fn __wit_cb_${idx}_${op.func_idx}_${wit_to_snake_raw(op.blood_name)}(ev: i32, p1: i32, p2: i32) -> i32 {\n")
+            out.push("    std.wasm.p3.task_group_on_callback(ev.to_u32(), p1.to_u32(), p2.to_u32())\n")
+            out.push("}\n\n")
+        } else if sig.retptr {
+            if f.result is Option.Some(rt) {
+                let post_name = cabi_post_name(exp_name)
+                out.push("@wasm_export(\"${post_name}\")\n")
+                out.push("pub fn __wit_post_${idx}_${op.func_idx}_${wit_to_snake_raw(op.blood_name)}(retptr: i32) {\n")
+                if cabi_owns_memory(res, rt) {
+                    let psl = gen_fresh(mut ctx, "psl")
+                    out.push("    let ${psl} = std.wasm.cabi.Slice.from_raw32(retptr.to_u32(), ${sig.result_area.size}u32)\n")
+                    emit_mem_free(mut ctx, rt, psl, "0u64", 1u32, mut out)
+                }
+                out.push("    std.wasm.cabi.free_raw32(retptr.to_u32(), ${sig.result_area.size}u32)\n")
+                out.push("}\n\n")
+            }
+        }
+    }
+}

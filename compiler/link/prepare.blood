@@ -117,6 +117,7 @@ pub struct DirectEmitEnv {
     /// (`compiler.body_switch_arm_inline`, issue #1308). Kept off `CalleeAbi` so incremental
     /// query projection (`Facet.Abi`) preserves zero slope when a callee body adds a sibling call.
     switch_arm_inline_ids: Set<UnitId> = Set.new(),
+    pub may_suspend_ids: Set<UnitId> = Set.new(),
 }
 
 /// The env a constant's unit input reads: only its nominal layouts.

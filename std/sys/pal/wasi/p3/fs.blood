@@ -1,0 +1,522 @@
+/// WASI 0.3.0 (`wasm32-wasip3`) filesystem backend (`wasi:filesystem/preopens@0.3.0` + `types@0.3.0`).
+///
+/// Built on top of the generated Component Model WIT bindings in `std.wasi_p3_fs` (`fs_wit.blood`),
+/// `std.wasm.p3.ByteStreamReader` / `ByteStreamWriter`, and typed Component Model stream/future
+/// primitives for `directory-entry` and `error-code`.
+namespace std;
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3FsStreamRaw {
+    @wasm_import("$$root", "[async-future-read]result<_,wasi:filesystem/types@0.3.0#error-code>")
+    fn err_future_read(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]result<_,wasi:filesystem/types@0.3.0#error-code>")
+    fn err_future_drop(readable: u32);
+    @wasm_import("$$root", "[async-stream-read]wasi:filesystem/types@0.3.0#directory-entry")
+    fn dir_stream_read(readable: u32, ptr: u32, len: u32) -> u32;
+    @wasm_import("$$root", "[stream-drop-readable]wasi:filesystem/types@0.3.0#directory-entry")
+    fn dir_stream_drop(readable: u32);
+}
+
+priv fn wasi_p3_fs_err_disc_to_errno(disc: u32) -> i32 {
+    match disc {
+        0u32 => std.os.EACCES
+        1u32 => std.os.EALREADY
+        2u32 => std.os.EBADF
+        3u32 => std.os.EBUSY
+        4u32 => std.os.EIO
+        5u32 => std.os.ENOSPC
+        6u32 => std.os.EEXIST
+        7u32 => std.os.EFBIG
+        8u32 => std.os.EINVAL
+        9u32 => std.os.EINPROGRESS
+        10u32 => std.os.EINTR
+        11u32 => std.os.EINVAL
+        12u32 => std.os.EIO
+        13u32 => std.os.EISDIR
+        14u32 => std.os.ELOOP
+        15u32 => std.os.EIO
+        16u32 => std.os.EMSGSIZE
+        17u32 => std.os.ENAMETOOLONG
+        18u32 => std.os.ENOENT
+        19u32 => std.os.ENOENT
+        20u32 => std.os.EIO
+        21u32 => std.os.ENOMEM
+        22u32 => std.os.ENOSPC
+        23u32 => std.os.ENOTDIR
+        24u32 => std.os.ENOTEMPTY
+        25u32 => std.os.EIO
+        26u32 => std.os.ENOSYS
+        27u32 => std.os.EINVAL
+        28u32 => std.os.ENOENT
+        29u32 => std.os.EINVAL
+        30u32 => std.os.EPERM
+        31u32 => std.os.EPIPE
+        32u32 => std.os.EROFS
+        33u32 => std.os.ESPIPE
+        34u32 => std.os.EBUSY
+        35u32 => std.os.EXDEV
+        _ => std.os.EIO
+    }
+}
+
+/// Map WASI 0.3.0 `std.wasi_p3_fs.ErrorCode` to POSIX `Errno`.
+priv fn wasi_p3_fs_err_to_errno(code: std.wasi_p3_fs.ErrorCode) -> i32 {
+    match code {
+        .Access => std.os.EACCES
+        .Already => std.os.EALREADY
+        .BadDescriptor => std.os.EBADF
+        .Busy => std.os.EBUSY
+        .Deadlock => std.os.EIO
+        .Quota => std.os.ENOSPC
+        .Exist => std.os.EEXIST
+        .FileTooLarge => std.os.EFBIG
+        .IllegalByteSequence => std.os.EINVAL
+        .InProgress => std.os.EINPROGRESS
+        .Interrupted => std.os.EINTR
+        .Invalid => std.os.EINVAL
+        .Io => std.os.EIO
+        .IsDirectory => std.os.EISDIR
+        .Loop => std.os.ELOOP
+        .TooManyLinks => std.os.EIO
+        .MessageSize => std.os.EMSGSIZE
+        .NameTooLong => std.os.ENAMETOOLONG
+        .NoDevice => std.os.ENOENT
+        .NoEntry => std.os.ENOENT
+        .NoLock => std.os.EIO
+        .InsufficientMemory => std.os.ENOMEM
+        .InsufficientSpace => std.os.ENOSPC
+        .NotDirectory => std.os.ENOTDIR
+        .NotEmpty => std.os.ENOTEMPTY
+        .NotRecoverable => std.os.EIO
+        .Unsupported => std.os.ENOSYS
+        .NoTty => std.os.EINVAL
+        .NoSuchDevice => std.os.ENOENT
+        .Overflow => std.os.EINVAL
+        .NotPermitted => std.os.EPERM
+        .Pipe => std.os.EPIPE
+        .ReadOnly => std.os.EROFS
+        .InvalidSeek => std.os.ESPIPE
+        .TextFileBusy => std.os.EBUSY
+        .CrossDevice => std.os.EXDEV
+        .Other { .. } => std.os.EIO
+    }
+}
+
+priv fn wasi_p3_file_kind(dt: std.wasi_p3_fs.DescriptorType) -> std.sys.FileKind {
+    match dt {
+        .Directory => std.sys.FileKind.Dir
+        .SymbolicLink => std.sys.FileKind.Symlink
+        .RegularFile => std.sys.FileKind.File
+        _ => std.sys.FileKind.Other
+    }
+}
+
+priv fn wasi_p3_file_kind_disc(disc: u32) -> std.sys.FileKind {
+    match disc {
+        2u32 => std.sys.FileKind.Dir
+        4u32 => std.sys.FileKind.Symlink
+        5u32 => std.sys.FileKind.File
+        _ => std.sys.FileKind.Other
+    }
+}
+
+/// Await and drop a `future<result<_, wasi:filesystem/types@0.3.0#error-code>>` (20B, align 4).
+priv fn wasi_p3_fs_await_err_future(
+    move fut: std.wasm.p3.FutureReader<Result<(), std.wasi_p3_fs.ErrorCode>>,
+) fails { std.os.Errno } {
+    let h = fut.into_drop_handle()
+    if h == 0u32 { return }
+    let blk = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer blk.free()
+    let raw_st = provide { WasiP3FsStreamRaw } { WasiP3FsStreamRaw.err_future_read(h, blk.ptr32()) }
+    let st = match std.wasm.p3.decode_async_op_status(raw_st) {
+        std.wasm.p3.AsyncOpStatus.Blocked => std.wasm.p3.wait_single_async_op(h)
+        other => other
+    }
+    provide { WasiP3FsStreamRaw } { WasiP3FsStreamRaw.err_future_drop(h) }
+    match st {
+        std.wasm.p3.AsyncOpStatus.Completed { .. } | std.wasm.p3.AsyncOpStatus.Dropped { .. } => {
+            let sl = blk.slice()
+            let res_disc = ((try sl.read_u8(0u64)).ok() ?? 0u8).to_u32()
+            if res_disc != 0u32 {
+                let err_disc = ((try sl.read_u8(4u64)).ok() ?? 12u8).to_u32()
+                if err_disc == 36u32 {
+                    let has_msg = ((try sl.read_u8(8u64)).ok() ?? 0u8).to_u32()
+                    if has_msg != 0u32 {
+                        let sp = (try sl.read_u32_le(12u64)).ok() ?? 0u32
+                        let sn = (try sl.read_u32_le(16u64)).ok() ?? 0u32
+                        if sp != 0u32 && sn != 0u32 { std.wasm.cabi.free_raw32(sp, sn) }
+                    }
+                }
+                fail std.os.Errno { code: wasi_p3_fs_err_disc_to_errno(err_disc) }
+            }
+        }
+        _ => fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn wasi_p3_strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == '/' { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+/// Reject relative paths whose `..` components escape above the preopened root directory.
+priv fn wasi_p3_check_rel_traversal(rel: str) fails { std.os.Errno } {
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < rel.len() {
+        while i < rel.len() && rel.byte(i) == '/' { i += 1u64 }
+        let start = i
+        while i < rel.len() && rel.byte(i) != '/' { i += 1u64 }
+        if i > start {
+            let seg = rel[start..i]
+            if seg == ".." {
+                depth -= 1i64
+                if depth < 0i64 { fail std.os.Errno { code: std.os.EACCES } }
+            } else if seg != "." {
+                depth += 1i64
+            }
+        }
+    }
+}
+
+/// Resolve `path` against WASI 0.3.0 preopened directories (`wasi:filesystem/preopens@0.3.0#get-directories`).
+/// Returns `(preopen_descriptor, relative_path)` and closes all non-selected preopen descriptors.
+priv fn wasi_p3_resolve_preopen(path: str) -> (std.wasi_p3_fs.Descriptor, str) fails { std.os.Errno } {
+    let dirs = std.wasi_p3_fs.preopens_get_directories()
+    let handles: Vec<u32> = Vec.with_capacity(dirs.len())
+    let mounts: Vec<str> = Vec.with_capacity(dirs.len())
+    for (desc, mount) in move dirs {
+        handles.push(std.wasi_p3_fs.Descriptor.into_raw_handle(move desc))
+        mounts.push(mount)
+    }
+    if handles.len() == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+
+    let best_idx: Option<u64> = Option.None
+    let best_len: u64 = 0u64
+    let best_rel: str = ""
+    let is_abs = path.len() > 0u64 && path.byte(0) == '/'
+
+    for i in 0..mounts.len() {
+        let m = mounts[i]
+        if is_abs {
+            let m_norm = if m == "/" { "/" } else if m.ends_with("/") { m[0..(m.len() - 1u64)].clone() } else { m.clone() }
+            if m_norm == "/" {
+                if best_idx is Option.None || 1u64 > best_len {
+                    best_idx = Option.Some(i)
+                    best_len = 1u64
+                    best_rel = wasi_p3_strip_leading_slashes(path)
+                }
+            } else if path == m_norm {
+                if best_idx is Option.None || m_norm.len() > best_len {
+                    best_idx = Option.Some(i)
+                    best_len = m_norm.len()
+                    best_rel = "."
+                }
+            } else if path.starts_with(m_norm) && path.len() > m_norm.len() && path.byte(m_norm.len()) == '/' {
+                if best_idx is Option.None || m_norm.len() > best_len {
+                    best_idx = Option.Some(i)
+                    best_len = m_norm.len()
+                    best_rel = wasi_p3_strip_leading_slashes(path[m_norm.len()..path.len()])
+                }
+            }
+        } else {
+            if m == "." || m == "./" || m == "" {
+                best_idx = Option.Some(i)
+                best_rel = if path == "" { "." } else { path.clone() }
+                break
+            }
+            if best_idx is Option.None {
+                best_idx = Option.Some(i)
+                best_rel = if path == "" { "." } else { path.clone() }
+            }
+        }
+    }
+
+    let Option.Some(chosen) = best_idx else {
+        for h in handles {
+            let d = std.wasi_p3_fs.Descriptor.from_raw_handle(h)
+            d.close()
+        }
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    let chosen_h = handles[chosen]
+    for i in 0..handles.len() {
+        if i != chosen {
+            let d = std.wasi_p3_fs.Descriptor.from_raw_handle(handles[i])
+            d.close()
+        }
+    }
+    if best_rel == "" { best_rel = "." }
+    let chosen_desc = std.wasi_p3_fs.Descriptor.from_raw_handle(chosen_h)
+    try {
+        wasi_p3_check_rel_traversal(best_rel)?
+    } catch {
+        std.os.Errno { code } => {
+            chosen_desc.close()
+            fail std.os.Errno { code }
+        }
+    }
+    (move chosen_desc, best_rel)
+}
+
+/// Read the entire file at `path` into `into` using `Descriptor.read_via_stream`.
+pub fn std.rt.wasi_p3_read_file(path: str, mut into: std.bytes.Bytes) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    let fd = match std.wasi_p3_fs.Descriptor.open_at(
+        dir,
+        std.wasi_p3_fs.PathFlags { bits: std.wasi_p3_fs.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p3_fs.OpenFlags { bits: 0u8 },
+        std.wasi_p3_fs.DescriptorFlags { bits: std.wasi_p3_fs.DescriptorFlags.READ },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+    defer fd.close()
+
+    let (sr, err_fut) = std.wasi_p3_fs.Descriptor.read_via_stream(fd, 0u64)
+    let bytes = sr.read_all()
+    if bytes.len() > 0u64 { into.push_bytes(bytes[..]) }
+    wasi_p3_fs_await_err_future(move err_fut)?
+}
+
+/// Write `bytes` to `path` (creating or truncating) using `Descriptor.write_via_stream`.
+pub fn std.rt.wasi_p3_write_file(path: str, bytes: [u8]) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    let fd = match std.wasi_p3_fs.Descriptor.open_at(
+        dir,
+        std.wasi_p3_fs.PathFlags { bits: std.wasi_p3_fs.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p3_fs.OpenFlags { bits: std.wasi_p3_fs.OpenFlags.CREATE | std.wasi_p3_fs.OpenFlags.TRUNCATE },
+        std.wasi_p3_fs.DescriptorFlags { bits: std.wasi_p3_fs.DescriptorFlags.WRITE },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+    defer fd.close()
+
+    let (sw, sr) = std.wasm.p3.byte_stream_new()
+    let err_fut = std.wasi_p3_fs.Descriptor.write_via_stream(fd, move sr, 0u64)
+    let ok_write = if bytes.len() > 0u64 { sw.write_all(bytes) } else { true }
+    sw.close()
+    wasi_p3_fs_await_err_future(move err_fut)?
+    if !ok_write { fail std.os.Errno { code: std.os.EIO } }
+}
+
+/// Stat `path` (following symlinks when `follow` is true).
+pub fn std.rt.wasi_p3_stat(path: str, follow: bool) -> std.sys.Stat fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    let pflags = std.wasi_p3_fs.PathFlags { bits: if follow { std.wasi_p3_fs.PathFlags.SYMLINK_FOLLOW } else { 0u8 } }
+    let st = match std.wasi_p3_fs.Descriptor.stat_at(dir, pflags, rel) {
+        Result.Ok(v) => v
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+    let mtime: i64 = match st.data_modification_timestamp {
+        Option.Some(dt) => dt.seconds * 1_000_000_000i64 + dt.nanoseconds.to_i64()
+        Option.None => 0i64
+    }
+    std.sys.Stat {
+        kind: wasi_p3_file_kind(st.r#type),
+        len: st.size,
+        modified: std.time.Timestamp { ns: mtime },
+        inode: 0u64,
+        dev: 0u64,
+        changed: std.time.Timestamp { ns: mtime },
+        nlink: st.link_count,
+    }
+}
+
+/// List directory entries at `dir_path` via `Descriptor.read_directory` (`stream<directory-entry>`).
+pub fn std.rt.wasi_p3_list(dir_path: str) -> Vec<std.sys.DirEntry> fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (pre, rel) = wasi_p3_resolve_preopen(dir_path)?
+    defer pre.close()
+    let dfd = match std.wasi_p3_fs.Descriptor.open_at(
+        pre,
+        std.wasi_p3_fs.PathFlags { bits: std.wasi_p3_fs.PathFlags.SYMLINK_FOLLOW },
+        rel,
+        std.wasi_p3_fs.OpenFlags { bits: std.wasi_p3_fs.OpenFlags.DIRECTORY },
+        std.wasi_p3_fs.DescriptorFlags { bits: std.wasi_p3_fs.DescriptorFlags.READ },
+    ) {
+        Result.Ok(d) => move d
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+    defer dfd.close()
+
+    let (dstream, err_fut) = std.wasi_p3_fs.Descriptor.read_directory(dfd)
+    let sh = dstream.into_drop_handle()
+    let out: Vec<std.sys.DirEntry> = []
+    let batch: u64 = 16u64
+    let entry_sz: u64 = 24u64
+    let buf = std.wasm.cabi.Block.alloc_zeroed(batch * entry_sz, 4u64)
+    let done = false
+    while !done {
+        let raw_st = provide { WasiP3FsStreamRaw } {
+            WasiP3FsStreamRaw.dir_stream_read(sh, buf.ptr32(), batch.to_u32())
+        }
+        let st = match std.wasm.p3.decode_async_op_status(raw_st) {
+            std.wasm.p3.AsyncOpStatus.Blocked => std.wasm.p3.wait_single_async_op(sh)
+            other => other
+        }
+        let count: u32 = match st {
+            std.wasm.p3.AsyncOpStatus.Completed { count } => count
+            std.wasm.p3.AsyncOpStatus.Dropped { count } => { done = true; count }
+            _ => { done = true; 0u32 }
+        }
+        let sl = buf.slice()
+        for idx in 0..count.to_u64() {
+            let base = idx * entry_sz
+            let dt_disc = ((try sl.read_u8(base)).ok() ?? 0u8).to_u32()
+            if dt_disc == 7u32 {
+                let has_other = ((try sl.read_u8(base + 4u64)).ok() ?? 0u8).to_u32()
+                if has_other != 0u32 {
+                    let op = (try sl.read_u32_le(base + 8u64)).ok() ?? 0u32
+                    let on = (try sl.read_u32_le(base + 12u64)).ok() ?? 0u32
+                    if op != 0u32 && on != 0u32 { std.wasm.cabi.free_raw32(op, on) }
+                }
+            }
+            let np = (try sl.read_u32_le(base + 16u64)).ok() ?? 0u32
+            let nl = (try sl.read_u32_le(base + 20u64)).ok() ?? 0u32
+            let name = (try std.wasm.cabi.lift_str(np, nl)).ok() ?? ""
+            if np != 0u32 && nl != 0u32 { std.wasm.cabi.free_raw32(np, nl) }
+            if name != "." && name != ".." {
+                out.push(std.sys.DirEntry { name, kind: wasi_p3_file_kind_disc(dt_disc) })
+            }
+        }
+    }
+    buf.free()
+    provide { WasiP3FsStreamRaw } { WasiP3FsStreamRaw.dir_stream_drop(sh) }
+    wasi_p3_fs_await_err_future(move err_fut)?
+    out
+}
+
+/// Create a directory at `path`.
+pub fn std.rt.wasi_p3_mkdir(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    if std.wasi_p3_fs.Descriptor.create_directory_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Remove a file at `path`.
+pub fn std.rt.wasi_p3_unlink(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    if std.wasi_p3_fs.Descriptor.unlink_file_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Remove an empty directory at `path`.
+pub fn std.rt.wasi_p3_rmdir(path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    if std.wasi_p3_fs.Descriptor.remove_directory_at(dir, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Rename `from` to `to`.
+pub fn std.rt.wasi_p3_rename(from: str, to: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (odir, orel) = wasi_p3_resolve_preopen(from)?
+    defer odir.close()
+    let (ndir, nrel) = wasi_p3_resolve_preopen(to)?
+    defer ndir.close()
+    if std.wasi_p3_fs.Descriptor.rename_at(odir, orel, ndir, nrel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Create a symbolic link at `link_path` pointing to `target`.
+pub fn std.rt.wasi_p3_symlink(target: str, link_path: str) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(link_path)?
+    defer dir.close()
+    if std.wasi_p3_fs.Descriptor.symlink_at(dir, target, rel) is Result.Err(ec) {
+        fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Read the target of a symbolic link at `path`.
+pub fn std.rt.wasi_p3_readlink(path: str) -> str fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (dir, rel) = wasi_p3_resolve_preopen(path)?
+    defer dir.close()
+    match std.wasi_p3_fs.Descriptor.readlink_at(dir, rel) {
+        Result.Ok(s) => s
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p3_fs_err_to_errno(ec) }
+    }
+}
+
+/// Remove a file or empty directory at `path`.
+pub fn std.rt.wasi_p3_remove_any(path: str) fails { std.os.Errno } {
+    try { std.rt.wasi_p3_unlink(path)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EISDIR || code == std.os.EPERM || code == std.os.EACCES {
+                std.rt.wasi_p3_rmdir(path)?
+            } else {
+                fail std.os.Errno { code }
+            }
+        }
+    }
+}
+
+/// Return true if `path` exists (following symlinks).
+pub fn std.rt.wasi_p3_exists(path: str) -> bool fails { std.os.Errno } {
+    try {
+        let _ = std.rt.wasi_p3_stat(path, true)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { false } else { fail std.os.Errno { code } }
+        }
+    }
+}
+
+/// Create `path` and any missing parent directories.
+pub fn std.rt.wasi_p3_mkdir_all(path: str) fails { std.os.Errno } {
+    let i: u64 = if path.len() > 0u64 && path.byte(0) == '/' { 1u64 } else { 0u64 }
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i > 0u64 {
+                let sub = path[0..i]
+                if sub != "." && sub != "/" {
+                    try { std.rt.wasi_p3_mkdir(sub)? } catch {
+                        std.os.Errno { code } => {
+                            if code != std.os.EEXIST { fail std.os.Errno { code } }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Recursively remove a file or directory tree at `path`.
+pub fn std.rt.wasi_p3_remove_tree(path: str) fails { std.os.Errno } {
+    let st = std.rt.wasi_p3_stat(path, false)?
+    if st.kind is std.sys.FileKind.Dir {
+        let entries = std.rt.wasi_p3_list(path)?
+        for e in entries {
+            let child = if path.ends_with("/") { "${path}${e.name}" } else { "${path}/${e.name}" }
+            std.rt.wasi_p3_remove_tree(child)?
+        }
+        std.rt.wasi_p3_rmdir(path)?
+    } else {
+        std.rt.wasi_p3_unlink(path)?
+    }
+}

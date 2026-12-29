@@ -482,3 +482,277 @@ test "encode_wasi_p3_command_component produces a valid wasi:cli/command@0.3.0 a
         }
     }
 }
+
+test "encode_component exports stateful guest resource with constructor, method, static, and dtor" {
+    let wit_src = """
+package demo:res@0.1.0;
+
+interface counters {
+    resource counter {
+        constructor(init: u32);
+        inc: func(by: u32) -> u32;
+        get: func() -> u32;
+        default-start: static func() -> u32;
+    }
+}
+
+world counter-host {
+    export counters;
+}
+"""
+    let wit_res = blood.wit.resolve_wit(wit_src)?
+    let Option.Some(wid) = wit_res.find_world("demo:res/counter-host@0.1.0") else { assert false; return () }
+
+    // Build a minimal core Wasm module importing `[resource-new]`/`[resource-rep]`/`[resource-drop]`
+    // from `[export]demo:res/counters@0.1.0` and exporting `[dtor]`, `[constructor]`, `[method]`, `[static]`.
+    let mb = CoreModuleBuilder.new()
+    let t_i32_i32 = mb.add_type(CoreFuncType { params: [CoreValType.I32], results: [CoreValType.I32] })
+    let t_i32_void = mb.add_type(CoreFuncType { params: [CoreValType.I32], results: [] })
+    let t_i32_i32_i32 = mb.add_type(CoreFuncType { params: [CoreValType.I32, CoreValType.I32], results: [CoreValType.I32] })
+    let t_void_i32 = mb.add_type(CoreFuncType { params: [], results: [CoreValType.I32] })
+    let f_new = mb.import_func("[export]demo:res/counters@0.1.0", "[resource-new]counter", t_i32_i32)
+    let _ = mb.import_func("[export]demo:res/counters@0.1.0", "[resource-rep]counter", t_i32_i32)
+    let _ = mb.import_func("[export]demo:res/counters@0.1.0", "[resource-drop]counter", t_i32_void)
+
+    let f_dtor = mb.add_func(t_i32_void, [0x00u8, 0x0Bu8][..])
+    mb.add_export("[dtor]demo:res/counters@0.1.0#counter", CoreKind.Func, f_dtor)
+
+    let ctor_body: Vec<u8> = [0x00u8, 0x20u8, 0x00u8, 0x10u8]
+    push_u32_leb(mut ctor_body, f_new)
+    ctor_body.push(0x0Bu8)
+    let f_ctor = mb.add_func(t_i32_i32, ctor_body[..])
+    mb.add_export("demo:res/counters@0.1.0#[constructor]counter", CoreKind.Func, f_ctor)
+
+    let f_inc = mb.add_func(t_i32_i32_i32, [0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8][..])
+    mb.add_export("demo:res/counters@0.1.0#[method]counter.inc", CoreKind.Func, f_inc)
+
+    let f_get = mb.add_func(t_i32_i32, [0x00u8, 0x20u8, 0x00u8, 0x0Bu8][..])
+    mb.add_export("demo:res/counters@0.1.0#[method]counter.get", CoreKind.Func, f_get)
+
+    let f_def = mb.add_func(t_void_i32, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+    mb.add_export("demo:res/counters@0.1.0#[static]counter.default-start", CoreKind.Func, f_def)
+
+    let core_wasm = mb.finish()
+    let comp = encode_component(core_wasm[..], wit_res, wid)?
+    assert comp.len() > 8u64 && comp[4] == 0x0Du8
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "blood-exp-res")?
+        defer { std.os.remove_all(dir) ?? () }
+        let p = "${dir}/exp_res.wasm"
+        std.sys.Fs.write(p, comp)?
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let vr = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin.clone(),
+                args: ["validate", p.clone()],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("exported resource wasm-tools validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+            let wr = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["component", "wit", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            assert wr.status is std.sys.Exit.Code { code: 0 }
+            let decoded = std.text.from_utf8_lossy(wr.stdout[..])
+            assert decoded.contains("export demo:res/counters@0.1.0;")
+            assert decoded.contains("resource counter")
+            assert decoded.contains("constructor(init: u32);")
+            assert decoded.contains("inc: func(by: u32) -> u32;")
+            assert decoded.contains("get: func() -> u32;")
+            assert decoded.contains("default-start: static func() -> u32;")
+        }
+        // Pure-Blood component binary WIT extraction round-trip (zero external tools!)
+        let pb_res = blood.wit.decode_component_wit(comp[..])?
+        let pb_wit = blood.wit.print_wit(pb_res, Option.Some(0u32))
+        assert pb_wit.contains("export demo:res/counters@0.1.0;")
+        assert pb_wit.contains("resource counter")
+        assert pb_wit.contains("constructor(init: u32);")
+        assert pb_wit.contains("inc: func(by: u32) -> u32;")
+        assert pb_wit.contains("get: func() -> u32;")
+        assert pb_wit.contains("default-start: static func() -> u32;")
+        let _ = blood.wit.resolve_wit(pb_wit)?
+    }
+}
+
+test "encode_component validates Golem main oplog-processor-plugin sync and P3 async world with wasm-tools" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let res = blood.wit.resolve_wit_path("compiler/wit/testdata/golem-main")?
+        let Option.Some(oplog_wid) = res.find_world("oplog-processor-plugin") else { assert false; return () }
+        let m = CoreModuleBuilder.new()
+        let mem = core_module_add_memory(mut m, 1u32)
+        m.add_export("memory", CoreKind.Memory, mem)
+        let ty_realloc = m.add_type(CoreFuncType {
+            params: [CoreValType.I32, CoreValType.I32, CoreValType.I32, CoreValType.I32],
+            results: [CoreValType.I32],
+        })
+        let ty_task_ret = m.add_type(CoreFuncType {
+            params: [CoreValType.I32, CoreValType.I32, CoreValType.I32],
+            results: [],
+        })
+        let _ = m.import_func("[export]golem:api/oplog-processor@1.5.0", "[task-return]process", ty_task_ret)
+        let f_realloc = m.add_func(ty_realloc, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+        m.add_export("cabi_realloc", CoreKind.Func, f_realloc)
+        let ty_desc = m.add_type(CoreFuncType { params: [], results: [CoreValType.I32] })
+        let f_desc = m.add_func(ty_desc, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+        let ty_post = m.add_type(CoreFuncType { params: [CoreValType.I32], results: [] })
+        let f_post = m.add_func(ty_post, [0x00u8, 0x0Bu8][..])
+        m.add_export("golem:api/oplog-processor@1.5.0#describe-installation-config", CoreKind.Func, f_desc)
+        m.add_export("cabi_post_golem:api/oplog-processor@1.5.0#describe-installation-config", CoreKind.Func, f_post)
+        let ty_proc = m.add_type(CoreFuncType { params: [CoreValType.I32], results: [CoreValType.I32] })
+        let f_proc = m.add_func(ty_proc, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+        let ty_cb = m.add_type(CoreFuncType {
+            params: [CoreValType.I32, CoreValType.I32, CoreValType.I32],
+            results: [CoreValType.I32],
+        })
+        let f_cb = m.add_func(ty_cb, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+        m.add_export("[async-lift]golem:api/oplog-processor@1.5.0#process", CoreKind.Func, f_proc)
+        m.add_export("[callback][async-lift]golem:api/oplog-processor@1.5.0#process", CoreKind.Func, f_cb)
+        let comp = encode_component(m.finish()[..], res, oplog_wid)?
+        assert comp.len() > 8u64 && comp[4] == 0x0Du8
+
+        // Pure-Blood component binary WIT extraction on Golem main P3 async component!
+        let pb_golem = try { blood.wit.decode_component_wit(comp[..])? } catch {
+            blood.wit.WitError { message, offset } => {
+                std.sys.Stdio.eprintln("decode_component_wit golem failed at ${offset}: ${message}")
+                assert false
+                return ()
+            }
+        }
+        let pb_golem_wit = blood.wit.print_wit(pb_golem, Option.Some(0u32))
+        assert pb_golem_wit.contains("export golem:api/oplog-processor@1.5.0;")
+        assert pb_golem_wit.contains("process: async func")
+        let _ = try { blood.wit.resolve_wit(pb_golem_wit)? } catch {
+            blood.wit.WitError { message, offset } => {
+                std.sys.Stdio.eprintln("resolve_wit(pb_golem_wit) failed at ${offset}: ${message}\n${pb_golem_wit}")
+                assert false
+                return ()
+            }
+        }
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let dir = blood.drive_core.scratch_work_dir("comp-golem-main")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p = "${dir}/golem_oplog_proc.wasm"
+            std.sys.Fs.write(p, comp)?
+            let vr = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("Golem main oplog-processor validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}
+
+test "encode_component wires all 14 per-type stream<T> and future<T> canonical builtins (0x0E..0x1B) validated by wasm-tools" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let wit_src = """
+package demo:pipe@0.1.0;
+
+interface io {
+    enum io-err { closed, invalid }
+    send: async func(data: stream<u8>) -> future<string>;
+}
+
+world pipe-test {
+    import io;
+    export ping: func() -> u32;
+}
+"""
+        let res = blood.wit.resolve_wit(wit_src)?
+        let m = CoreModuleBuilder.new()
+        let mem = core_module_add_memory(mut m, 1u32)
+        m.add_export("memory", CoreKind.Memory, mem)
+        let ty_realloc = m.add_type(CoreFuncType {
+            params: [CoreValType.I32, CoreValType.I32, CoreValType.I32, CoreValType.I32],
+            results: [CoreValType.I32],
+        })
+
+        // Core imports for stream<u8> (0x0E..0x14), future<string> (0x15..0x1B), unit future, and future<result<_, demo:pipe/io@0.1.0#io-err>>!
+        let ty_new = m.add_type(CoreFuncType { params: [], results: [CoreValType.I64] })
+        let ty_srw = m.add_type(CoreFuncType { params: [CoreValType.I32, CoreValType.I32, CoreValType.I32], results: [CoreValType.I32] })
+        let ty_frw = m.add_type(CoreFuncType { params: [CoreValType.I32, CoreValType.I32], results: [CoreValType.I32] })
+        let ty_cancel = m.add_type(CoreFuncType { params: [CoreValType.I32], results: [CoreValType.I32] })
+        let ty_drop = m.add_type(CoreFuncType { params: [CoreValType.I32], results: [] })
+
+        let _ = m.import_func("$$root", "[stream-new]u8", ty_new)
+        let _ = m.import_func("$$root", "[stream-read]u8", ty_srw)
+        let _ = m.import_func("$$root", "[async-stream-read]u8", ty_srw)
+        let _ = m.import_func("$$root", "[stream-write]u8", ty_srw)
+        let _ = m.import_func("$$root", "[async-stream-write]u8", ty_srw)
+        let _ = m.import_func("$$root", "[stream-cancel-read]u8", ty_cancel)
+        let _ = m.import_func("$$root", "[stream-cancel-write]u8", ty_cancel)
+        let _ = m.import_func("$$root", "[stream-drop-readable]u8", ty_drop)
+        let _ = m.import_func("$$root", "[stream-drop-writable]u8", ty_drop)
+
+        let _ = m.import_func("$$root", "[future-new]string", ty_new)
+        let _ = m.import_func("$$root", "[future-read]string", ty_frw)
+        let _ = m.import_func("$$root", "[async-future-read]string", ty_frw)
+        let _ = m.import_func("$$root", "[future-write]string", ty_frw)
+        let _ = m.import_func("$$root", "[future-cancel-read]string", ty_cancel)
+        let _ = m.import_func("$$root", "[future-cancel-write]string", ty_cancel)
+        let _ = m.import_func("$$root", "[future-drop-readable]string", ty_drop)
+        let _ = m.import_func("$$root", "[future-drop-writable]string", ty_drop)
+
+        let _ = m.import_func("$$root", "[future-new]", ty_new)
+        let _ = m.import_func("$$root", "[future-read]", ty_frw)
+        let _ = m.import_func("$$root", "[future-write]", ty_frw)
+        let _ = m.import_func("$$root", "[future-drop-readable]", ty_drop)
+        let _ = m.import_func("$$root", "[future-drop-writable]", ty_drop)
+
+        let _ = m.import_func("$$root", "[future-new]result<_,demo:pipe/io@0.1.0#io-err>", ty_new)
+        let _ = m.import_func("$$root", "[future-read]result<_,demo:pipe/io@0.1.0#io-err>", ty_frw)
+        let _ = m.import_func("$$root", "[future-drop-readable]result<_,demo:pipe/io@0.1.0#io-err>", ty_drop)
+
+        let f_realloc = m.add_func(ty_realloc, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+        m.add_export("cabi_realloc", CoreKind.Func, f_realloc)
+
+        let ty_ping = m.add_type(CoreFuncType { params: [], results: [CoreValType.I32] })
+        let f_ping = m.add_func(ty_ping, [0x00u8, 0x41u8, 0x2Au8, 0x0Bu8][..])
+        m.add_export("ping", CoreKind.Func, f_ping)
+
+        let comp = encode_component(m.finish()[..], res, 0u32)?
+        assert comp.len() > 8u64 && comp[4] == 0x0Du8
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let dir = blood.drive_core.scratch_work_dir("comp-sf-canon")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p = "${dir}/sf_canon.wasm"
+            std.sys.Fs.write(p, comp)?
+            let vr = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("stream/future canon validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}

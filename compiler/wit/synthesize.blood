@@ -1,0 +1,953 @@
+/// Code-First Blood-to-WIT synthesizer (`Surface` -> `SynthesizedComponent` + `WitResolve`).
+///
+/// Inspects parsed Blood items annotated with `@component_import`, `@component_export`,
+/// `@component_resource`, and `@wit(...)`, merges multi-resource and freestanding services
+/// targeting the same WIT interface string into one canonical `ResolvedInterface`, maps
+/// `fails { E }` to WIT `result<T, E>`, and produces both:
+/// 1. A canonical `WitResolve` (for `print_wit` / `--emit-wit` / `encode_component`)
+/// 2. Typed Blood-to-WIT binding tables (for `component_bridge.blood` Canonical ABI bridge generation).
+namespace blood.wit;
+
+/// Direction of a synthesized Component Model binding.
+@derive(std.Eq, Copy)
+pub enum SynthDirection { Import, Export }
+
+/// Per-operation Blood binding metadata aligned with its `ResolvedFunc`.
+pub struct SynthOpBinding {
+    /// Blood operation name in the service/layer (`get`, `open_new`, etc.).
+    pub blood_name: str,
+    /// Index of the corresponding `ResolvedFunc` in `res.interfaces[iface_id].funcs`.
+    pub func_idx: u32,
+    /// True if the Blood operation uses `fails { E }` (bridge wraps/unwraps `Result`).
+    pub uses_fails: bool,
+    /// Blood return type expression when `uses_fails` is true (or `""` if void `()`).
+    pub ok_blood_ty: str,
+    /// Blood error type expression when `uses_fails` is true.
+    pub err_blood_ty: str,
+    /// True if a resource method takes `mut` self (`fn inc(mut c: Counter, ...)`).
+    pub self_mut: bool,
+    /// Per-parameter `(blood_name, is_move, is_mut, blood_ty_str)` in Blood declaration order.
+    pub blood_params: Vec<(str, bool, bool, str)>,
+    /// Blood return type string (empty when unit `()`).
+    pub blood_ret: str,
+}
+
+/// One `@component_import` service binding synthesized from Blood code.
+pub struct SynthImportBinding {
+    pub ns: str,
+    pub svc_name: str,
+    pub svc_full: str,
+    pub iface_id: u32,
+    pub iface_full: str,
+    pub resource_tid: Option<u32> = Option.None,
+    pub resource_blood: str = "",
+    pub ops: Vec<SynthOpBinding> = [],
+    /// True when this service came from a `.wit-gen/wit_*.blood` file (already has `.Live` layer).
+    pub is_wit_first: bool = false,
+}
+
+/// One `@component_export` layer binding synthesized from Blood code (Code-First OR WIT-First!).
+pub struct SynthExportBinding {
+    pub ns: str,
+    pub layer_name: str,
+    pub layer_full: str,
+    pub svc_full: str,
+    pub iface_id: u32,
+    pub iface_full: str,
+    pub resource_tid: Option<u32> = Option.None,
+    pub resource_blood: str = "",
+    pub ops: Vec<SynthOpBinding> = [],
+    /// Standard host `.Live` / `System*` layers required by this exported layer's `needs { ... }`.
+    pub host_layers: Vec<str> = [],
+}
+
+/// One `@component_resource` binding (imported or exported).
+pub struct SynthResourceBinding {
+    pub ns: str,
+    pub blood_name: str,
+    pub blood_full: str,
+    pub wit_name: str,
+    pub iface_id: u32,
+    pub iface_full: str,
+    pub res_tid: u32,
+    pub is_linear: bool,
+    pub is_exported: bool,
+    pub handle_field: str = "handle",
+    /// True when the user already wrote `fn R.close(...)` in their package.
+    pub has_user_close: bool = false,
+}
+
+/// Complete output of Code-First component synthesis for one package.
+pub struct SynthesizedComponent {
+    pub resolve: WitResolve,
+    pub world_id: u32,
+    pub pkg_name: str,
+    /// Maps synthesized `TypeId` -> exact qualified Blood type name (`demo.User`).
+    pub blood_type_names: Map<u32, str>,
+    /// Maps synthesized record/variant/enum `TypeId` -> exact Blood field/variant names (aligned with WIT order).
+    pub blood_member_names: Map<u32, Vec<str>>,
+    /// Maps synthesized variant `TypeId` -> exact Blood payload field name per case (`"0"` = tuple variant).
+    pub blood_variant_fields: Map<u32, Vec<str>>,
+    /// Maps synthesized `@wit(flags)` `TypeId` -> `(blood_field_name, uint_bits)`.
+    pub flags_info: Map<u32, (str, u8)>,
+    pub imports: Vec<SynthImportBinding>,
+    pub exports: Vec<SynthExportBinding>,
+    pub resources: Vec<SynthResourceBinding>,
+    /// Qualified `.Live` layers emitted by `.wit-gen/wit_*.blood` files (WIT-First imports),
+    /// automatically provided to every `@component_export` layer bridge.
+    pub wit_first_live_layers: Vec<str> = [],
+}
+
+/// Internal parsed declaration catalog across all files of a package.
+priv struct RawStructInfo {
+    priv ns: str,
+    priv name: str,
+    priv full: str,
+    priv is_linear: bool,
+    priv resource_iface: Option<str>,
+    priv resource_wit_name: str,
+    priv wit_name: str,
+    priv is_flags: bool,
+    priv fields: Vec<(str, str, blood.Surface, blood.SurfaceTyId)>, // (blood_name, wit_name, tree, ty)
+}
+
+priv struct RawEnumInfo {
+    priv ns: str,
+    priv name: str,
+    priv full: str,
+    priv wit_name: str,
+    priv variants: Vec<(str, str, str, Option<(blood.Surface, blood.SurfaceTyId)>)>, // (blood_name, wit_name, payload_field_name, payload)
+}
+
+priv struct RawServiceInfo {
+    priv ns: str,
+    priv name: str,
+    priv full: str,
+    priv is_import: bool,
+    priv is_export: bool,
+    priv is_wit_first: bool,
+    priv iface: str,
+    priv resource_raw: Option<str>,
+    priv tree: blood.Surface,
+    priv member_ids: Vec<blood.SurfaceMemberId>,
+    priv uses: Map<str, str>,
+}
+
+priv struct RawLayerInfo {
+    priv ns: str,
+    priv name: str,
+    priv full: str,
+    priv target_raw: str,
+    priv iface_override: str,
+    priv resource_override: Option<str>,
+    priv uses: Map<str, str>,
+    priv host_layers: Vec<str>,
+}
+
+/// Parse `"ns:pkg/iface@ver"` or `"iface"` into `(Option<WitPkgName>, iface_name)`.
+pub fn parse_wit_iface_id(raw: str) -> (Option<WitPkgName>, str) {
+    if !raw.contains(":") && !raw.contains("/") {
+        return (Option.None, raw.clone())
+    }
+    let ci: u64 = for i in 0..raw.len() { if raw.byte(i) == 58u8 { break i } } else { return (Option.None, raw.clone()) }
+    let si: u64 = for i in (ci + 1u64)..raw.len() { if raw.byte(i) == 47u8 { break i } } else { return (Option.None, raw.clone()) }
+    let ns_s = raw[0u64..ci].clone()
+    let pkg_s = raw[(ci + 1u64)..si].clone()
+    let rest = raw[(si + 1u64)..raw.len()].clone()
+    let ai_opt: Option<u64> = for i in 0..rest.len() { if rest.byte(i) == 64u8 { break Option.Some(i) } } else { Option.None }
+    match ai_opt {
+        Option.Some(ai) => {
+            let iface_s = rest[0u64..ai].clone()
+            let ver_s = rest[(ai + 1u64)..rest.len()].clone()
+            (Option.Some(WitPkgName { ns: ns_s, name: pkg_s, version: Option.Some(ver_s) }), iface_s)
+        }
+        Option.None => (Option.Some(WitPkgName { ns: ns_s, name: pkg_s, version: Option.None }), rest)
+    }
+}
+
+/// Default Blood -> WIT kebab-case conversion (matching `blood.check.component_default_wit_name`).
+pub fn synth_default_wit_name(name: str) -> str {
+    blood.check.component_default_wit_name(name)
+}
+
+priv fn synth_decode_str(spelling: str) -> Option<str> {
+    if spelling.len() < 2u64 || spelling.byte(0) != 34u8 || spelling.byte(spelling.len() - 1u64) != 34u8 {
+        return Option.None
+    }
+    Option.Some(spelling[1u64..(spelling.len() - 1u64)].clone())
+}
+
+priv fn synth_expr_str(tree: blood.Surface, eid: blood.SurfaceExprId) -> Option<str> {
+    if eid.index() >= tree.exprs.len() { return Option.None }
+    match tree.exprs[eid.index()].kind {
+        blood.SurfaceExprKind.Lit { spelling } => synth_decode_str(spelling)
+        _ => Option.None
+    }
+}
+
+priv fn synth_expr_path(tree: blood.Surface, eid: blood.SurfaceExprId) -> Option<str> {
+    let parts = blood.resolve.segments(tree, eid)?
+    Option.Some(std.text.join(parts, "."))
+}
+
+priv fn synth_read_wit_meta(tree: blood.Surface, attrs: Vec<blood.SurfaceAttr>) -> (str, bool, bool, bool) {
+    let wname = ""
+    let is_ctor = false
+    let is_async = false
+    let is_flags = false
+    for a in attrs {
+        if a.path != "wit" { continue }
+        for arg in a.args {
+            if arg.key == "name" {
+                if synth_expr_str(tree, arg.value) is Option.Some(s) { wname = s }
+            } else if arg.key == "" && arg.value.index() < tree.exprs.len() {
+                if tree.exprs[arg.value.index()].kind is blood.SurfaceExprKind.Path { name } {
+                    if name == "constructor" { is_ctor = true }
+                    else if name == "async" { is_async = true }
+                    else if name == "flags" { is_flags = true }
+                }
+            }
+        }
+    }
+    (wname, is_ctor, is_async, is_flags)
+}
+
+priv fn synth_collect_uses(tree: blood.Surface) -> Map<str, str> {
+    let _ = tree
+    Map.new()
+}
+
+priv fn synth_qualify(ns: str, name: str) -> str {
+    if name.contains(".") || ns == "" { name.clone() } else { "${ns}.${name}" }
+}
+
+priv fn synth_resolve_name(raw: str, ns: str, uses: Map<str, str>, known: Set<str>) -> str {
+    if known.contains(raw) { return raw.clone() }
+    if uses.get_cloned_str(raw) is Option.Some(u) {
+        if known.contains(u) { return u }
+    }
+    let q = synth_qualify(ns, raw)
+    if known.contains(q) { return q }
+    if uses.get_cloned_str(raw) is Option.Some(u2) { return u2 }
+    q
+}
+
+/// Format a `SurfaceTyId` back into a clean Blood type string (with nominal names qualified).
+priv fn synth_render_blood_ty(
+    tree: blood.Surface,
+    tid: blood.SurfaceTyId,
+    ns: str,
+    uses: Map<str, str>,
+    known: Set<str>,
+) -> str {
+    if tid.index() >= tree.types.len() { return "()" }
+    match tree.types[tid.index()].kind {
+        blood.SurfaceTypeKind.Unit => "()"
+        blood.SurfaceTypeKind.Tuple { items } => {
+            let parts: Vec<str> = [synth_render_blood_ty(tree, it, ns, uses, known) for it in items]
+            "(${std.text.join(parts, ", ")})"
+        }
+        blood.SurfaceTypeKind.Path { name, args } => {
+            let base = if name == "bool" || name == "u8" || name == "u16" || name == "u32" || name == "u64"
+                || name == "i8" || name == "i16" || name == "i32" || name == "i64"
+                || name == "f32" || name == "f64" || name == "str"
+                || name == "Vec" || name == "std.Vec"
+                || name == "Option" || name == "std.Option"
+                || name == "Result" || name == "std.Result"
+            {
+                name.clone()
+            } else {
+                synth_resolve_name(name, ns, uses, known)
+            }
+            if args.len() == 0u64 {
+                base
+            } else {
+                let ps: Vec<str> = [synth_render_blood_ty(tree, a, ns, uses, known) for a in args]
+                "${base}<${std.text.join(ps, ", ")}>"
+            }
+        }
+        _ => "()"
+    }
+}
+
+/// Mutable synthesizer state while building `WitResolve`.
+priv struct SynthCtx {
+    priv res: WitResolve,
+    priv iface_by_full: Map<str, u32>,
+    priv type_by_blood: Map<str, u32>,
+    priv blood_type_names: Map<u32, str>,
+    priv blood_member_names: Map<u32, Vec<str>>,
+    priv blood_variant_fields: Map<u32, Vec<str>>,
+    priv flags_info: Map<u32, (str, u8)>,
+    priv structs: Map<str, RawStructInfo>,
+    priv enums: Map<str, RawEnumInfo>,
+    priv known_types: Set<str>,
+}
+
+priv fn synth_ensure_iface(mut ctx: SynthCtx, full: str) -> u32 {
+    if ctx.iface_by_full.get_cloned_str(full) is Option.Some(id) {
+        return id
+    }
+    let (pkg, iname) = parse_wit_iface_id(full)
+    let id = ctx.res.interfaces.len().to_u32()
+    ctx.res.interfaces.push(ResolvedInterface { pkg, name: iname, types: Map.new(), funcs: [] })
+    ctx.iface_by_full.insert(full.clone(), id)
+    id
+}
+
+priv fn synth_alloc_anon(mut ctx: SynthCtx, kind: ResolvedTypeDefKind) -> ResolvedType {
+    let id = ctx.res.types.len().to_u32()
+    ctx.res.types.push(ResolvedTypeDef { name: Option.None, iface: Option.None, kind: kind.clone() })
+    ResolvedType.Id { id }
+}
+
+/// Synthesize a Blood `SurfaceTyId` into a `ResolvedType`, allocating any referenced named
+/// record/enum/variant/flags/resource types deterministically.
+priv fn synth_type(
+    mut ctx: SynthCtx,
+    tree: blood.Surface,
+    tid: blood.SurfaceTyId,
+    ns: str,
+    uses: Map<str, str>,
+    cur_iface: u32,
+    is_move_param: bool,
+    in_param: bool,
+) -> Option<ResolvedType> {
+    if tid.index() >= tree.types.len() { return Option.None }
+    match tree.types[tid.index()].kind {
+        blood.SurfaceTypeKind.Unit => Option.None
+        blood.SurfaceTypeKind.Tuple { items } => {
+            if items.len() == 0u64 { return Option.None }
+            let elems: Vec<ResolvedType> = []
+            for it in items {
+                if synth_type(mut ctx, tree, it, ns, uses, cur_iface, false, false) is Option.Some(rt) {
+                    elems.push(rt)
+                }
+            }
+            Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Tuple { elems }))
+        }
+        blood.SurfaceTypeKind.Path { name, args } => {
+            if name == "bool" { return Option.Some(ResolvedType.Bool) }
+            if name == "u8" { return Option.Some(ResolvedType.U8) }
+            if name == "u16" { return Option.Some(ResolvedType.U16) }
+            if name == "u32" { return Option.Some(ResolvedType.U32) }
+            if name == "u64" { return Option.Some(ResolvedType.U64) }
+            if name == "i8" { return Option.Some(ResolvedType.S8) }
+            if name == "i16" { return Option.Some(ResolvedType.S16) }
+            if name == "i32" { return Option.Some(ResolvedType.S32) }
+            if name == "i64" { return Option.Some(ResolvedType.S64) }
+            if name == "f32" { return Option.Some(ResolvedType.F32) }
+            if name == "f64" { return Option.Some(ResolvedType.F64) }
+            if name == "str" { return Option.Some(ResolvedType.String) }
+            if (name == "Vec" || name == "std.Vec") && args.len() == 1u64 {
+                let elem = synth_type(mut ctx, tree, args[0], ns, uses, cur_iface, false, false) ?? ResolvedType.U8
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.List { elem }))
+            }
+            if (name == "Option" || name == "std.Option") && args.len() == 1u64 {
+                let elem = synth_type(mut ctx, tree, args[0], ns, uses, cur_iface, false, false) ?? ResolvedType.U8
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Option { elem }))
+            }
+            if (name == "Result" || name == "std.Result") && args.len() == 2u64 {
+                let ok = synth_type(mut ctx, tree, args[0], ns, uses, cur_iface, false, false)
+                let err = synth_type(mut ctx, tree, args[1], ns, uses, cur_iface, false, false)
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Result { ok, err }))
+            }
+            if name == "ByteStreamReader" || name == "std.wasm.p3.ByteStreamReader" {
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Stream { elem: Option.Some(ResolvedType.U8) }))
+            }
+            if name == "FutureReader" || name == "std.wasm.p3.FutureReader" {
+                let elem: Option<ResolvedType> = if args.len() == 1u64 { synth_type(mut ctx, tree, args[0], ns, uses, cur_iface, false, false) } else { Option.None }
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Future { elem }))
+            }
+            if name == "StreamReader" || name == "std.wasm.p3.StreamReader" {
+                let elem: Option<ResolvedType> = if args.len() == 1u64 { synth_type(mut ctx, tree, args[0], ns, uses, cur_iface, false, false) } else { Option.None }
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Stream { elem }))
+            }
+            if name == "ErrorContext" || name == "std.wasm.p3.ErrorContext" {
+                return Option.Some(ResolvedType.ErrorContext)
+            }
+            // User-defined struct / enum / resource!
+            let resolved_full = synth_resolve_name(name, ns, uses, ctx.known_types)
+            let target_tid = synth_ensure_named(mut ctx, resolved_full, cur_iface)?
+            // Check if this named type is a resource -> wrap in Own or Borrow!
+            if target_tid.to_u64() < ctx.res.types.len() && ctx.res.types[target_tid.to_u64()].kind is ResolvedTypeDefKind.Resource {
+                if in_param && !is_move_param {
+                    return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Borrow { resource: target_tid }))
+                }
+                return Option.Some(synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Own { resource: target_tid }))
+            }
+            Option.Some(ResolvedType.Id { id: target_tid })
+        }
+        _ => Option.None
+    }
+}
+
+priv fn synth_ensure_named(mut ctx: SynthCtx, full: str, default_iface: u32) -> Option<u32> {
+    if ctx.type_by_blood.get_cloned_str(full) is Option.Some(existing) {
+        return Option.Some(existing)
+    }
+    if ctx.structs.get_cloned_str(full) is Option.Some(st) {
+        if st.resource_iface is Option.Some(riface) {
+            let owner_iface = synth_ensure_iface(mut ctx, riface)
+            let wname = if st.resource_wit_name != "" { st.resource_wit_name.clone() } else if st.wit_name != "" { st.wit_name.clone() } else { synth_default_wit_name(st.name) }
+            let tid = ctx.res.types.len().to_u32()
+            ctx.res.types.push(ResolvedTypeDef { name: Option.Some(wname.clone()), iface: Option.Some(owner_iface), kind: ResolvedTypeDefKind.Resource })
+            ctx.res.interfaces[owner_iface.to_u64()].types.insert(wname, tid)
+            ctx.type_by_blood.insert(full.clone(), tid)
+            ctx.blood_type_names.insert(tid, full.clone())
+            return Option.Some(tid)
+        }
+        let wname = if st.wit_name != "" { st.wit_name.clone() } else { synth_default_wit_name(st.name) }
+        if st.is_flags {
+            let bit_field = if st.fields.len() > 0u64 { st.fields[0].0.clone() } else { "bits" }
+            let fbits: u8 = if st.fields.len() > 0u64 {
+                let (_, _, ftree, fty) = st.fields[0]
+                if fty.index() < ftree.types.len() {
+                    match ftree.types[fty.index()].kind {
+                        blood.SurfaceTypeKind.Path { name: "u8", .. } => 8u8
+                        blood.SurfaceTypeKind.Path { name: "u16", .. } => 16u8
+                        blood.SurfaceTypeKind.Path { name: "u64", .. } => 64u8
+                        _ => 32u8
+                    }
+                } else { 32u8 }
+            } else { 32u8 }
+            let fl_names: Vec<str> = ["b${bi}" for bi in 0..fbits.to_u64()]
+            let tid = ctx.res.types.len().to_u32()
+            ctx.res.types.push(ResolvedTypeDef { name: Option.Some(wname.clone()), iface: Option.Some(default_iface), kind: ResolvedTypeDefKind.Flags { flags: fl_names } })
+            ctx.res.interfaces[default_iface.to_u64()].types.insert(wname, tid)
+            ctx.type_by_blood.insert(full.clone(), tid)
+            ctx.blood_type_names.insert(tid, full.clone())
+            ctx.flags_info.insert(tid, (bit_field, fbits))
+            return Option.Some(tid)
+        }
+        // Record struct: synthesize fields first so dependencies appear before the record in arena order.
+        let rfields: Vec<ResolvedField> = []
+        let bnames: Vec<str> = []
+        let empty_uses: Map<str, str> = Map.new()
+        for (bfname, wfname, ftree, fty) in st.fields {
+            let f_uses = synth_collect_uses(ftree)
+            let eff_uses = if f_uses.len() > 0u64 { f_uses } else { empty_uses }
+            let rt = synth_type(mut ctx, ftree, fty, st.ns, eff_uses, default_iface, true, false) ?? ResolvedType.U32
+            rfields.push(ResolvedField { name: wfname.clone(), ty: rt })
+            bnames.push(bfname.clone())
+        }
+        let tid = ctx.res.types.len().to_u32()
+        ctx.res.types.push(ResolvedTypeDef { name: Option.Some(wname.clone()), iface: Option.Some(default_iface), kind: ResolvedTypeDefKind.Record { fields: rfields } })
+        ctx.res.interfaces[default_iface.to_u64()].types.insert(wname, tid)
+        ctx.type_by_blood.insert(full.clone(), tid)
+        ctx.blood_type_names.insert(tid, full.clone())
+        ctx.blood_member_names.insert(tid, bnames)
+        return Option.Some(tid)
+    }
+    if ctx.enums.get_cloned_str(full) is Option.Some(en) {
+        let wname = if en.wit_name != "" { en.wit_name.clone() } else { synth_default_wit_name(en.name) }
+        let any_payload = for (_, _, _, p) in en.variants { if p is Option.Some { break true } } else { false }
+        let bnames: Vec<str> = [bn.clone() for (bn, _, _, _) in en.variants]
+        let vfields: Vec<str> = [vf.clone() for (_, _, vf, _) in en.variants]
+        let kind: ResolvedTypeDefKind = if !any_payload {
+            let cases: Vec<str> = [wn.clone() for (_, wn, _, _) in en.variants]
+            ResolvedTypeDefKind.Enum { cases }
+        } else {
+            let cases: Vec<ResolvedCase> = []
+            for (_, wn, _, payload_opt) in en.variants {
+                let pty: Option<ResolvedType> = match payload_opt {
+                    Option.Some((vtree, vty)) => {
+                        let vuses = synth_collect_uses(vtree)
+                        synth_type(mut ctx, vtree, vty, en.ns, vuses, default_iface, true, false)
+                    }
+                    Option.None => Option.None
+                }
+                cases.push(ResolvedCase { name: wn.clone(), ty: pty })
+            }
+            ResolvedTypeDefKind.Variant { cases }
+        }
+        let tid = ctx.res.types.len().to_u32()
+        ctx.res.types.push(ResolvedTypeDef { name: Option.Some(wname.clone()), iface: Option.Some(default_iface), kind })
+        ctx.res.interfaces[default_iface.to_u64()].types.insert(wname, tid)
+        ctx.type_by_blood.insert(full.clone(), tid)
+        ctx.blood_type_names.insert(tid, full.clone())
+        ctx.blood_member_names.insert(tid, bnames)
+        ctx.blood_variant_fields.insert(tid, vfields)
+        return Option.Some(tid)
+    }
+    Option.None
+}
+
+/// Returns true if any file in `sources` declares a `@component_*` annotation.
+pub fn sources_have_component_attrs(sources: [(str, str)]) -> bool {
+    for (_, text) in sources {
+        if text.contains("@component_import") || text.contains("@component_export") || text.contains("@component_resource") {
+            return true
+        }
+    }
+    false
+}
+
+/// Synthesize a complete `SynthesizedComponent` (canonical `WitResolve` + Blood bridge bindings)
+/// from all parsed Blood source files of a package.
+///
+/// Returns `Option.None` if no `@component_import`, `@component_export`, or `@component_resource`
+/// items exist in `sources`.
+pub fn synthesize_component_from_sources(
+    pkg_name: str,
+    pkg_version: str,
+    sources: [(str, str)],
+) -> Option<SynthesizedComponent> {
+    if !sources_have_component_attrs(sources) { return Option.None }
+
+    let structs: Map<str, RawStructInfo> = Map.new()
+    let struct_order: Vec<str> = []
+    let enums: Map<str, RawEnumInfo> = Map.new()
+    let known_types = Set.new<str>()
+    let services: Vec<RawServiceInfo> = []
+    let svc_by_full: Map<str, u64> = Map.new()
+    let layers: Vec<RawLayerInfo> = []
+    let user_close_fns = Set.new<str>()
+    let wit_first_live_layers: Vec<str> = []
+
+    for (path, text) in sources {
+        let is_wit_first = path.starts_with(".wit-gen/") || path.contains("/.wit-gen/")
+        let Option.Some(tree) = (try blood.parse(text)).ok() else { continue }
+        let ns = tree.ns.clone()
+        let uses = synth_collect_uses(tree)
+        for it in tree.items {
+            let full = synth_qualify(ns, it.name)
+            match it.kind {
+                blood.SurfaceItemKind.Fn { .. } => {
+                    if it.name.ends_with(".close") {
+                        let _ = user_close_fns.insert(synth_qualify(ns, it.name[0u64..(it.name.len() - 6u64)].clone()))
+                    }
+                }
+                blood.SurfaceItemKind.Struct { fields } => {
+                    let (wname, _, _, is_flags) = synth_read_wit_meta(tree, it.attrs)
+                    let res_iface: Option<str> = Option.None
+                    let res_wname = ""
+                    for a in it.attrs {
+                        if a.path == "component_resource" && a.args.len() >= 1u64 {
+                            res_iface = synth_expr_str(tree, a.args[0].value)
+                            if a.args.len() >= 2u64 && a.args[1].key == "name" {
+                                res_wname = synth_expr_str(tree, a.args[1].value) ?? ""
+                            }
+                        }
+                    }
+                    let raw_fields: Vec<(str, str, blood.Surface, blood.SurfaceTyId)> = []
+                    for f in fields {
+                        let (fw, _, _, _) = synth_read_wit_meta(tree, f.attrs)
+                        let eff_w = if fw != "" { fw } else { synth_default_wit_name(f.name) }
+                        raw_fields.push((f.name.clone(), eff_w, tree.clone(), f.ty))
+                    }
+                    structs.insert(full.clone(), RawStructInfo {
+                        ns: ns.clone(),
+                        name: it.name.clone(),
+                        full: full.clone(),
+                        is_linear: it.ownership is blood.DeclOwnership.Linear,
+                        resource_iface: res_iface,
+                        resource_wit_name: res_wname,
+                        wit_name: wname,
+                        is_flags,
+                        fields: raw_fields,
+                    })
+                    struct_order.push(full.clone())
+                    let _ = known_types.insert(full)
+                }
+                blood.SurfaceItemKind.Enum { variants } => {
+                    let (wname, _, _, _) = synth_read_wit_meta(tree, it.attrs)
+                    let raw_vars: Vec<(str, str, str, Option<(blood.Surface, blood.SurfaceTyId)>)> = []
+                    for v in variants {
+                        let (vw, _, _, _) = synth_read_wit_meta(tree, v.attrs)
+                        let eff_w = if vw != "" { vw } else { synth_default_wit_name(v.name) }
+                        let (vf_name, payload): (str, Option<(blood.Surface, blood.SurfaceTyId)>) = if v.fields.len() == 1u64 {
+                            (v.fields[0].name.clone(), Option.Some((tree.clone(), v.fields[0].ty)))
+                        } else {
+                            ("", Option.None)
+                        }
+                        raw_vars.push((v.name.clone(), eff_w, vf_name, payload))
+                    }
+                    enums.insert(full.clone(), RawEnumInfo {
+                        ns: ns.clone(),
+                        name: it.name.clone(),
+                        full: full.clone(),
+                        wit_name: wname,
+                        variants: raw_vars,
+                    })
+                    let _ = known_types.insert(full)
+                }
+                blood.SurfaceItemKind.Service { members, .. } => {
+                    let is_imp = false
+                    let is_exp = false
+                    let iface = ""
+                    let res_raw: Option<str> = Option.None
+                    for a in it.attrs {
+                        if a.path == "component_import" || a.path == "component_export" {
+                            if a.path == "component_import" { is_imp = true } else { is_exp = true }
+                            if a.args.len() >= 1u64 {
+                                iface = synth_expr_str(tree, a.args[0].value) ?? ""
+                            }
+                            if a.args.len() >= 2u64 && a.args[1].key == "resource" {
+                                res_raw = synth_expr_path(tree, a.args[1].value)
+                            }
+                        }
+                    }
+                    let idx = services.len()
+                    services.push(RawServiceInfo {
+                        ns: ns.clone(),
+                        name: it.name.clone(),
+                        full: full.clone(),
+                        is_import: is_imp,
+                        is_export: is_exp,
+                        is_wit_first,
+                        iface,
+                        resource_raw: res_raw,
+                        tree: tree.clone(),
+                        member_ids: members.clone(),
+                        uses: uses.clone(),
+                    })
+                    svc_by_full.insert(full, idx)
+                }
+                blood.SurfaceItemKind.Layer { services: targets, needs_row, .. } => {
+                    let is_exp = false
+                    let iface_ov = ""
+                    let res_ov: Option<str> = Option.None
+                    for a in it.attrs {
+                        if a.path == "component_export" {
+                            is_exp = true
+                            if a.args.len() >= 1u64 {
+                                iface_ov = synth_expr_str(tree, a.args[0].value) ?? ""
+                            }
+                            if a.args.len() >= 2u64 && a.args[1].key == "resource" {
+                                res_ov = synth_expr_path(tree, a.args[1].value)
+                            }
+                        }
+                    }
+                    if is_wit_first && !is_exp && it.name.ends_with(".Live") {
+                        let q_live = if ns != "" { "${ns}.${it.name}" } else { it.name.clone() }
+                        wit_first_live_layers.push(q_live)
+                    }
+                    if is_exp && targets.len() == 1u64 {
+                        let hlayers: Vec<str> = []
+                        if needs_row is Option.Some(ntys) {
+                            for nty in ntys {
+                                if nty.index() < tree.types.len() {
+                                    if tree.types[nty.index()].kind is blood.SurfaceTypeKind.Path { name: nname, .. } {
+                                        let mapped: str = match nname {
+                                            "std.sys.Clock" => "std.sys.Clock.Live"
+                                            "std.sys.Random" => "std.sys.Random.Live"
+                                            "std.sys.Stdio" => "std.sys.SystemStdio"
+                                            "std.sys.Fs" => "std.sys.SystemFs"
+                                            "std.sys.Env" => "std.sys.SystemEnv"
+                                            "std.sys.Net" => "std.sys.SystemNet"
+                                            "std.sys.Process" => "std.sys.SystemProcess"
+                                            "std.os.Libc" => "std.os.Libc"
+                                            _ => ""
+                                        }
+                                        if mapped != "" { hlayers.push(mapped) }
+                                    }
+                                }
+                            }
+                        }
+                        let t_id = targets[0]
+                        if t_id.index() < tree.types.len() {
+                            if tree.types[t_id.index()].kind is blood.SurfaceTypeKind.Path { name: tname, .. } {
+                                layers.push(RawLayerInfo {
+                                    ns: ns.clone(),
+                                    name: it.name.clone(),
+                                    full,
+                                    target_raw: tname.clone(),
+                                    iface_override: iface_ov,
+                                    resource_override: res_ov,
+                                    uses: uses.clone(),
+                                    host_layers: hlayers,
+                                })
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let ctx = SynthCtx {
+        res: WitResolve {},
+        iface_by_full: Map.new(),
+        type_by_blood: Map.new(),
+        blood_type_names: Map.new(),
+        blood_member_names: Map.new(),
+        blood_variant_fields: Map.new(),
+        flags_info: Map.new(),
+        structs,
+        enums,
+        known_types,
+    }
+
+    let world_import_ifaces: Vec<u32> = []
+    let world_export_ifaces: Vec<u32> = []
+    let seen_imp_ifaces = Set.new<u32>()
+    let seen_exp_ifaces = Set.new<u32>()
+
+    let import_bindings: Vec<SynthImportBinding> = []
+    let export_bindings: Vec<SynthExportBinding> = []
+    let resources: Vec<SynthResourceBinding> = []
+    let seen_res_tids = Set.new<u32>()
+    let exported_res_tids = Set.new<u32>()
+
+    // 1. Synthesize all `@component_import` services.
+    for svc in services {
+        if !svc.is_import || svc.iface == "" { continue }
+        let iid = synth_ensure_iface(mut ctx, svc.iface)
+        if seen_imp_ifaces.insert(iid) { world_import_ifaces.push(iid) }
+        let (res_tid, res_blood) = match svc.resource_raw {
+            Option.Some(rr) => {
+                let rfull = synth_resolve_name(rr, svc.ns, svc.uses, ctx.known_types)
+                let tid = synth_ensure_named(mut ctx, rfull, iid)
+                (tid, rfull)
+            }
+            Option.None => (Option<u32>.None, "")
+        }
+        let ops = synth_service_ops(mut ctx, svc, iid, res_tid)
+        import_bindings.push(SynthImportBinding {
+            ns: svc.ns.clone(),
+            svc_name: svc.name.clone(),
+            svc_full: svc.full.clone(),
+            iface_id: iid,
+            iface_full: svc.iface.clone(),
+            resource_tid: res_tid,
+            resource_blood: res_blood,
+            ops,
+            is_wit_first: svc.is_wit_first,
+        })
+    }
+
+    // 2. Synthesize all `@component_export` layers (and any `@component_export` services!).
+    let svc_names_set = Set.new<str>()
+    for s in services { let _ = svc_names_set.insert(s.full.clone()) }
+    for lay in layers {
+        let target_full = synth_resolve_name(lay.target_raw, lay.ns, lay.uses, svc_names_set)
+        let Option.Some(si) = svc_by_full.get_cloned_str(target_full) else { continue }
+        let svc = services[si]
+        let iface_str = if lay.iface_override != "" { lay.iface_override.clone() } else { svc.iface.clone() }
+        if iface_str == "" { continue }
+        let iid = synth_ensure_iface(mut ctx, iface_str)
+        if seen_exp_ifaces.insert(iid) { world_export_ifaces.push(iid) }
+        let res_raw_eff = match lay.resource_override {
+            Option.Some(r) => Option.Some(r.clone())
+            Option.None => svc.resource_raw.clone()
+        }
+        let (res_tid, res_blood) = match res_raw_eff {
+            Option.Some(rr) => {
+                let rfull = synth_resolve_name(rr, svc.ns, svc.uses, ctx.known_types)
+                let tid = synth_ensure_named(mut ctx, rfull, iid)
+                if tid is Option.Some(t) { let _ = exported_res_tids.insert(t) }
+                (tid, rfull)
+            }
+            Option.None => (Option<u32>.None, "")
+        }
+        let ops = synth_service_ops(mut ctx, svc, iid, res_tid)
+        export_bindings.push(SynthExportBinding {
+            ns: lay.ns.clone(),
+            layer_name: lay.name.clone(),
+            layer_full: lay.full.clone(),
+            svc_full: svc.full.clone(),
+            iface_id: iid,
+            iface_full: iface_str,
+            resource_tid: res_tid,
+            resource_blood: res_blood,
+            ops,
+            host_layers: lay.host_layers.clone(),
+        })
+    }
+
+    // Also include any `@component_export` service that has no layer yet (e.g. for `--emit-wit` or unit tests).
+    for svc in services {
+        if !svc.is_export || svc.iface == "" { continue }
+        let already = for eb in export_bindings { if eb.svc_full == svc.full { break true } } else { false }
+        if already { continue }
+        let iid = synth_ensure_iface(mut ctx, svc.iface)
+        if seen_exp_ifaces.insert(iid) { world_export_ifaces.push(iid) }
+        let res_tid = match svc.resource_raw {
+            Option.Some(rr) => {
+                let rfull = synth_resolve_name(rr, svc.ns, svc.uses, ctx.known_types)
+                let tid = synth_ensure_named(mut ctx, rfull, iid)
+                if tid is Option.Some(t) { let _ = exported_res_tids.insert(t) }
+                tid
+            }
+            Option.None => Option<u32>.None
+        }
+        let _ = synth_service_ops(mut ctx, svc, iid, res_tid)
+    }
+
+    // 3. Collect all `@component_resource` structs in deterministic declaration order!
+    for sfull in struct_order {
+        let Option.Some(st) = ctx.structs.get_cloned_str(sfull) else { continue }
+        let Option.Some(riface) = st.resource_iface else { continue }
+        let iid = synth_ensure_iface(mut ctx, riface)
+        let Option.Some(rtid) = synth_ensure_named(mut ctx, st.full, iid) else { continue }
+        if !seen_res_tids.insert(rtid) { continue }
+        let wname = if st.resource_wit_name != "" { st.resource_wit_name.clone() } else if st.wit_name != "" { st.wit_name.clone() } else { synth_default_wit_name(st.name) }
+        let hfield = if st.fields.len() > 0u64 { st.fields[0].0.clone() } else { "handle" }
+        let is_exp = exported_res_tids.contains(rtid) || seen_exp_ifaces.contains(iid)
+        resources.push(SynthResourceBinding {
+            ns: st.ns.clone(),
+            blood_name: st.name.clone(),
+            blood_full: st.full.clone(),
+            wit_name: wname,
+            iface_id: iid,
+            iface_full: riface.clone(),
+            res_tid: rtid,
+            is_linear: st.is_linear,
+            is_exported: is_exp,
+            handle_field: hfield,
+            has_user_close: user_close_fns.contains(st.full),
+        })
+    }
+
+    if world_import_ifaces.len() == 0u64 && world_export_ifaces.len() == 0u64 && resources.len() == 0u64 {
+        return Option.None
+    }
+
+    // 4. Construct canonical `ResolvedWorld`.
+    let world_kebab = synth_default_wit_name(pkg_name)
+    let w_pkg = WitPkgName {
+        ns: "local",
+        name: if world_kebab != "" { world_kebab.clone() } else { "component" },
+        version: if pkg_version != "" { Option.Some(pkg_version.clone()) } else { Option.None },
+    }
+    let w_imports: Vec<(str, ResolvedWorldEntry)> = []
+    for iid in world_import_ifaces {
+        let full = ctx.res.interfaces[iid.to_u64()].full_name()
+        w_imports.push((full, ResolvedWorldEntry.Interface { id: iid }))
+    }
+    let w_exports: Vec<(str, ResolvedWorldEntry)> = []
+    for iid in world_export_ifaces {
+        let full = ctx.res.interfaces[iid.to_u64()].full_name()
+        w_exports.push((full, ResolvedWorldEntry.Interface { id: iid }))
+    }
+    let wid = ctx.res.worlds.len().to_u32()
+    ctx.res.worlds.push(ResolvedWorld {
+        pkg: Option.Some(w_pkg),
+        name: if world_kebab != "" { world_kebab } else { "component" },
+        imports: w_imports,
+        exports: w_exports,
+    })
+
+    Option.Some(SynthesizedComponent {
+        resolve: ctx.res,
+        world_id: wid,
+        pkg_name: pkg_name.clone(),
+        blood_type_names: ctx.blood_type_names,
+        blood_member_names: ctx.blood_member_names,
+        blood_variant_fields: ctx.blood_variant_fields,
+        flags_info: ctx.flags_info,
+        imports: import_bindings,
+        exports: export_bindings,
+        resources,
+        wit_first_live_layers,
+    })
+}
+
+priv fn synth_service_ops(
+    mut ctx: SynthCtx,
+    svc: RawServiceInfo,
+    iid: u32,
+    res_tid: Option<u32>,
+) -> Vec<SynthOpBinding> {
+    let out: Vec<SynthOpBinding> = []
+    for mid in svc.member_ids {
+        if mid.index() >= svc.tree.members.len() { continue }
+        let m = svc.tree.members[mid.index()]
+        let (params, ret_opt, fails_row) = match m.kind {
+            blood.SurfaceItemKind.Sig { params, ret, fails_row, .. }
+            | blood.SurfaceItemKind.Fn { params, ret, fails_row, .. } => (params.clone(), ret, fails_row.clone())
+            _ => continue
+        }
+        let (wname_ov, is_ctor, is_async, _) = synth_read_wit_meta(svc.tree, m.attrs)
+        let wit_fn_name = if wname_ov != "" { wname_ov } else { synth_default_wit_name(m.name) }
+
+        // Classify resource function kind: Constructor, Method (first param borrowed R), or Static.
+        let fkind: WitFuncKind = match res_tid {
+            Option.None => WitFuncKind.Freestanding
+            Option.Some(rtid) => {
+                if is_ctor {
+                    WitFuncKind.Constructor
+                } else if params.len() > 0u64 && !(params[0].binder is blood.Binder.Move) {
+                    let p0_ty = synth_type(mut ctx, svc.tree, params[0].ty, svc.ns, svc.uses, iid, false, true)
+                    let is_self_borrow = match p0_ty {
+                        Option.Some(ResolvedType.Id { id: pid }) if pid.to_u64() < ctx.res.types.len() => {
+                            ctx.res.types[pid.to_u64()].kind is ResolvedTypeDefKind.Borrow { resource } && resource == rtid
+                        }
+                        _ => false
+                    }
+                    if is_self_borrow { WitFuncKind.Method } else { WitFuncKind.Static }
+                } else {
+                    WitFuncKind.Static
+                }
+            }
+        }
+
+        let self_mut = fkind is WitFuncKind.Method && params.len() > 0u64 && (params[0].binder is blood.Binder.Mut)
+        let wit_params: Vec<ResolvedField> = []
+        let blood_params: Vec<(str, bool, bool, str)> = []
+        for pi in 0..params.len() {
+            let p = params[pi]
+            let is_mv = p.binder is blood.Binder.Move
+            let is_mt = p.binder is blood.Binder.Mut
+            let bty = synth_render_blood_ty(svc.tree, p.ty, svc.ns, svc.uses, ctx.known_types)
+            blood_params.push((p.name.clone(), is_mv, is_mt, bty))
+            let pt = synth_type(mut ctx, svc.tree, p.ty, svc.ns, svc.uses, iid, is_mv, true) ?? ResolvedType.U32
+            let wpname = if pi == 0u64 && fkind is WitFuncKind.Method { "self" } else { synth_default_wit_name(p.name) }
+            wit_params.push(ResolvedField { name: wpname, ty: pt })
+        }
+
+        // Return type + `fails { E }` -> `result<T, E>` mapping!
+        let (raw_ret_ty, blood_ret) = match ret_opt {
+            Option.Some(rtid_s) => (
+                synth_type(mut ctx, svc.tree, rtid_s, svc.ns, svc.uses, iid, true, false),
+                synth_render_blood_ty(svc.tree, rtid_s, svc.ns, svc.uses, ctx.known_types),
+            )
+            Option.None => (Option<ResolvedType>.None, "")
+        }
+        let fail_err_tys: Vec<blood.SurfaceTyId> = match fails_row {
+            blood.FailsRow.Declared { errors } | blood.FailsRow.Forwarded { errors } => errors.clone()
+            blood.FailsRow.None => []
+        }
+        let (wit_result, uses_fails, ok_bty, err_bty) = if fail_err_tys.len() == 1u64 {
+            let err_rt = synth_type(mut ctx, svc.tree, fail_err_tys[0], svc.ns, svc.uses, iid, true, false)
+            let err_bs = synth_render_blood_ty(svc.tree, fail_err_tys[0], svc.ns, svc.uses, ctx.known_types)
+            let res_ty = synth_alloc_anon(mut ctx, ResolvedTypeDefKind.Result { ok: raw_ret_ty, err: err_rt })
+            let ok_bs = if blood_ret == "" || blood_ret == "()" { "()" } else { blood_ret.clone() }
+            (Option.Some(res_ty), true, ok_bs, err_bs)
+        } else {
+            (raw_ret_ty, false, "", "")
+        }
+
+        let rfunc_name: str = if fkind is WitFuncKind.Constructor {
+            match res_tid {
+                Option.Some(rtid) if rtid.to_u64() < ctx.res.types.len() => (ctx.res.types[rtid.to_u64()].name ?? wit_fn_name).clone()
+                _ => wit_fn_name.clone()
+            }
+        } else {
+            wit_fn_name.clone()
+        }
+
+        let func_idx = ctx.res.interfaces[iid.to_u64()].funcs.len().to_u32()
+        ctx.res.interfaces[iid.to_u64()].funcs.push(ResolvedFunc {
+            name: rfunc_name,
+            kind: fkind,
+            is_async,
+            resource: res_tid,
+            params: wit_params,
+            result: wit_result,
+        })
+        out.push(SynthOpBinding {
+            blood_name: m.name.clone(),
+            func_idx,
+            uses_fails,
+            ok_blood_ty: ok_bty,
+            err_blood_ty: err_bty,
+            self_mut,
+            blood_params,
+            blood_ret,
+        })
+    }
+    out
+}

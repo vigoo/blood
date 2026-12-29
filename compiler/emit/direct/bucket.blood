@@ -71,7 +71,7 @@ priv struct DirectLeafPool {
 /// Append `leaf` to `pool`, judged once against `env`.
 priv fn emit_direct_leaf_pool_push(mut pool: DirectLeafPool, move leaf: WorkerDecodedLeaf, env: blood.link.DirectEmitEnv) {
     let WorkerDecodedLeaf { cand, calls, source } = move leaf
-    pool.fit.push(blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
+    pool.fit.push(!env.may_suspend_ids.contains(cand.id) && blood.link.direct_leaf_eligible(cand.function, cand.types) && blood.link.direct_leaf_matches_env(cand, env))
     pool.cands.push(cand)
     pool.calls.push(calls)
     pool.sources.push(source)
@@ -130,6 +130,7 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
         callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name,
         rt_index, rt_type_deps, label_by_id, blame_by_id, nominal_label_by_id,
         nominal_hash_by_id, switch_arm_inline_ids,
+        may_suspend_ids: table.may_suspend_ids,
     }
     let opts = blood.link.UnitDirectOptions {
         target: target_str.clone(), located: false, unchecked_bounds,

@@ -407,6 +407,14 @@ pub struct PkgFound { dir: str, manifest: PackageManifest }
 /// member packages name, in load order, the packages as `Dir`'s `PKG1` stamps them, and every
 /// `.blood` entry a member holds whose name is not UTF-8 (`unnameable`, each a checkout-relative
 /// path with its raw bytes escaped `\xNN`), which no `str` path can stage: the load reports it.
+/// Resolved package-declared WIT entry (`package.blood` `wit: [...]`).
+pub struct PkgWitEntry {
+    pub pkg_dir: str
+    pub pkg_name: str
+    pub phys_path: str
+    pub spec: WitSpec
+}
+
 pub struct PkgProgram {
     root: Option<PackageManifest>
     files: Vec<ManifestFile>
@@ -430,6 +438,21 @@ pub struct PkgProgram {
     pub nested_manifests: Vec<str> = []
     /// Validated per-user package cache root used for external dependencies, when resolved.
     pub package_cache: Option<str> = .None
+    /// Compile-time generated virtual `.blood` sources (e.g. from `package.blood` `wit: [...]`),
+    /// keyed by checkout-relative logical path (`<pkg_dir>/.wit-gen/...`).
+    pub virtual_files: Map<str, str> = Map.new()
+    /// All package-declared `wit: [...]` entries resolved during discovery.
+    pub wit_entries: Vec<PkgWitEntry> = []
+    /// Synthesized component WIT worlds from Code-First `@component_*` annotations.
+    pub component_wits: Vec<PkgComponentWit> = []
+}
+
+/// One Code-First (or hybrid) synthesized component WIT world collected during package discovery.
+pub struct PkgComponentWit {
+    pub pkg_dir: str
+    pub pkg_name: str
+    pub wit_text: str
+    pub world_name: str
 }
 
 /// Whether `disk` holds `path`: `lstat` for a system checkout, so a link or a FIFO standing at a

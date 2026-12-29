@@ -20,6 +20,20 @@ pub struct BindgenOptions {
     pub priv_raw: bool = true,
     /// Emit `@wasm_export` + `cabi_post_*` adapters for world exports.
     pub emit_exports: bool = true,
+    /// When true, exported interfaces emit `@component_export("...") pub service <Name>` traits
+    /// for `@component_export layer` implementation instead of free-function adapters.
+    pub export_layer_services: bool = false,
+}
+
+/// How a WIT resource type lowers/lifts its u32 handle in Canonical ABI glue.
+@derive(std.Eq)
+priv enum ResBridgeMode {
+    /// Generated WIT-First `linear struct` with `.raw_handle` / `.into_raw_handle` / `.from_raw_handle`.
+    WitFirst,
+    /// Code-First imported `linear struct` with a direct u32 handle field (`handle_field`).
+    CodeFirstImport { handle_field: str, into_raw_fn: str },
+    /// Code-First / WIT-First guest-exported stateful `struct` backed by a `ResourceTable` + `[export]` canon builtins.
+    ExportedGuest { table_fn: str, raw_svc: str, res_ident: str, take_own_fn: str },
 }
 
 /// Internal generator state (name disambiguation & fresh temp counter).
@@ -32,8 +46,24 @@ priv struct GenCtx {
     pub iface_svc_names: Map<u32, str>,
     /// Maps `InterfaceId` -> disambiguated snake_case function prefix.
     pub iface_fn_prefixes: Map<u32, str>,
+    /// Optional exact Blood field/variant names per `TypeId` (used for Code-First `@wit(name: ...)`).
+    pub member_names: Map<u32, Vec<str>> = Map.new(),
+    /// Optional exact Blood variant payload field name per `(TypeId, case_idx)` (`"0"` = tuple variant).
+    pub variant_fields: Map<u32, Vec<str>> = Map.new(),
+    /// Optional exact Blood field name for `@wit(flags)` structs (defaults to `"bits"`).
+    pub flags_fields: Map<u32, str> = Map.new(),
+    /// Optional resource handle lowering/lifting mode per resource `TypeId`.
+    pub res_modes: Map<u32, ResBridgeMode> = Map.new(),
     /// Monotonic counter for fresh local variable names in generated Canonical ABI glue.
     pub next_tmp: u32 = 0u32,
+    /// When true, named `Record`/`Variant` mem-load/store/free ops emit once-per-type `priv fn __cabi_*`
+    /// helpers instead of inlining recursively (prevents exponential blowup on large worlds like Golem).
+    pub use_type_helpers: bool = false,
+    pub helper_loaded: Set<u32> = Set.new(),
+    pub helper_stored_keep: Set<u32> = Set.new(),
+    pub helper_stored_tmp: Set<u32> = Set.new(),
+    pub helper_freed: Set<u32> = Set.new(),
+    pub helper_code: str = "",
 }
 
 priv fn gen_fresh(mut ctx: GenCtx, prefix: str) -> str {
@@ -140,7 +170,10 @@ priv fn wit_is_linear(res: WitResolve, ty: ResolvedType) -> bool {
         ResolvedType.Id { id } => {
             let td = res.types[id.to_u64()]
             match td.kind {
-                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } => true
+                ResolvedTypeDefKind.Resource
+                | ResolvedTypeDefKind.Own { .. }
+                | ResolvedTypeDefKind.Future { .. }
+                | ResolvedTypeDefKind.Stream { .. } => true
                 ResolvedTypeDefKind.Borrow { .. } => false
                 ResolvedTypeDefKind.Record { fields } => {
                     for f in fields { if wit_is_linear(res, f.ty) { return true } }
@@ -212,8 +245,13 @@ priv fn build_type_name_map(res: WitResolve, iface_ids: [u32]) -> Map<u32, str> 
     names
 }
 
-/// Build disambiguated `(svc_names, fn_prefixes)` maps for `iface_ids`.
-priv fn build_iface_name_maps(res: WitResolve, iface_ids: [u32]) -> (Map<u32, str>, Map<u32, str>) {
+/// Build disambiguated `(svc_names, fn_prefixes)` maps for `iface_ids`, avoiding collisions
+/// both between interfaces and with any type name in `type_names`.
+priv fn build_iface_name_maps(res: WitResolve, iface_ids: [u32], type_names: Map<u32, str>) -> (Map<u32, str>, Map<u32, str>) {
+    let taken_types = Set.new<str>()
+    for (_, tname) in type_names.entries() {
+        taken_types.insert(tname.clone())
+    }
     let counts: Map<str, u32> = Map.new()
     for iid in iface_ids {
         let iface = res.interfaces[iid.to_u64()]
@@ -223,23 +261,32 @@ priv fn build_iface_name_maps(res: WitResolve, iface_ids: [u32]) -> (Map<u32, st
     }
     let svcs: Map<u32, str> = Map.new()
     let pfxs: Map<u32, str> = Map.new()
+    let used_svcs = Set.new<str>()
     for iid in iface_ids {
         let iface = res.interfaces[iid.to_u64()]
         let p = wit_to_pascal(iface.name)
         let c = counts.get_cloned(p) ?? 0u32
-        if c > 1u32 {
+        let cand_svc: str = if c > 1u32 || taken_types.contains(p) {
             let pkg_part = match iface.pkg {
                 Option.Some(pk) => "${wit_to_pascal(pk.name)}"
                 Option.None => ""
             }
+            "${pkg_part}${p}"
+        } else {
+            p.clone()
+        }
+        if taken_types.contains(cand_svc) || used_svcs.contains(cand_svc) {
+            cand_svc = "${cand_svc}Service"
+        }
+        used_svcs.insert(cand_svc.clone())
+        svcs.insert(iid, cand_svc)
+        if c > 1u32 {
             let pkg_snake = match iface.pkg {
                 Option.Some(pk) => "${wit_to_snake_raw(pk.name)}_"
                 Option.None => ""
             }
-            svcs.insert(iid, "${pkg_part}${p}")
             pfxs.insert(iid, "${pkg_snake}${wit_to_snake_raw(iface.name)}")
         } else {
-            svcs.insert(iid, p)
             pfxs.insert(iid, wit_to_snake_raw(iface.name))
         }
     }
@@ -297,7 +344,18 @@ priv fn ctx_blood_type(ctx: GenCtx, ty: ResolvedType) -> str {
                         }
                     }
                 }
-                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => "u32"
+                ResolvedTypeDefKind.Stream { elem } => match elem {
+                    Option.Some(et) => if res.dealias(et) is ResolvedType.U8 {
+                        "std.wasm.p3.ByteStreamReader"
+                    } else {
+                        "std.wasm.p3.StreamReader<${ctx_blood_type(ctx, et)}>"
+                    }
+                    Option.None => "std.wasm.p3.StreamReader<()>"
+                }
+                ResolvedTypeDefKind.Future { elem } => match elem {
+                    Option.Some(et) => "std.wasm.p3.FutureReader<${ctx_blood_type(ctx, et)}>"
+                    Option.None => "std.wasm.p3.FutureReader<()>"
+                }
                 ResolvedTypeDefKind.Alias { target } => ctx_blood_type(ctx, target)
                 _ => "u32"
             }
@@ -395,8 +453,14 @@ priv fn emit_interface_types(ctx: GenCtx, iface_id: u32, is_import: bool, raw_sv
                 out.push("    handle\n")
                 out.push("}\n")
                 if is_import {
+                    let has_close_method = for f in res.interfaces[iface_id.to_u64()].funcs {
+                        if f.resource == Option.Some(i.to_u32()) && wit_to_snake(f.name) == "close" {
+                            break true
+                        }
+                    } else { false }
+                    let close_name = if has_close_method { "close_handle" } else { "close" }
                     let drop_fn = "drop_${wit_to_snake_raw(raw_name)}"
-                    out.push("pub fn ${bname}.close(move r: ${bname}) {\n")
+                    out.push("pub fn ${bname}.${close_name}(move r: ${bname}) {\n")
                     out.push("    let ${bname} { handle } = move r\n")
                     out.push("    if std.os.wasm_env() is ${env_variant} {\n")
                     out.push("        provide { ${raw_svc} } { ${raw_svc}.${drop_fn}(handle) }\n")
@@ -425,13 +489,15 @@ pub fn generate_interface_bindings_with(res: WitResolve, iface_id: u32, opts: Bi
     let seen_ifaces: Set<u32> = Set.new()
     let seen_types: Set<u32> = Set.new()
     collect_iface_deps_ordered(res, iface_id, mut seen_ifaces, mut seen_types, mut all_ifaces)
-    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..])
+    let type_names = build_type_name_map(res, all_ifaces[..])
+    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..], type_names)
     let ctx = GenCtx {
         res: res.clone(),
         opts: opts.clone(),
-        type_names: build_type_name_map(res, all_ifaces[..]),
+        type_names,
         iface_svc_names: svc_names,
         iface_fn_prefixes: fn_prefixes,
+        use_type_helpers: true,
     }
     let iface = res.interfaces[iface_id.to_u64()]
     let full = iface.full_name()
@@ -446,6 +512,10 @@ pub fn generate_interface_bindings_with(res: WitResolve, iface_id: u32, opts: Bi
         }
     }
     emit_imported_interface(mut ctx, iface_id, full, raw_svc, mut out)
+    if ctx.helper_code != "" {
+        out.push(ctx.helper_code)
+    }
+
     out
 }
 
@@ -573,13 +643,15 @@ priv fn generate_world_bindings(res: WitResolve, world_id: u32, blood_ns: str) -
 pub fn generate_world_bindings_with(res: WitResolve, world_id: u32, opts: BindgenOptions) -> str {
     let world = res.worlds[world_id.to_u64()]
     let all_ifaces = collect_world_interfaces(res, world)
-    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..])
+    let type_names = build_type_name_map(res, all_ifaces[..])
+    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..], type_names)
     let ctx = GenCtx {
         res: res.clone(),
         opts: opts.clone(),
-        type_names: build_type_name_map(res, all_ifaces[..]),
+        type_names,
         iface_svc_names: svc_names,
         iface_fn_prefixes: fn_prefixes,
+        use_type_helpers: true,
     }
     let wname = world.full_name()
     let out: str = "/// Generated WIT world bindings for `${wname}`.\nnamespace ${opts.namespace_name};\n\n"
@@ -631,7 +703,11 @@ pub fn generate_world_bindings_with(res: WitResolve, world_id: u32, opts: Bindge
         for (ekey, entry) in world.exports {
             match entry {
                 ResolvedWorldEntry.Interface { id: iid } => {
-                    emit_exported_interface(mut ctx, iid, ekey, mut out)
+                    if opts.export_layer_services {
+                        emit_exported_service_trait(ctx, iid, ekey, mut out)
+                    } else {
+                        emit_exported_interface(mut ctx, iid, ekey, mut out)
+                    }
                 }
                 ResolvedWorldEntry.Func { func } => {
                     emit_exported_func(mut ctx, func, "", "", mut out)
@@ -639,6 +715,10 @@ pub fn generate_world_bindings_with(res: WitResolve, world_id: u32, opts: Bindge
                 ResolvedWorldEntry.Type { .. } => ()
             }
         }
+    }
+
+    if ctx.helper_code != "" {
+        out.push(ctx.helper_code)
     }
 
     out

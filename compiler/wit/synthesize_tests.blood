@@ -1,0 +1,148 @@
+/// Phase 4.3 tests: Code-First Blood-to-WIT synthesizer (`synthesize.blood`), canonical WIT
+/// pretty-printer (`print.blood`), round-trip `resolve_wit(print_wit(synth))`, and automatic
+/// Canonical ABI bridge codegen (`component_bridge.blood`).
+namespace blood.wit;
+
+test "Code-First synthesize + print_wit round-trip: records, variants, enums, flags, tuples, fails, renames, multi-resource" {
+    let src = """
+namespace demo;
+
+@wit(name: "user-record")
+pub struct User {
+    pub id: u64
+    @wit(name: "display-name")
+    pub name: str
+    pub tags: Vec<str>
+    pub active: bool
+}
+
+@wit(flags)
+pub struct Perms {
+    pub mask: u32
+}
+
+pub enum Role {
+    Guest
+    Member
+    @wit(name: "super-admin")
+    Admin
+}
+
+pub enum ApiErr {
+    NotFound
+    Denied { reason: str }
+    Code(u32)
+}
+
+@component_resource("demo:app/store@0.1.0")
+pub linear struct Bucket {
+    priv handle: u32
+}
+
+@component_resource("demo:app/store@0.1.0", name: "cursor-handle")
+pub linear struct Cursor {
+    priv handle: u32
+}
+
+@component_import("demo:app/store@0.1.0", resource: Bucket)
+pub service BucketOps {
+    @wit(constructor)
+    fn open_new(name: str) -> Bucket
+    fn get(b: Bucket, key: str) -> Option<Vec<u8>>
+    @wit(name: "put-entry")
+    fn put(b: Bucket, key: str, val: Vec<u8>) fails { ApiErr }
+}
+
+@component_import("demo:app/store@0.1.0", resource: Cursor)
+pub service CursorOps {
+    fn next(c: Cursor) -> Option<str>
+}
+
+@component_import("demo:app/store@0.1.0")
+pub service Store {
+    fn lookup(id: u64, perms: Perms) -> Result<User, ApiErr>
+    fn fetch(id: u64) -> User fails { ApiErr }
+    fn pair(a: i32, b: f64) -> (str, bool)
+}
+
+@component_export("demo:app/api@0.1.0")
+pub service Api {
+    @wit(name: "greet-user")
+    fn greet(u: User, r: Role) -> str fails { ApiErr }
+    @wit(async)
+    fn async_ping(msg: str) -> str
+    fn reset() fails { ApiErr }
+}
+
+@component_export
+pub layer MyApi: Api {
+    fn greet(u: User, r: Role) -> str fails { ApiErr } {
+        let _ = r
+        u.name
+    }
+    fn async_ping(msg: str) -> str { msg }
+    fn reset() fails { ApiErr } {}
+}
+"""
+    let Option.Some(synth) = synthesize_component_from_sources("demo_app", "0.1.0", [("app/main.blood", src)]) else {
+        assert false
+        return ()
+    }
+
+    // 1. Multi-resource + freestanding import services targeting `"demo:app/store@0.1.0"` merged into ONE interface!
+    let store_count: u64 = 0u64
+    let api_count: u64 = 0u64
+    for iface in synth.resolve.interfaces {
+        if iface.full_name() == "demo:app/store@0.1.0" { store_count += 1u64 }
+        if iface.full_name() == "demo:app/api@0.1.0" { api_count += 1u64 }
+    }
+    assert store_count == 1u64
+    assert api_count == 1u64
+
+    // 2. Pretty-print WIT and verify key constructs + full round-trip through `resolve_wit`!
+    let printed = print_wit(synth.resolve, Option.Some(synth.world_id))
+    assert printed.contains("record user-record")
+    assert printed.contains("display-name: string")
+    assert printed.contains("super-admin")
+    assert printed.contains("resource bucket")
+    assert printed.contains("resource cursor-handle")
+    assert printed.contains("put-entry: func")
+    assert printed.contains("greet-user: func")
+    assert printed.contains("async-ping: async func")
+    assert printed.contains("result<_, api-err>")
+    assert printed.contains("import demo:app/store@0.1.0;")
+    assert printed.contains("export demo:app/api@0.1.0;")
+
+    let reparsed = resolve_wit(printed)?
+    assert reparsed.worlds.len() == 1u64
+    assert reparsed.worlds[0].imports.len() == 1u64
+    assert reparsed.worlds[0].exports.len() == 1u64
+    let Option.Some(store_iid) = reparsed.find_interface(WitPath { pkg: Option.Some(WitPkgName { ns: "demo", name: "app", version: Option.Some("0.1.0") }), name: "store" }, Option.None) else {
+        assert false
+        return ()
+    }
+    let store_iface = reparsed.interfaces[store_iid.to_u64()]
+    assert store_iface.types.contains("bucket")
+    assert store_iface.types.contains("cursor-handle")
+    assert store_iface.funcs.len() == 7u64 // 3 bucket + 1 cursor + 3 freestanding
+
+    // 3. Verify automatic Canonical ABI bridge codegen parses cleanly and handles `fails`, renames, and `.Live`!
+    let bridges = generate_component_bridges(synth, "wasip2")
+    assert bridges.len() == 1u64
+    let (bns, bsrc) = bridges[0]
+    assert bns == "demo"
+    assert bsrc.contains("pub layer Store.Live: Store")
+    assert bsrc.contains("pub layer BucketOps.Live: BucketOps")
+    assert bsrc.contains("pub fn Bucket.close(move r: Bucket)")
+    assert bsrc.contains("pub fn Cursor.close(move r: Cursor)")
+    assert bsrc.contains("@wasm_export(\"demo:app/api@0.1.0#greet-user\")")
+    assert bsrc.contains("@wasm_export(\"cabi_post_demo:app/api@0.1.0#greet-user\")")
+    assert bsrc.contains("provide { demo.MyApi, demo.BucketOps.Live, demo.CursorOps.Live, demo.Store.Live }")
+    assert bsrc.contains("name: ") && !bsrc.contains("display_name") // uses exact Blood field name `name` despite `@wit(name: "display-name")`!
+    assert bsrc.contains(".mask") // uses exact Blood flags field `mask`!
+    assert bsrc.contains("Denied { reason:") // uses exact Blood named variant field!
+    assert bsrc.contains("Code(") // uses exact Blood tuple variant syntax!
+    // Must parse cleanly as valid Blood!
+    let parsed_bridge = blood.parse(bsrc)?
+    assert parsed_bridge.items.len() > 0u64
+}

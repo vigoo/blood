@@ -158,7 +158,7 @@ priv fn provide_authority(env: Env, s: State, r: Request, at: blood.Site) -> Pro
     // root's explicit `provide { std.Unsafe }` opens it (`provide_unsafe_root`), never a root's caps.
     let grant = provide_unsafe_ceiling(env)
     let is_export = env.own.node is blood.SigNode.Fn { export_name: Option.Some { .. }, .. }
-    let export_denied = is_export && (!(env.subject_kind is SubjectKind.TopFn) || !provide_export_allowed(env))
+    let export_denied = is_export && (!(env.subject_kind is SubjectKind.TopFn) || (!provide_export_allowed(env) && !provide_is_wasm_export(env)))
     // A scoped or worker body is a plain closure for authority: it inherits no entry or `needs` grant.
     let no_authority = r.in_plain_fn || body_no_authority(s)
     let ceiling: u32 = std.u32.MAX

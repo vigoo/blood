@@ -224,8 +224,8 @@ test "WIT bindgen generates valid Blood bindings with @wasm_import and linear re
     assert code.contains("pub fn Counter.new(init: u32) -> Counter")
     assert code.contains("pub fn Counter.inc(self_res: Counter, by: u32) -> u32")
     assert code.contains("pub fn Counter.close(move r: Counter)")
-    assert code.contains("pub service Ops")
-    assert code.contains("pub layer OpsLive: Ops")
+    assert code.contains("pub service Ops default Ops.Live")
+    assert code.contains("pub layer Ops.Live: Ops")
     assert code.contains("pub fn ops_add(a: i32, b: i32) -> i32")
 }
 

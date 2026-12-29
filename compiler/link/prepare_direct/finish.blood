@@ -341,6 +341,7 @@ priv fn db_finish_callees(b: DirectState, env: DirectEmitEnv, self_id: UnitId, m
             fork_role,
             memory: ca.memory, willreturn: ca.willreturn,
             switch_arm_inline: env.switch_arm_inline_ids.contains(ch),
+            may_suspend: env.may_suspend_ids.contains(ch),
         })
     }
     callees

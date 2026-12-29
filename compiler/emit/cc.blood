@@ -704,6 +704,9 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         header: plan.header.clone(),
         wit_path: plan.wit_path.clone(),
         wit_world: plan.wit_world.clone(),
+        wit_invert: plan.wit_invert,
+        wit_text: plan.wit_text.clone(),
+        emit_wit: plan.emit_wit.clone(),
     }
 }
 

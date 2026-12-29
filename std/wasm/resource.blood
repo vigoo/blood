@@ -1,0 +1,201 @@
+/// Safe, zero-`std.Unsafe` guest resource handle table for WebAssembly Component Model exports.
+///
+/// Stores live guest `T` instances in a reusable 1-based `u32` slab indexed by Component Model
+/// resource `rep` handles:
+/// - `[constructor]` / returning `own<R>` calls [[ResourceTable.insert]] -> `rep` -> `[resource-new](rep)`.
+/// - `[method]` calls [[ResourceTable.get_cloned]] / [[ResourceTable.set]] / [[ResourceTable.with_mut]].
+/// - `[dtor]` calls [[ResourceTable.remove]] so `T` and all its owned fields (`str`, `Vec`, nested handles)
+///   are dropped cleanly with zero leaks.
+namespace std.wasm;
+
+priv struct ResourceSlab<T: std.Storable> {
+    priv slots: Vec<Option<T>> = [],
+    priv free: Vec<u32> = [],
+    priv live: u64 = 0u64,
+}
+
+/// Handle to a typed per-instance Component Model guest resource slab.
+@derive(Copy)
+pub struct ResourceTable<T: std.Storable> {
+    priv table_id: u32,
+}
+
+/// Obtain the guest resource table bound to `table_id` for type `T`.
+pub fn ResourceTable.global<T: std.Storable>(table_id: u32) -> ResourceTable<T> {
+    ResourceTable<T> { table_id }
+}
+
+priv fn resource_table_take_slab<T: std.Storable>(table_id: u32) -> (u64, ResourceSlab<T>) {
+    let addr = std.rt.wasm_resource_slot_get(table_id)
+    if addr == 0u64 {
+        let sz = std.mem.size_of<ResourceSlab<T>>()
+        let new_addr = std.rt.rt_alloc(if sz == 0u64 { 8u64 } else { sz })
+        std.rt.wasm_resource_slot_set(table_id, new_addr)
+        return (new_addr, ResourceSlab<T> {})
+    }
+    let slab: ResourceSlab<T> = std.rt.cell_load_at<ResourceSlab<T>>(addr)
+    (addr, slab)
+}
+
+priv fn resource_table_put_slab<T: std.Storable>(addr: u64, move slab: ResourceSlab<T>) {
+    std.rt.cell_store_at<ResourceSlab<T>>(addr, move slab)
+}
+
+/// Insert `val` into `tbl` and return its 1-based `u32` Component Model resource `rep` index.
+pub fn ResourceTable.insert<T: std.Storable>(tbl: ResourceTable<T>, move val: T) -> u32 {
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let rep: u32 = if slab.free.len() > 0u64 {
+        let reused = (try slab.free.pop()).ok() ?? 1u32
+        let idx = (reused - 1u32).to_u64()
+        slab.slots[idx] = Option.Some(move val)
+        reused
+    } else {
+        let idx = slab.slots.len()
+        slab.slots.push(Option.Some(move val))
+        (idx + 1u64).to_u32()
+    }
+    slab.live = slab.live + 1u64
+    resource_table_put_slab<T>(addr, move slab)
+    rep
+}
+
+/// Clone the live `T` stored at `rep`, returning `Option.None` if `rep` is invalid or dropped.
+pub fn ResourceTable.get_opt<T: std.Storable + std.Clone>(tbl: ResourceTable<T>, rep: u32) -> Option<T> {
+    if rep == 0u32 { return Option.None }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    let out: Option<T> = if idx < slab.slots.len() {
+        match slab.slots[idx] {
+            Option.Some(v) => Option.Some(v.clone())
+            Option.None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    resource_table_put_slab<T>(addr, move slab)
+    out
+}
+
+priv fn resource_unreachable<T: ?Discard>() -> T {
+    assert false
+    resource_unreachable<T>()
+}
+
+/// Clone the live `T` stored at `rep` (traps only if the Component Model host passes an invalid rep).
+pub fn ResourceTable.get_cloned<T: std.Storable + std.Clone>(tbl: ResourceTable<T>, rep: u32) -> T {
+    match tbl.get_opt(rep) {
+        Option.Some(v) => v
+        Option.None => resource_unreachable<T>()
+    }
+}
+
+/// Replace the value stored at `rep` with `val`, dropping the previous value cleanly.
+pub fn ResourceTable.set<T: std.Storable>(tbl: ResourceTable<T>, rep: u32, move val: T) {
+    if rep == 0u32 { return () }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    if idx < slab.slots.len() {
+        let was_empty = slab.slots[idx] is Option.None
+        slab.slots[idx] = Option.Some(move val)
+        if was_empty { slab.live = slab.live + 1u64 }
+    }
+    resource_table_put_slab<T>(addr, move slab)
+}
+
+/// Temporarily move out the live `T` at `rep` without releasing the slot index.
+/// Pair with [[ResourceTable.restore_slot]] after invoking a resource method; works for any
+/// `T: std.Storable` (no `Clone` required) with zero copies.
+pub fn ResourceTable.take_slot<T: std.Storable>(tbl: ResourceTable<T>, rep: u32) -> T {
+    if rep == 0u32 { return resource_unreachable<T>() }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    if idx >= slab.slots.len() || slab.slots[idx] is Option.None {
+        resource_table_put_slab<T>(addr, move slab)
+        return resource_unreachable<T>()
+    }
+    let taken = std.mem.replace(mut slab.slots[idx], Option<T>.None)
+    resource_table_put_slab<T>(addr, move slab)
+    match move taken {
+        Option.Some(v) => v
+        Option.None => resource_unreachable<T>()
+    }
+}
+
+/// Put `val` back into the slot previously taken with [[ResourceTable.take_slot]].
+pub fn ResourceTable.restore_slot<T: std.Storable>(tbl: ResourceTable<T>, rep: u32, move val: T) {
+    if rep == 0u32 { return () }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    if idx < slab.slots.len() {
+        slab.slots[idx] = Option.Some(move val)
+    }
+    resource_table_put_slab<T>(addr, move slab)
+}
+
+/// Remove and return the live `T` at `rep`, trapping if `rep` is invalid or already dropped.
+/// Used when lifting an `own<R>` parameter of an exported guest resource.
+pub fn ResourceTable.take_remove<T: std.Storable>(tbl: ResourceTable<T>, rep: u32) -> T {
+    match tbl.remove(rep) {
+        Option.Some(v) => v
+        Option.None => resource_unreachable<T>()
+    }
+}
+
+/// Mutate the live `T` at `rep` in place (works even for non-`Clone` types), returning `Option.None`
+/// if `rep` is invalid or already removed.
+pub fn ResourceTable.with_mut<T: std.Storable, R>(tbl: ResourceTable<T>, rep: u32, f: |mut T| -> R) -> Option<R> {
+    if rep == 0u32 { return Option.None }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    if idx >= slab.slots.len() || slab.slots[idx] is Option.None {
+        resource_table_put_slab<T>(addr, move slab)
+        return Option.None
+    }
+    let taken = std.mem.replace(mut slab.slots[idx], Option<T>.None)
+    let Option.Some(val) = move taken else {
+        resource_table_put_slab<T>(addr, move slab)
+        return Option.None
+    }
+    let res = f(mut val)
+    slab.slots[idx] = Option.Some(move val)
+    resource_table_put_slab<T>(addr, move slab)
+    Option.Some(res)
+}
+
+/// Remove and return the `T` at `rep`, freeing its slot for reuse. Dropping the returned `Option<T>`
+/// drops `T` and all its owned fields cleanly.
+pub fn ResourceTable.remove<T: std.Storable>(tbl: ResourceTable<T>, rep: u32) -> Option<T> {
+    if rep == 0u32 { return Option.None }
+    let (addr, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let idx = (rep - 1u32).to_u64()
+    let out: Option<T> = if idx < slab.slots.len() && !(slab.slots[idx] is Option.None) {
+        let taken = std.mem.replace(mut slab.slots[idx], Option<T>.None)
+        slab.free.push(rep)
+        if slab.live > 0u64 { slab.live = slab.live - 1u64 }
+        move taken
+    } else {
+        Option.None
+    }
+    resource_table_put_slab<T>(addr, move slab)
+    out
+}
+
+/// Number of currently live resource instances in `tbl`.
+pub fn ResourceTable.live_count<T: std.Storable>(tbl: ResourceTable<T>) -> u64 {
+    let addr = std.rt.wasm_resource_slot_get(tbl.table_id)
+    if addr == 0u64 { return 0u64 }
+    let (a, slab) = resource_table_take_slab<T>(tbl.table_id)
+    let n = slab.live
+    resource_table_put_slab<T>(a, move slab)
+    n
+}
+
+/// Drop all live entries and release the backing slab cell for `tbl`.
+pub fn ResourceTable.clear<T: std.Storable>(tbl: ResourceTable<T>) {
+    let addr = std.rt.wasm_resource_slot_get(tbl.table_id)
+    if addr == 0u64 { return () }
+    let slab: ResourceSlab<T> = std.rt.cell_load_at<ResourceSlab<T>>(addr)
+    let _ = move slab
+    std.rt.wasm_resource_slot_set(tbl.table_id, 0u64)
+    std.rt.rt_free(addr)
+}

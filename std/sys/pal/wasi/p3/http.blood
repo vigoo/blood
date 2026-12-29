@@ -1,0 +1,331 @@
+/// WASI 0.3.0 (`wasm32-wasip3`) HTTP PAL (`wasi:http/types@0.3.0` + `client@0.3.0` + `handler@0.3.0`).
+///
+/// Built on top of the generated Component Model WIT bindings in `std.wasi_p3_http` (`http_wit.blood`),
+/// `std.wasm.p3.ByteStreamReader`/`ByteStreamWriter`, and typed Component Model future builtins,
+/// exposing safe zero-`Unsafe`, zero-`Ffi` primitives (`std.wasm.http_p3_*`) to `pkg/http`.
+namespace std;
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3HttpFutureRaw {
+    @wasm_import("$$root", "[future-new]result<_,wasi:http/types@0.3.0#error-code>")
+    fn res_future_new() -> u64;
+    @wasm_import("$$root", "[async-future-write]result<_,wasi:http/types@0.3.0#error-code>")
+    fn res_future_write(writable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[async-future-read]result<_,wasi:http/types@0.3.0#error-code>")
+    fn res_future_read(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]result<_,wasi:http/types@0.3.0#error-code>")
+    fn res_future_drop_readable(readable: u32);
+    @wasm_import("$$root", "[future-drop-writable]result<_,wasi:http/types@0.3.0#error-code>")
+    fn res_future_drop_writable(writable: u32);
+
+    @wasm_import("$$root", "[future-new]result<option<own(wasi:http/types@0.3.0#fields)>,wasi:http/types@0.3.0#error-code>")
+    fn tr_future_new() -> u64;
+    @wasm_import("$$root", "[async-future-write]result<option<own(wasi:http/types@0.3.0#fields)>,wasi:http/types@0.3.0#error-code>")
+    fn tr_future_write(writable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]result<option<own(wasi:http/types@0.3.0#fields)>,wasi:http/types@0.3.0#error-code>")
+    fn tr_future_drop_readable(readable: u32);
+    @wasm_import("$$root", "[future-drop-writable]result<option<own(wasi:http/types@0.3.0#fields)>,wasi:http/types@0.3.0#error-code>")
+    fn tr_future_drop_writable(writable: u32);
+}
+
+priv fn p3_wit_method_from_disc(disc: u32) -> std.wasi_p3_http.Method {
+    match disc {
+        0u32 => std.wasi_p3_http.Method.Get
+        1u32 => std.wasi_p3_http.Method.Head
+        2u32 => std.wasi_p3_http.Method.Post
+        3u32 => std.wasi_p3_http.Method.Put
+        4u32 => std.wasi_p3_http.Method.Delete
+        5u32 => std.wasi_p3_http.Method.Connect
+        6u32 => std.wasi_p3_http.Method.Options
+        7u32 => std.wasi_p3_http.Method.Trace
+        8u32 => std.wasi_p3_http.Method.Patch
+        _ => std.wasi_p3_http.Method.Get
+    }
+}
+
+priv fn p3_wit_method_to_disc(m: std.wasi_p3_http.Method) -> u8 {
+    match m {
+        std.wasi_p3_http.Method.Get => 0u8
+        std.wasi_p3_http.Method.Head => 1u8
+        std.wasi_p3_http.Method.Post => 2u8
+        std.wasi_p3_http.Method.Put => 3u8
+        std.wasi_p3_http.Method.Delete => 4u8
+        std.wasi_p3_http.Method.Connect => 5u8
+        std.wasi_p3_http.Method.Options => 6u8
+        std.wasi_p3_http.Method.Trace => 7u8
+        std.wasi_p3_http.Method.Patch => 8u8
+        std.wasi_p3_http.Method.Other { .. } => 9u8
+    }
+}
+
+priv fn p3_wit_scheme_from_disc(disc: u32) -> std.wasi_p3_http.Scheme {
+    match disc {
+        1u32 => std.wasi_p3_http.Scheme.HTTPS
+        _ => std.wasi_p3_http.Scheme.HTTP
+    }
+}
+
+priv fn build_p3_http_fields(headers: [std.wasm.WasiHttpHeader]) -> std.wasi_p3_http.Fields {
+    let f = std.wasi_p3_http.Fields.new()
+    for entry in headers {
+        let _ = std.wasi_p3_http.Fields.append(f, entry.name, entry.value)
+    }
+    move f
+}
+
+priv fn lift_p3_http_fields(f: std.wasi_p3_http.Fields) -> Vec<std.wasm.WasiHttpHeader> {
+    let entries = std.wasi_p3_http.Fields.copy_all(f)
+    let out: Vec<std.wasm.WasiHttpHeader> = Vec.with_capacity(entries.len())
+    for (name, value) in entries {
+        out.push(std.wasm.WasiHttpHeader { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+/// Write `Ok(Option.None)` (40 zero bytes, align 8) into a trailers future writable end and drop it.
+priv fn p3_http_finish_empty_trailers(tr_w: u32) {
+    if tr_w == 0u32 { return }
+    let blk = std.wasm.cabi.Block.alloc_zeroed(40u64, 8u64)
+    let raw_st = provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_write(tr_w, blk.ptr32()) }
+    if std.wasm.p3.decode_async_op_status(raw_st) is std.wasm.p3.AsyncOpStatus.Blocked {
+        let _ = std.wasm.p3.wait_single_async_op(tr_w)
+    }
+    blk.free()
+    provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_drop_writable(tr_w) }
+}
+
+/// Write `Ok(())` (40 zero bytes, align 8) into a `result<_, error-code>` future writable end and drop it.
+priv fn p3_http_write_ok_result(res_w: u32) {
+    if res_w == 0u32 { return }
+    let blk = std.wasm.cabi.Block.alloc_zeroed(40u64, 8u64)
+    let raw_st = provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_write(res_w, blk.ptr32()) }
+    if std.wasm.p3.decode_async_op_status(raw_st) is std.wasm.p3.AsyncOpStatus.Blocked {
+        let _ = std.wasm.p3.wait_single_async_op(res_w)
+    }
+    blk.free()
+    provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_drop_writable(res_w) }
+}
+
+/// Await and drop a `future<result<_, wasi:http/types@0.3.0#error-code>>` readable handle.
+priv fn p3_http_await_and_drop_result(res_r: u32) {
+    if res_r == 0u32 { return }
+    let blk = std.wasm.cabi.Block.alloc_zeroed(40u64, 8u64)
+    let raw_st = provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_read(res_r, blk.ptr32()) }
+    if std.wasm.p3.decode_async_op_status(raw_st) is std.wasm.p3.AsyncOpStatus.Blocked {
+        let _ = std.wasm.p3.wait_single_async_op(res_r)
+    }
+    blk.free()
+    provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_drop_readable(res_r) }
+}
+
+// Per-open-response 16-byte state block: stream_h@0, trailers_r@4, cons_w@8, flags@12 (bit 0 = eof)
+
+/// Send an outgoing HTTP/HTTPS request via `wasi:http/client@0.3.0#send` and return the response head
+/// plus an opaque `body_h` state block for streaming reads via `std.wasm.http_p3_read_chunk`.
+pub fn std.wasm.http_p3_open(
+    method_disc: u32,
+    scheme_disc: u32,
+    authority: str,
+    target: str,
+    headers: [std.wasm.WasiHttpHeader],
+    body: [u8],
+) -> std.wasm.WasiHttpOpened fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP3) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let fh = build_p3_http_fields(headers)
+    let (tr_r, tr_w) = std.wasm.p3.unpack_endpoint_pair(
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_new() }
+    )
+    let tr_reader = std.wasm.p3.FutureReader.wrap<Result<Option<std.wasi_p3_http.Fields>, std.wasi_p3_http.ErrorCode>>(tr_r)
+
+    let has_body = body.len() > 0u64
+    let (bw_opt, contents_opt): (Option<std.wasm.p3.ByteStreamWriter>, Option<std.wasm.p3.ByteStreamReader>) = if has_body {
+        let (bw, br) = std.wasm.p3.byte_stream_new()
+        (Option.Some(move bw), Option.Some(move br))
+    } else {
+        (Option.None, Option.None)
+    }
+
+    let (req, tx_fut) = std.wasi_p3_http.Request.new(move fh, move contents_opt, move tr_reader, Option.None)
+    let m_ok = std.wasi_p3_http.Request.set_method(req, p3_wit_method_from_disc(method_disc)) is Result.Ok(_)
+    let s_ok = std.wasi_p3_http.Request.set_scheme(req, Option.Some(p3_wit_scheme_from_disc(scheme_disc))) is Result.Ok(_)
+    let a_ok = std.wasi_p3_http.Request.set_authority(req, Option.Some(authority.clone())) is Result.Ok(_)
+    let p_ok = std.wasi_p3_http.Request.set_path_with_query(req, Option.Some(target.clone())) is Result.Ok(_)
+    if !m_ok || !s_ok || !a_ok || !p_ok {
+        req.close()
+        if move bw_opt is Option.Some(bw) { bw.close() }
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_drop_writable(tr_w) }
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_drop_readable(tx_fut.into_drop_handle()) }
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+
+    // Start `[async-lower]send` BEFORE streaming body/trailers so the host drains concurrently!
+    let send_task = std.wasi_p3_http.Client.start_send(move req)
+    if move bw_opt is Option.Some(bw) {
+        let _ = bw.write_all(body)
+        bw.close()
+    }
+    p3_http_finish_empty_trailers(tr_w)
+
+    let resp_res = send_task.await_result()
+    provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_drop_readable(tx_fut.into_drop_handle()) }
+
+    let resp = match move resp_res {
+        Result.Ok(r) => move r
+        Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+    }
+
+    let status = std.wasi_p3_http.Response.get_status_code(resp)
+    let rfh = std.wasi_p3_http.Response.get_headers(resp)
+    let rheaders = lift_p3_http_fields(rfh)
+    rfh.close()
+
+    let (cons_r, cons_w) = std.wasm.p3.unpack_endpoint_pair(
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_new() }
+    )
+    let cons_reader = std.wasm.p3.FutureReader.wrap<Result<(), std.wasi_p3_http.ErrorCode>>(cons_r)
+    let (body_sr, trailers_fut) = std.wasi_p3_http.Response.consume_body(move resp, move cons_reader)
+    let sh = body_sr.into_drop_handle()
+    let tfh = trailers_fut.into_drop_handle()
+
+    let blk = std.wasm.cabi.Block.alloc_zeroed(16u64, 4u64)
+    let sl = blk.slice()
+    let _ = (try sl.write_u32(0u64, sh)).ok()
+    let _ = (try sl.write_u32(4u64, tfh)).ok()
+    let _ = (try sl.write_u32(8u64, cons_w)).ok()
+    let _ = (try sl.write_u32(12u64, 0u32)).ok()
+    let (bptr, _) = blk.into_raw32()
+
+    std.wasm.WasiHttpOpened {
+        status,
+        headers: rheaders,
+        body_h: bptr,
+        stream_h: sh,
+    }
+}
+
+/// Read up to `max_bytes` from an open WASI 0.3.0 HTTP response body; returns `(chunk, done)`.
+pub fn std.wasm.http_p3_read_chunk(body_h: u32, max_bytes: u64) -> (Vec<u8>, bool) {
+    if body_h == 0u32 { return (Vec.new(), true) }
+    let sl = std.wasm.cabi.Slice.from_raw32(body_h, 16u32)
+    let flags = (try sl.read_u32_le(12u64)).ok() ?? 1u32
+    if (flags & 1u32) != 0u32 { return (Vec.new(), true) }
+    let sh = (try sl.read_u32_le(0u64)).ok() ?? 0u32
+    if sh == 0u32 { return (Vec.new(), true) }
+
+    let br = std.wasm.p3.ByteStreamReader.wrap(sh)
+    let chunk_opt = br.read_chunk(max_bytes)
+    let hit_eof = br.is_eof()
+    let _ = br.into_drop_handle()
+    match chunk_opt {
+        Option.Some(bytes) => {
+            if hit_eof {
+                let _ = (try sl.write_u32(12u64, flags | 1u32)).ok()
+            }
+            (bytes, hit_eof)
+        }
+        Option.None => {
+            let _ = (try sl.write_u32(12u64, flags | 1u32)).ok()
+            (Vec.new(), true)
+        }
+    }
+}
+
+/// Close and drop an open WASI 0.3.0 HTTP response body stream, trailers future, and consumer result future.
+pub fn std.wasm.http_p3_close_body(body_h: u32) {
+    if body_h == 0u32 { return }
+    let sl = std.wasm.cabi.Slice.from_raw32(body_h, 16u32)
+    let sh = (try sl.read_u32_le(0u64)).ok() ?? 0u32
+    let tfh = (try sl.read_u32_le(4u64)).ok() ?? 0u32
+    let cons_w = (try sl.read_u32_le(8u64)).ok() ?? 0u32
+    std.wasm.cabi.free_raw32(body_h, 16u32)
+    if sh != 0u32 {
+        let br = std.wasm.p3.ByteStreamReader.wrap(sh)
+        br.close()
+    }
+    if tfh != 0u32 {
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_drop_readable(tfh) }
+    }
+    if cons_w != 0u32 {
+        p3_http_write_ok_result(cons_w)
+    }
+}
+
+/// Lift a WASI 0.3.0 `wasi:http/types@0.3.0#request` handle into method, path, headers, and full body.
+pub fn std.wasm.http_p3_lift_incoming(req_h: u32) -> std.wasm.WasiHttpIncomingReq {
+    let req = std.wasi_p3_http.Request.from_raw_handle(req_h)
+    let method_disc = p3_wit_method_to_disc(std.wasi_p3_http.Request.get_method(req))
+    let path = std.wasi_p3_http.Request.get_path_with_query(req) ?? "/"
+    let rfh = std.wasi_p3_http.Request.get_headers(req)
+    let headers = lift_p3_http_fields(rfh)
+    rfh.close()
+
+    let (cons_r, cons_w) = std.wasm.p3.unpack_endpoint_pair(
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.res_future_new() }
+    )
+    let cons_reader = std.wasm.p3.FutureReader.wrap<Result<(), std.wasi_p3_http.ErrorCode>>(cons_r)
+    let (body_sr, trailers_fut) = std.wasi_p3_http.Request.consume_body(move req, move cons_reader)
+    let body = body_sr.read_all()
+    provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_drop_readable(trailers_fut.into_drop_handle()) }
+    p3_http_write_ok_result(cons_w)
+
+    std.wasm.WasiHttpIncomingReq { method_disc, path, headers, body }
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3HttpHandlerReturnRaw {
+    @wasm_import("[export]wasi:http/handler@0.3.0", "[task-return]handle")
+    fn task_return_handle(
+        disc: i32,
+        v0: i32,
+        v1: i32,
+        v2: i64,
+        v3: i32,
+        v4: i32,
+        v5: i32,
+        v6: i32,
+    );
+}
+
+/// Complete an exported `wasi:http/handler@0.3.0#handle` async task with `Ok(resp_h)` via `task.return`.
+pub fn std.wasm.http_p3_task_return_ok(resp_h: u32) {
+    if !(std.os.wasm_env() is .WasiP3) { return }
+    provide { WasiP3HttpHandlerReturnRaw } {
+        WasiP3HttpHandlerReturnRaw.task_return_handle(0i32, resp_h.to_i32(), 0i32, 0i64, 0i32, 0i32, 0i32, 0i32)
+    }
+}
+
+/// Build a WASI 0.3.0 `response`, deliver its handle to the host via `wasi:http/handler@0.3.0`
+/// `task.return`, and then stream `body` + empty trailers concurrently while the host reads!
+pub fn std.wasm.http_p3_serve_response(
+    status: u16,
+    headers: [std.wasm.WasiHttpHeader],
+    body: [u8],
+) {
+    let ofh = build_p3_http_fields(headers)
+    let (tr_r, tr_w) = std.wasm.p3.unpack_endpoint_pair(
+        provide { WasiP3HttpFutureRaw } { WasiP3HttpFutureRaw.tr_future_new() }
+    )
+    let tr_reader = std.wasm.p3.FutureReader.wrap<Result<Option<std.wasi_p3_http.Fields>, std.wasi_p3_http.ErrorCode>>(tr_r)
+
+    let has_body = body.len() > 0u64
+    let (bw_opt, contents_opt): (Option<std.wasm.p3.ByteStreamWriter>, Option<std.wasm.p3.ByteStreamReader>) = if has_body {
+        let (bw, br) = std.wasm.p3.byte_stream_new()
+        (Option.Some(move bw), Option.Some(move br))
+    } else {
+        (Option.None, Option.None)
+    }
+
+    let (oresp, tx_fut) = std.wasi_p3_http.Response.new(move ofh, move contents_opt, move tr_reader)
+    let _ = std.wasi_p3_http.Response.set_status_code(oresp, status)
+    let resp_h = std.wasi_p3_http.Response.into_raw_handle(move oresp)
+
+    // Deliver the response handle to the host via `task.return` FIRST, then stream body + trailers!
+    std.wasm.http_p3_task_return_ok(resp_h)
+
+    if move bw_opt is Option.Some(bw) {
+        let _ = bw.write_all(body)
+        bw.close()
+    }
+    p3_http_finish_empty_trailers(tr_w)
+    p3_http_await_and_drop_result(tx_fut.into_drop_handle())
+}

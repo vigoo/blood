@@ -1,0 +1,408 @@
+/// Phase 4.1 tests: declarative `wit: [...]` in `package.blood`, virtual `.wit-gen/` ingest,
+/// K2 incremental `.wit` invalidation, default `Live` import layers, `blood map` / `blood show` /
+/// `blood lint --fix` safety, and zero-`--wit` component packaging.
+namespace blood.drive;
+
+test "manifest WitSpec parsing and validation refusals" {
+    // Minimal entry (defaults: world = None, ns = "", target = "")
+    let m1 = blood.drive_core.pkg_decode("""
+Package {
+    name: "demo",
+    wit: [Wit { path: "world.wit" }],
+}
+""")?
+    assert m1.wit.len() == 1u64
+    assert m1.wit[0].path == "world.wit"
+    assert m1.wit[0].world is Option.None
+    assert m1.wit[0].ns == ""
+    assert m1.wit[0].target == ""
+
+    // Full entry
+    let m2 = blood.drive_core.pkg_decode("""
+Package {
+    name: "demo",
+    wit: [Wit { path: "wit", world: "greeter", ns: "demo.bindings", target: "wasip3" }],
+}
+""")?
+    assert m2.wit.len() == 1u64
+    assert m2.wit[0].path == "wit"
+    assert m2.wit[0].world == Option.Some("greeter")
+    assert m2.wit[0].ns == "demo.bindings"
+    assert m2.wit[0].target == "wasip3"
+
+    // Refusal: traversal `..`
+    let bad1: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"../escape.wit\" }] }")
+    assert bad1 is Option.None
+    // Refusal: absolute path
+    let bad2: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"/etc/passwd\" }] }")
+    assert bad2 is Option.None
+    // Refusal: empty path
+    let bad3: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"\" }] }")
+    assert bad3 is Option.None
+    // Refusal: invalid target
+    let bad4: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"wit\", target: \"wasip1\" }] }")
+    assert bad4 is Option.None
+    // Refusal: invalid ns
+    let bad5: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"wit\", ns: \"bad..ns\" }] }")
+    assert bad5 is Option.None
+    // Refusal: empty world
+    let bad6: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"wit\", world: \"\" }] }")
+    assert bad6 is Option.None
+    // Refusal: missing path
+    let bad7: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { world: \"greeter\" }] }")
+    assert bad7 is Option.None
+    // Refusal: backslash inside path
+    let bad8: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"a\\\\b.wit\" }] }")
+    assert bad8 is Option.None
+    // Valid filename containing `..` (not a path segment)
+    let m3 = blood.drive_core.pkg_decode("Package { name: \"demo\", wit: [Wit { path: \"wit/foo..bar.wit\" }] }")?
+    assert m3.wit[0].path == "wit/foo..bar.wit"
+}
+
+test "WIT-First package.blood ingest: K2 invalidation, default Live layer, map/show/lint, and zero-flag component build" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "blood-wit-first-p41")?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+
+        let ws = "${dir}/ws"
+        let db = "${dir}/db"
+        std.sys.Fs.make_dir_all("${ws}/app/wit")?
+        let (lib, id) = wasi_p1_open_std(ws)?
+
+        let wit_v1 = """
+package demo:app@0.1.0;
+
+interface types {
+    record user {
+        id: u64,
+        name: string,
+    }
+    enum role { guest, member }
+}
+
+interface store {
+    use types.{user};
+    lookup: func(id: u64) -> option<user>;
+}
+
+interface api {
+    use types.{user, role};
+    greet: func(u: user, r: role) -> result<string, string>;
+}
+
+world greeter {
+    import store;
+    export api;
+}
+"""
+        tgt_write("${ws}/app/wit/world.wit", wit_v1)?
+        tgt_write("${ws}/app/package.blood", """
+Package {
+    name: "greeter",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "greeter", ns: "greeter.wit" }],
+}
+""")?
+        // Zero generated .blood files on disk! Uses default Store.Live automatically via `needs { Store }`,
+        // AND can swap Store in tests via `provide { Store = MemoryStore }`!
+        tgt_write("${ws}/app/main.blood", """
+namespace greeter;
+
+use greeter.wit.User;
+use greeter.wit.Role;
+use greeter.wit.Store;
+
+pub fn greet_with_store(u: User, r: Role) -> Result<str, str> needs { Store } {
+    let found = Store.lookup(u.id)
+    let role_s = match r { Role.Guest => "guest", Role.Member => "member" }
+    match found {
+        Option.Some(v) => Result.Ok("Hello $${v.name} ($${role_s})")
+        Option.None => Result.Ok("Hello $${u.name} ($${role_s})")
+    }
+}
+
+@component_export
+pub layer MyApi: Api {
+    fn greet(u: User, r: Role) -> Result<str, str> {
+        provide { Store.Live } { greet_with_store(u, r) }
+    }
+}
+
+pub fn check_default_root(u: User, r: Role) -> Result<str, str> needs { Store } {
+    greet_with_store(u, r)
+}
+""")?
+        // Also verify default export glue lives in greeter.wit (`api_greet` bridge calls `greeter.wit.api_greet` if in same ns).
+        // Let's keep user code in `greeter.wit` namespace or test `ns: "greeter"` for the zero-flag build below.
+        tgt_write("${ws}/app/package.blood", """
+Package {
+    name: "greeter",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "greeter", ns: "greeter" }],
+}
+""")?
+        tgt_write("${ws}/app/main.blood", """
+namespace greeter;
+
+pub fn greet_with_store(u: User, r: Role) -> Result<str, str> needs { Store } {
+    let found = Store.lookup(u.id)
+    let role_s = match r { Role.Guest => "guest", Role.Member => "member" }
+    match found {
+        Option.Some(v) => Result.Ok("Hello $${v.name} ($${role_s})")
+        Option.None => Result.Ok("Hello $${u.name} ($${role_s})")
+    }
+}
+
+@component_export
+pub layer MyApi: Api {
+    fn greet(u: User, r: Role) -> Result<str, str> {
+        provide { Store.Live } { greet_with_store(u, r) }
+    }
+}
+
+pub fn check_default_root(u: User, r: Role) -> Result<str, str> needs { Store } {
+    greet_with_store(u, r)
+}
+""")?
+
+        // 1. Initial `blood check` succeeds using the virtual .wit-gen/wit_0.blood file!
+        let chk1 = tgt_run_with_std(tgt_inv(db, Command.Check { names: ["greeter"] }), ws, mut lib, id)?
+        if chk1.code != 0u8 { std.sys.Stdio.eprintln("chk1 failed: ${chk1.text}") }
+        assert chk1.code == 0u8
+        assert !std.sys.Fs.exists("${ws}/app/.wit-gen")?
+
+        // 2. `blood map` and `blood show` see the virtual WIT-generated definitions!
+        let map_rep = tgt_run_with_std(tgt_inv(db, Command.Query { cmd: QueryCmd.Map { req: MapRequest { paths: ["app"] } } }), ws, mut lib, id)?
+        assert map_rep.code == 0u8
+        if !map_rep.text.contains("User") || !map_rep.text.contains("Store") {
+            std.sys.Stdio.eprintln("map_rep:\n${map_rep.text}")
+        }
+        assert map_rep.text.contains("User")
+        let show_rep = tgt_run_with_std(tgt_inv(db, Command.Show { names: ["greeter.User"] }), ws, mut lib, id)?
+        assert show_rep.code == 0u8
+        assert show_rep.text.contains("struct User")
+        let show_svc = tgt_run_with_std(tgt_inv(db, Command.Show { names: ["greeter.Store"] }), ws, mut lib, id)?
+        assert show_svc.code == 0u8
+        assert show_svc.text.contains("service Store")
+
+        // 3. `blood lint` and `blood lint --fix` succeed cleanly and never create `.wit-gen/` on disk!
+        let lint_rep = tgt_run_with_std(tgt_inv(db, Command.Lint { targets: ["app"], fix: Option.Some(Apply.Commit) }), ws, mut lib, id)?
+        if lint_rep.code != 0u8 { std.sys.Stdio.eprintln("lint_rep failed: ${lint_rep.text}") }
+        assert lint_rep.code == 0u8
+        assert !std.sys.Fs.exists("${ws}/app/.wit-gen")?
+
+        // 4. Zero-`--wit` component build! `wit_path` and `wit_world` are BOTH None; the driver
+        //    automatically picks up `package.blood`'s `wit: [...]` entry!
+        let out_wasm = "${dir}/greeter.wasm"
+        let build_cmd = Command.Build {
+            entry: "greeter",
+            out: out_wasm.clone(),
+            target: "wasm32-wasip2",
+            dev: true,
+            kind: blood.drive_core.LinkKind.Component,
+        }
+        let bld = tgt_run_with_std(tgt_inv(db, build_cmd), ws, mut lib, id)?
+        if bld.code != 0u8 { std.sys.Stdio.eprintln("zero-flag component build failed: ${bld.text}") }
+        assert bld.code == 0u8
+        let bytes = std.sys.Fs.read(out_wasm)?
+        assert bytes.len() > 8u64 && bytes[4] == 0x0Du8 && bytes[5] == 0x00u8
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let vr = wasi_p1_run_wasmtime(wt_bin, ["validate", out_wasm.clone()])?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+            let wr = wasi_p1_run_wasmtime(wt_bin, ["component", "wit", out_wasm])?
+            if !(wr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools component wit failed: ${std.text.from_utf8_lossy(wr.stderr[..])}")
+            }
+            assert wr.status is std.sys.Exit.Code { code: 0 }
+            let decoded = std.text.from_utf8_lossy(wr.stdout[..])
+            assert decoded.contains("import demo:app/store@0.1.0;")
+            assert decoded.contains("export demo:app/api@0.1.0;")
+        }
+
+        // 5. K2 incremental `.wit` invalidation: edit ONLY `world.wit` (change `lookup` return type
+        //    from `option<user>` to `result<user, string>`) WITHOUT touching any `.blood` file or
+        //    clearing `db` — `blood check` MUST immediately reject `Option.Some` match!
+        let wit_v2 = """
+package demo:app@0.1.0;
+
+interface types {
+    record user {
+        id: u64,
+        name: string,
+    }
+    enum role { guest, member }
+}
+
+interface store {
+    use types.{user};
+    lookup: func(id: u64) -> result<user, string>;
+}
+
+interface api {
+    use types.{user, role};
+    greet: func(u: user, r: role) -> result<string, string>;
+}
+
+world greeter {
+    import store;
+    export api;
+}
+"""
+        tgt_write("${ws}/app/wit/world.wit", wit_v2)?
+        let chk2 = tgt_run_with_std(tgt_inv(db, Command.Check { names: ["greeter"] }), ws, mut lib, id)?
+        assert chk2.code != 0u8
+
+        // Restore matching `main.blood` for Result<User, str> -> `blood check` passes again!
+        tgt_write("${ws}/app/main.blood", """
+namespace greeter;
+
+pub fn greet_with_store(u: User, r: Role) -> Result<str, str> needs { Store } {
+    let found = Store.lookup(u.id)
+    let role_s = match r { Role.Guest => "guest", Role.Member => "member" }
+    match found {
+        Result.Ok(v) => Result.Ok("Hello $${v.name} ($${role_s})")
+        Result.Err(e) => Result.Err(e)
+    }
+}
+
+@component_export
+pub layer MyApi: Api {
+    fn greet(u: User, r: Role) -> Result<str, str> {
+        provide { Store.Live } { greet_with_store(u, r) }
+    }
+}
+
+pub fn check_default_root(u: User, r: Role) -> Result<str, str> needs { Store } {
+    greet_with_store(u, r)
+}
+""")?
+        let chk3 = tgt_run_with_std(tgt_inv(db, Command.Check { names: ["greeter"] }), ws, mut lib, id)?
+        if chk3.code != 0u8 { std.sys.Stdio.eprintln("chk3 failed: ${chk3.text}") }
+        assert chk3.code == 0u8
+
+        // 6. Error reporting: unknown world name in package.blood produces a clear diagnostic.
+        tgt_write("${ws}/app/package.blood", """
+Package {
+    name: "greeter",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "no-such-world", ns: "greeter" }],
+}
+""")?
+        let chk_bad_world = tgt_run_with_std(tgt_inv(db, Command.Check { names: ["greeter"] }), ws, mut lib, id)?
+        assert chk_bad_world.code != 0u8
+        assert chk_bad_world.text.contains("no-such-world")
+
+        // 7. Error reporting: malformed WIT syntax surfaces clean diagnostic pointing at WIT path.
+        tgt_write("${ws}/app/package.blood", """
+Package {
+    name: "greeter",
+    version: "0.1.0",
+    wit: [Wit { path: "wit", world: "greeter", ns: "greeter" }],
+}
+""")?
+        tgt_write("${ws}/app/wit/world.wit", "package broken syntax {{{")?
+        let chk_bad_wit = tgt_run_with_std(tgt_inv(db, Command.Check { names: ["greeter"] }), ws, mut lib, id)?
+        assert chk_bad_wit.code != 0u8
+        assert chk_bad_wit.text.contains("wit error")
+    }
+}
+
+test "Pure Code-First component (zero .wit files): @component_import + @component_export layer + fails + @wit(name) + wasm-tools validate" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "blood-code-first-p43")?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+
+        let ws = "${dir}/ws"
+        let db = "${dir}/db"
+        std.sys.Fs.make_dir_all("${ws}/app")?
+        let (lib, id) = wasi_p1_open_std(ws)?
+
+        // ZERO `wit:` in package.blood, ZERO `.wit` files on disk, ZERO `ffi` grants!
+        tgt_write("${ws}/app/package.blood", """
+Package {
+    name: "cf_demo",
+    version: "0.1.0",
+}
+""")?
+        tgt_write("${ws}/app/main.blood", """
+namespace cf_demo;
+
+@wit(name: "user-info")
+pub struct User {
+    pub id: u64
+    @wit(name: "display-name")
+    pub name: str
+}
+
+pub enum ApiErr {
+    NotFound
+    Denied { reason: str }
+}
+
+@component_import("demo:cf/store@0.1.0")
+pub service Store default Store.Live {
+    fn lookup(id: u64) -> Option<User>
+}
+
+@component_export("demo:cf/api@0.1.0")
+pub service Api {
+    @wit(name: "greet-user")
+    fn greet(id: u64, prefix: str) -> str fails { ApiErr }
+}
+
+@component_export
+pub layer MyApi: Api needs { Store } {
+    fn greet(id: u64, prefix: str) -> str fails { ApiErr } {
+        match Store.lookup(id) {
+            Option.Some(u) => "$${prefix}, $${u.name}!"
+            Option.None => fail ApiErr.NotFound
+        }
+    }
+}
+""")?
+
+        let out_wasm = "${dir}/cf_demo.wasm"
+        let build_cmd = Command.Build {
+            entry: "cf_demo",
+            out: out_wasm.clone(),
+            target: "wasm32-wasip2",
+            dev: true,
+            kind: blood.drive_core.LinkKind.Component,
+        }
+        let bld = tgt_run_with_std(tgt_inv(db, build_cmd), ws, mut lib, id)?
+        if bld.code != 0u8 {
+            std.sys.Stdio.eprintln("pure Code-First build failed: ${bld.text}")
+        }
+        assert bld.code == 0u8
+
+        let bytes = std.sys.Fs.read(out_wasm)?
+        assert bytes.len() > 8u64 && bytes[4] == 0x0Du8 && bytes[5] == 0x00u8
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let vr = wasi_p1_run_wasmtime(wt_bin, ["validate", out_wasm.clone()])?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+            let wr = wasi_p1_run_wasmtime(wt_bin, ["component", "wit", out_wasm])?
+            if !(wr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools component wit failed: ${std.text.from_utf8_lossy(wr.stderr[..])}")
+            }
+            assert wr.status is std.sys.Exit.Code { code: 0 }
+            let decoded = std.text.from_utf8_lossy(wr.stdout[..])
+            assert decoded.contains("import demo:cf/store@0.1.0;")
+            assert decoded.contains("export demo:cf/api@0.1.0;")
+            assert decoded.contains("greet-user")
+            assert decoded.contains("user-info")
+            assert decoded.contains("display-name")
+        }
+    }
+}

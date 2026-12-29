@@ -132,7 +132,50 @@ priv fn selection_inputs(
         // `attributes #0` row without `uwtable` beside the provider's row with it.
         inputs[i].apple_objc = apple_objc
     }
+    if target is compiler.LlvmTarget.Wasm32WasiP3 {
+        dev_stamp_wasi_p3_may_suspend(mut inputs)
+    }
     inputs
+}
+
+priv fn dev_stamp_wasi_p3_may_suspend(mut inputs: Vec<compiler.UnitInput>) {
+    let susp_syms = Set.new<str>()
+    for i in 0u64..inputs.len() {
+        if compiler.is_suspend_current_sym(inputs[i].self_sym) {
+            let _ = susp_syms.insert(inputs[i].self_sym.fn_sym.raw.clone())
+        }
+        for c in inputs[i].callees {
+            if compiler.is_suspend_current_sym(c.syms) {
+                let _ = susp_syms.insert(c.syms.fn_sym.raw.clone())
+            }
+        }
+    }
+    if susp_syms.len() == 0u64 { return () }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..inputs.len() {
+            let sraw = inputs[i].self_sym.fn_sym.raw
+            if susp_syms.contains(sraw) { continue }
+            let calls_susp = for c in inputs[i].callees {
+                if susp_syms.contains(c.syms.fn_sym.raw) { break true }
+            } else { false }
+            if calls_susp {
+                let _ = susp_syms.insert(sraw.clone())
+                changed = true
+            }
+        }
+    }
+    for i in 0u64..inputs.len() {
+        if susp_syms.contains(inputs[i].self_sym.fn_sym.raw) {
+            inputs[i].may_suspend = true
+        }
+        for j in 0u64..inputs[i].callees.len() {
+            if susp_syms.contains(inputs[i].callees[j].syms.fn_sym.raw) {
+                inputs[i].callees[j].may_suspend = true
+            }
+        }
+    }
 }
 
 /// `selected_stamp_into_with` seals `(true, true, false)` for `(uses_arena_cone, uses_frame_cone, elide_heap_deadline)` and

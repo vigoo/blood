@@ -130,6 +130,20 @@ pub fn WaitableSet.join(s: WaitableSet, waitable: u32) {
     }
 }
 
+/// Join `waitable` to raw `waitable-set` handle `ws_handle` (internal to `std.wasm.p3`).
+priv fn waitable_join_raw(waitable: u32, ws_handle: u32) {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_join(waitable, ws_handle) }
+    }
+}
+
+/// Drop raw `waitable-set` handle `ws_handle` (internal to `std.wasm.p3`).
+priv fn waitable_set_drop_raw(ws_handle: u32) {
+    if std.os.wasm_env() is .WasiP3 && ws_handle != 0u32 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_set_drop(ws_handle) }
+    }
+}
+
 /// Detach `waitable` from any waitable-set (`[waitable-join](waitable, 0)`).
 pub fn waitable_detach(waitable: u32) {
     if std.os.wasm_env() is .WasiP3 {
