@@ -372,6 +372,11 @@ priv fn pkg_binding_symbol(name: str) -> str {
     let kind = blood.ffi_binding(name)
     if kind is blood.FfiBinding.Indirect { return INDIRECT_SYMBOL_TOKEN }
     if kind is blood.FfiBinding.ObjcBlock { return "_Block_copy" }
+    if kind is blood.FfiBinding.WasmImport {
+        if blood.wasm_import_parts(name) is Option.Some((mod_name, imp_name)) {
+            return "${mod_name}#${imp_name}"
+        }
+    }
     blood.ffi_binding_name(name, kind)
 }
 
@@ -452,7 +457,12 @@ priv fn pkg_parse_where(source: str, diags: Vec<blood.Diag>) -> str {
 }
 
 priv fn pkg_item_symbols(mut out: Vec<str>, mut exports: Vec<str>, tree: blood.Surface, it: blood.SurfaceItem) {
-    if it.extern_binding is Option.Some(sym) { out.push(pkg_binding_symbol(sym.name)) }
+    if it.extern_binding is Option.Some(sym) {
+        // `@wasm_import` names a sandboxed WebAssembly/WIT import, not an unsandboxed native C symbol.
+        if !(blood.ffi_binding(sym.name) is blood.FfiBinding.WasmImport) {
+            out.push(pkg_binding_symbol(sym.name))
+        }
+    }
     // An `@export` const names a header `#define`, never a linked C symbol.
     if it.kind is blood.SurfaceItemKind.Const { return }
     for a in it.attrs {

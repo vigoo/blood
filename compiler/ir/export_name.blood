@@ -78,3 +78,35 @@ pub fn export_name_ok(name: str) -> bool {
         name != "main" && name != "environ" && name != "memory" && !name.starts_with("__blood_")
     }
 }
+
+/// Prefix stored in `DefFn.export_name` for `@wasm_export("exact_name")` bindings.
+/// Disjoint from every C identifier (`export_name_ok` forbids `:`).
+pub const WASM_EXPORT_PREFIX: str = "wasm_export:"
+
+/// Whether `name` is a valid WebAssembly Component Model export name for `@wasm_export("...")`:
+/// non-empty UTF-8 with no NUL, CR, or LF bytes.
+pub fn wasm_export_name_ok(name: str) -> bool {
+    if name.len == 0 { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return false }
+    }
+    true
+}
+
+/// Encode a `@wasm_export(name)` into its stored `export_name` spelling.
+pub fn wasm_export_spell(name: str) -> str {
+    "${WASM_EXPORT_PREFIX}${name}"
+}
+
+/// Decode a stored `@wasm_export` spelling into its exact WASM export name, or `None` if plain C export.
+pub fn wasm_export_strip(stored: str) -> Option<str> {
+    if !stored.starts_with(WASM_EXPORT_PREFIX) { return Option.None }
+    let name = stored[WASM_EXPORT_PREFIX.len..stored.len]
+    if wasm_export_name_ok(name) { Option.Some(name.clone()) } else { Option.None }
+}
+
+/// Whether `stored` is a valid `DefFn.export_name` (either a C identifier or a `@wasm_export`).
+pub fn fn_export_name_ok(stored: str) -> bool {
+    export_name_ok(stored) || (wasm_export_strip(stored) is Option.Some)
+}

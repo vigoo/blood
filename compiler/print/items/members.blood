@@ -257,7 +257,11 @@ priv fn extern_binding_attr(mut o: Out, symbol: Option<str>) {
         if !(kind is blood.FfiBinding.Plain) {
             let at = punct_text(blood.Punct.At); let lp = punct_text(blood.Punct.LParen); let rp = punct_text(blood.Punct.RParen)
             put(mut o, "${at}${blood.ffi_binding_attr(kind)}")
-            if !(kind is blood.FfiBinding.Indirect) { put(mut o, lp); put(mut o, quoted_item(blood.ffi_binding_name(value, kind))); put(mut o, rp) }
+            if kind is blood.FfiBinding.WasmImport {
+                if blood.wasm_import_parts(value) is Option.Some((mod_name, imp_name)) {
+                    put(mut o, lp); put(mut o, quoted_item(mod_name)); put(mut o, ", "); put(mut o, quoted_item(imp_name)); put(mut o, rp)
+                }
+            } else if !(kind is blood.FfiBinding.Indirect) { put(mut o, lp); put(mut o, quoted_item(blood.ffi_binding_name(value, kind))); put(mut o, rp) }
             put(mut o, " ")
         }
     }
@@ -282,9 +286,32 @@ priv fn target_mask_attr(mut o: Out, mask: u8, trailing_newline: bool) fails { b
     put(mut o, "${at}target${lp}")
     let n: u64 = 0
     for row in blood.TARGET_OS_WORDS {
+        if row.os is std.os.Os.Wasm { continue }
         if (mask & row.bit) != 0u8 {
             item_comma(n, mut o); n = n + 1
             put(mut o, "os$colon "); put(mut o, quoted_item(row.word))
+        }
+    }
+    let wasm_bits = mask & blood.TARGET_WASM_ALL_MASK
+    if wasm_bits == blood.TARGET_WASM_ALL_MASK {
+        item_comma(n, mut o); n = n + 1
+        put(mut o, "os$colon "); put(mut o, quoted_item("wasm"))
+    } else {
+        if (wasm_bits & blood.TARGET_WASM_FREESTANDING_BIT) != 0u8 {
+            item_comma(n, mut o); n = n + 1
+            put(mut o, "os$colon "); put(mut o, quoted_item("wasm-freestanding"))
+        }
+        if (wasm_bits & blood.TARGET_WASIP1_BIT) != 0u8 {
+            item_comma(n, mut o); n = n + 1
+            put(mut o, "os$colon "); put(mut o, quoted_item("wasip1"))
+        }
+        if (wasm_bits & blood.TARGET_WASIP2_BIT) != 0u8 {
+            item_comma(n, mut o); n = n + 1
+            put(mut o, "os$colon "); put(mut o, quoted_item("wasip2"))
+        }
+        if (wasm_bits & blood.TARGET_WASIP3_BIT) != 0u8 {
+            item_comma(n, mut o); n = n + 1
+            put(mut o, "os$colon "); put(mut o, quoted_item("wasip3"))
         }
     }
     put(mut o, rp)

@@ -66,11 +66,29 @@ pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExt
     let rest: Vec<SurfaceAttr> = []
     for a in attrs {
         if ffi_binding_of_attr(a.path) is Option.Some(kind) {
-            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol or @indirect per extern op") }
+            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol, @wasm_import or @indirect per extern op") }
             attr_lo = .Some(a.span.lo)
             if kind is FfiBinding.Indirect {
                 if a.args.len() != 0 { fail parse_gap(a.span.lo, "@indirect takes no arguments") }
                 binding = Option.Some(ffi_binding_prefix(kind))
+            } else if kind is FfiBinding.WasmImport {
+                if a.args.len() != 2 || a.args[0].key != "" || a.args[1].key != "" {
+                    fail parse_gap(a.span.lo, "@wasm_import expects two string literals: @wasm_import(\"module\", \"name\")")
+                }
+                let i0 = a.args[0].value.index()
+                let i1 = a.args[1].value.index()
+                if i0 >= tree.exprs.len() || i1 >= tree.exprs.len() {
+                    fail parse_gap(a.span.lo, "@wasm_import expects two plain string literals")
+                }
+                let e0 = tree.exprs[i0]
+                let e1 = tree.exprs[i1]
+                let d0: Option<str> = match e0.kind { SurfaceExprKind.Lit { spelling } => decode_attr_string(spelling), _ => .None }
+                let d1: Option<str> = match e1.kind { SurfaceExprKind.Lit { spelling } => decode_attr_string(spelling), _ => .None }
+                let .Some(mod_name) = d0 else { fail parse_gap(e0.span.lo, "@wasm_import expects a plain string literal module name") }
+                let .Some(imp_name) = d1 else { fail parse_gap(e1.span.lo, "@wasm_import expects a plain string literal import name") }
+                if !wasm_import_part_ok(mod_name) { fail parse_gap(e0.span.lo, "invalid @wasm_import module `$mod_name`") }
+                if !wasm_import_part_ok(imp_name) { fail parse_gap(e1.span.lo, "invalid @wasm_import name `$imp_name`") }
+                binding = Option.Some(wasm_import_spell(mod_name, imp_name))
             } else {
                 if a.args.len() != 1 || a.args[0].key != "" { fail parse_gap(a.span.lo, "@${a.path} expects one string literal") }
                 let idx = a.args[0].value.index()

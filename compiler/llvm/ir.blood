@@ -908,7 +908,7 @@ pub fn shard_layout(target: LlvmTarget) -> str {
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
         LlvmTarget.X86_64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         LlvmTarget.Aarch64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
-        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Wasm32WasiP2 | LlvmTarget.Wasm32WasiP3 => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
     }
 }
 
@@ -917,7 +917,9 @@ pub fn push_target_header(mut out: str, target: LlvmTarget, triple: str) {
     out.push("target datalayout = \"")
     out.push(shard_layout(target))
     out.push("\"\ntarget triple = \"")
-    out.push(triple)
+    // WASI P3 uses single-threaded cooperative continuations (no wasm `atomics`/TLS); emit
+    // `wasm32-wasip2` as the LLVM triple so Clang 23+ lowers TLS to plain single-threaded globals.
+    out.push(if target is LlvmTarget.Wasm32WasiP3 { "wasm32-wasip2" } else { triple })
     out.push("\"\n")
 }
 

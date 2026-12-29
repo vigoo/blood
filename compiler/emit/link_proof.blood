@@ -193,6 +193,7 @@ priv fn lp_kind_tag(k: blood.drive_core.LinkKind) -> str {
         .Dylib => "dylib"
         .CDylib => "cdylib"
         .StaticLib => "staticlib"
+        .Component => "component"
     }
 }
 
@@ -704,6 +705,11 @@ priv fn lp_stage_and_publish_output(
         macos_minos: plan.macos_minos,
         output_mode: plan.output_mode,
         header: .None,
+        wit_path: plan.wit_path.clone(),
+        wit_world: plan.wit_world.clone(),
+        wit_invert: plan.wit_invert,
+        wit_text: plan.wit_text.clone(),
+        emit_wit: plan.emit_wit.clone(),
     }
     let (staged_link, _) = link_package(staged_plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
 

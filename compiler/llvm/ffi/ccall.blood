@@ -731,7 +731,13 @@ priv struct CCalleeCtx { priv c: view FnCtx, priv m: view BirModule, priv sig: v
 priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut s: CSite, ctx: CCalleeCtx, fn_ptr: str) -> CCalleeSpec fails { BodyGap } {
     let CCalleeCtx { c, m, sig, call_id, objc_sel, objc_super_sel, variadic } = ctx
     let callee_ov: str = if fn_ptr.len() > 0 { "" }
-        else if objc_super_sel is Option.Some {
+        else if sig.kind is FfiKind.WasmImport {
+            if !target_is_wasm(c.target) { fail BodyGap { reason: "@wasm_import requires a wasm32 target" } }
+            let Option.Some((mod_name, imp_name)) = blood.wasm_import_parts(sig.symbol) else {
+                fail BodyGap { reason: "malformed @wasm_import symbol: ${sig.symbol}" }
+            }
+            wasm_import_llvm_sym(mod_name, imp_name)
+        } else if objc_super_sel is Option.Some {
             if objc_uses_stret(m, mut memo, c.target, sig)? { "objc_msgSendSuper2_stret" } else { "objc_msgSendSuper2" }
         } else if objc_sel is Option.Some {
             if objc_uses_stret(m, mut memo, c.target, sig)? { "objc_msgSend_stret" } else { "objc_msgSend" }
@@ -1002,12 +1008,12 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     if sig.kind is FfiKind.Block { c_objc_block_make(mut out, mut fe, c, m, mut memo, dst, sig, args)?; return }
     let objc_sel = objc_sel_of(sig)
     let objc_super_sel = objc_super_sel_of(sig)
-    let alias_ov: str = if sig.kind is FfiKind.Indirect || objc_super_sel is Option.Some || objc_sel is Option.Some {
+    let alias_ov: str = if sig.kind is FfiKind.Indirect || sig.kind is FfiKind.WasmImport || objc_super_sel is Option.Some || objc_sel is Option.Some {
         ""
     } else {
         target_c_symbol_alias(c.target, sig.symbol) ?? ""
     }
-    let missing_sym: view str = if sig.kind is FfiKind.Indirect { "" }
+    let missing_sym: view str = if sig.kind is FfiKind.Indirect || sig.kind is FfiKind.WasmImport { "" }
         else if objc_super_sel is Option.Some { "objc_msgSendSuper2" }
         else if objc_sel is Option.Some { "objc_msgSend" }
         else if alias_ov.len() > 0 { alias_ov }

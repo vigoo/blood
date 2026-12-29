@@ -1,0 +1,161 @@
+/// WASI Preview 1 clock, random, and poll_oneoff PAL helpers.
+namespace std;
+
+/// Read `clock_id` (`WASI_CLOCKID_REALTIME` or `WASI_CLOCKID_MONOTONIC`) in nanoseconds.
+pub fn std.rt.wasi_p1_clock_ns(clock_id: u32) -> u64 {
+    if !(std.os.wasm_env() is .WasiP1) { return 0u64 }
+    let ns: u64 = 0u64
+    let err = provide { WasiP1Sys } { WasiP1Sys.clock_time_get(clock_id, 1u64, mut ns) }
+    assert err == 0u32
+    ns
+}
+
+/// Sleep for `ns` nanoseconds using a WASI Preview 1 `poll_oneoff` monotonic clock subscription.
+pub fn std.rt.wasi_p1_sleep_ns(ns: u64) {
+    if !(std.os.wasm_env() is .WasiP1) || ns == 0u64 { return }
+    let subs: [WasiSubscription; 1] = [WasiSubscription {
+        userdata: 1u64,
+        tag: WASI_EVENTTYPE_CLOCK,
+        _pad: [0u8; 7],
+        u0: WASI_CLOCKID_MONOTONIC.to_u64(),
+        u1: ns,
+        u2: 1u64,
+        u3: 0u64,
+    }]
+    let events: [WasiEvent; 1] = [wasi_empty_event()]
+    let nevents: u32 = 0u32
+    let _ = provide { WasiP1Sys } {
+        WasiP1Sys.poll_oneoff(subs[..], mut events[..], 1u32, mut nevents)
+    }
+}
+
+/// Fill `buf` with cryptographically secure random bytes from `random_get`.
+pub fn std.rt.wasi_p1_random_bytes(mut buf: [u8]) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if buf.len() == 0u64 { return }
+    let err = provide { WasiP1Sys } { WasiP1Sys.random_get(mut buf) }
+    wasi_p1_check(err)?
+}
+
+/// Poll one descriptor for read (`events & 1 != 0`) / write (`events & 2 != 0`) readiness with an
+/// optional relative timeout in nanoseconds (`timeout_ns < 0` waits indefinitely, `0` polls
+/// immediately). Returns a readiness bitmask (`1` = readable, `2` = writable).
+pub fn std.rt.wasi_p1_poll_fd(fd: i32, events_mask: u8, timeout_ns: i64) -> u8 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let subs: Vec<WasiSubscription> = []
+    if (events_mask & 1u8) != 0u8 {
+        subs.push(WasiSubscription {
+            userdata: 1u64,
+            tag: WASI_EVENTTYPE_FD_READ,
+            _pad: [0u8; 7],
+            u0: fd.to_u32().to_u64(),
+            u1: 0u64, u2: 0u64, u3: 0u64,
+        })
+    }
+    if (events_mask & 2u8) != 0u8 {
+        subs.push(WasiSubscription {
+            userdata: 2u64,
+            tag: WASI_EVENTTYPE_FD_WRITE,
+            _pad: [0u8; 7],
+            u0: fd.to_u32().to_u64(),
+            u1: 0u64, u2: 0u64, u3: 0u64,
+        })
+    }
+    if timeout_ns >= 0i64 {
+        subs.push(WasiSubscription {
+            userdata: 3u64,
+            tag: WASI_EVENTTYPE_CLOCK,
+            _pad: [0u8; 7],
+            u0: WASI_CLOCKID_MONOTONIC.to_u64(),
+            u1: timeout_ns.to_u64(),
+            u2: 1u64,
+            u3: 0u64,
+        })
+    }
+    if subs.len() == 0u64 { return 0u8 }
+    let nsub = subs.len().to_u32()
+    let events: Vec<WasiEvent> = Vec.filled(subs.len(), wasi_empty_event())
+    let nevents: u32 = 0u32
+    let err = provide { WasiP1Sys } {
+        WasiP1Sys.poll_oneoff(subs[..], mut events[..], nsub, mut nevents)
+    }
+    wasi_p1_check(err)?
+    let out: u8 = 0u8
+    for i in 0..nevents.to_u64() {
+        let ev = events[i]
+        if ev.error != 0u16 && (ev.userdata == 1u64 || ev.userdata == 2u64) {
+            wasi_p1_check(ev.error.to_u32())?
+        }
+        if ev.userdata == 1u64 { out = out | 1u8 }
+        if ev.userdata == 2u64 { out = out | 2u8 }
+    }
+    out
+}
+
+/// Poll a list of `std.sys.PollReg` registrations via WASI Preview 1 `poll_oneoff`, appending
+/// ready `std.sys.PollEvent`s into `out` and returning the count appended.
+pub fn std.rt.wasi_p1_poll_regs(regs: [std.sys.PollReg], mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let subs: Vec<WasiSubscription> = []
+    // Encode `(reg_index << 1) | dir` (`0` = read, `1` = write) in userdata; `u64.MAX` is clock.
+    for i in 0..regs.len() {
+        let r = regs[i]
+        if r.fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+        if r.interest.contains(std.sys.InterestFlag.Readable) {
+            subs.push(WasiSubscription {
+                userdata: (i << 1u64),
+                tag: WASI_EVENTTYPE_FD_READ,
+                _pad: [0u8; 7],
+                u0: r.fd.to_u32().to_u64(),
+                u1: 0u64, u2: 0u64, u3: 0u64,
+            })
+        }
+        if r.interest.contains(std.sys.InterestFlag.Writable) {
+            subs.push(WasiSubscription {
+                userdata: (i << 1u64) | 1u64,
+                tag: WASI_EVENTTYPE_FD_WRITE,
+                _pad: [0u8; 7],
+                u0: r.fd.to_u32().to_u64(),
+                u1: 0u64, u2: 0u64, u3: 0u64,
+            })
+        }
+    }
+    if timeout_ns is std.Option.Some { value: ns } {
+        subs.push(WasiSubscription {
+            userdata: std.u64.MAX,
+            tag: WASI_EVENTTYPE_CLOCK,
+            _pad: [0u8; 7],
+            u0: WASI_CLOCKID_MONOTONIC.to_u64(),
+            u1: ns,
+            u2: 1u64,
+            u3: 0u64,
+        })
+    }
+    if subs.len() == 0u64 { return 0u64 }
+    let nsub = subs.len().to_u32()
+    let events: Vec<WasiEvent> = Vec.filled(subs.len(), wasi_empty_event())
+    let nevents: u32 = 0u32
+    let err = provide { WasiP1Sys } {
+        WasiP1Sys.poll_oneoff(subs[..], mut events[..], nsub, mut nevents)
+    }
+    wasi_p1_check(err)?
+    let before = out.len()
+    for i in 0..nevents.to_u64() {
+        let ev = events[i]
+        if ev.userdata == std.u64.MAX { continue }
+        let idx = ev.userdata >> 1u64
+        if idx >= regs.len() { continue }
+        let is_wr = (ev.userdata & 1u64) != 0u64
+        let hangup = (ev.flags & 1u16) != 0u16
+        let has_err = ev.error != 0u16
+        out.push(std.sys.PollEvent {
+            token: regs[idx].token,
+            readable: !is_wr || has_err,
+            writable: is_wr || has_err,
+            hangup,
+            error: has_err,
+        })
+    }
+    out.len() - before
+}

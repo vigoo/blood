@@ -1,0 +1,428 @@
+/// Generated WIT world bindings for `wasi:cli/pal-imports@0.3.0`.
+namespace std.wasi_p3;
+
+pub struct Instant {
+    pub seconds: i64,
+    pub nanoseconds: u32,
+}
+
+pub linear struct TerminalInput {
+    priv handle: u32,
+}
+
+pub fn TerminalInput.raw_handle(r: TerminalInput) -> u32 { r.handle }
+pub fn TerminalInput.from_raw_handle(handle: u32) -> TerminalInput { TerminalInput { handle } }
+pub fn TerminalInput.into_raw_handle(move r: TerminalInput) -> u32 {
+    let TerminalInput { handle } = move r
+    handle
+}
+pub fn TerminalInput.close(move r: TerminalInput) {
+    let TerminalInput { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiCliTerminalInput030 } { RawWasiCliTerminalInput030.drop_terminal_input(handle) }
+    }
+}
+
+pub linear struct TerminalOutput {
+    priv handle: u32,
+}
+
+pub fn TerminalOutput.raw_handle(r: TerminalOutput) -> u32 { r.handle }
+pub fn TerminalOutput.from_raw_handle(handle: u32) -> TerminalOutput { TerminalOutput { handle } }
+pub fn TerminalOutput.into_raw_handle(move r: TerminalOutput) -> u32 {
+    let TerminalOutput { handle } = move r
+    handle
+}
+pub fn TerminalOutput.close(move r: TerminalOutput) {
+    let TerminalOutput { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiCliTerminalOutput030 } { RawWasiCliTerminalOutput030.drop_terminal_output(handle) }
+    }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiClocksMonotonicClock030 {
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "now")
+    fn now() -> i64;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "get-resolution")
+    fn get_resolution() -> i64;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-until")
+    fn wait_until_async(p0: i64) -> i32;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-for")
+    fn wait_for_async(p0: i64) -> i32;
+}
+
+pub service MonotonicClock {
+    fn now() -> u64;
+    fn get_resolution() -> u64;
+    fn wait_until(when: u64);
+    fn wait_for(how_long: u64);
+}
+
+pub layer MonotonicClockLive: MonotonicClock {
+    fn now() -> u64 {
+    let __raw_ret_3 = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.now() }
+    let __lf_4 = (__raw_ret_3).to_u64()
+    __lf_4
+    }
+    fn get_resolution() -> u64 {
+    let __raw_ret_8 = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.get_resolution() }
+    let __lf_9 = (__raw_ret_8).to_u64()
+    __lf_9
+    }
+    fn wait_until(when: u64) {
+    let __st = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_until_async((when).to_i64()) }
+    let (__code, __sub) = std.wasm.p3.decode_subtask_result(__st.to_u32())
+    if !(__code is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__sub)
+    }
+    }
+    fn wait_for(how_long: u64) {
+    let __st = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_for_async((how_long).to_i64()) }
+    let (__code, __sub) = std.wasm.p3.decode_subtask_result(__st.to_u32())
+    if !(__code is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__sub)
+    }
+    }
+}
+
+pub fn monotonic_clock_now() -> u64 {
+    provide { MonotonicClockLive } { MonotonicClock.now() }
+}
+
+pub fn monotonic_clock_get_resolution() -> u64 {
+    provide { MonotonicClockLive } { MonotonicClock.get_resolution() }
+}
+
+pub fn monotonic_clock_wait_until(when: u64) {
+    provide { MonotonicClockLive } { MonotonicClock.wait_until(when) }
+}
+
+pub fn monotonic_clock_wait_for(how_long: u64) {
+    provide { MonotonicClockLive } { MonotonicClock.wait_for(how_long) }
+}
+
+/// Start an `[async-lower]wait-for` subtask without blocking, returning its subtask handle (or `0` if already completed).
+pub fn monotonic_clock_start_wait_for(how_long: u64) -> u32 {
+    if !(std.os.wasm_env() is .WasiP3) { return 0u32 }
+    let raw = provide { RawWasiClocksMonotonicClock030 } { RawWasiClocksMonotonicClock030.wait_for_async(how_long.to_i64()) }
+    let (code, sub) = std.wasm.p3.decode_subtask_result(raw.to_u32())
+    if code is std.wasm.p3.SubtaskStatus.Returned { 0u32 } else { sub }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiClocksSystemClock030 {
+    @wasm_import("wasi:clocks/system-clock@0.3.0", "now")
+    fn now(p0: i32);
+    @wasm_import("wasi:clocks/system-clock@0.3.0", "get-resolution")
+    fn get_resolution() -> i64;
+}
+
+pub service SystemClock {
+    fn now() -> Instant;
+    fn get_resolution() -> u64;
+}
+
+pub layer SystemClockLive: SystemClock {
+    fn now() -> Instant {
+    let __ret_18 = std.wasm.cabi.Block.alloc_zeroed(16u64, 8u64)
+    defer __ret_18.free()
+    provide { RawWasiClocksSystemClock030 } { RawWasiClocksSystemClock030.now(__ret_18.ptr32().to_i32()) }
+    let __rsl_19 = __ret_18.slice()
+    let __ld_21 = (try __rsl_19.read_i64((0u64) + 0u64)).ok() ?? 0i64
+    let __ld_22 = (try __rsl_19.read_u32_le((0u64) + 8u64)).ok() ?? 0u32
+    let __ld_20 = Instant { seconds: __ld_21, nanoseconds: __ld_22 }
+    __ld_20
+    }
+    fn get_resolution() -> u64 {
+    let __raw_ret_26 = provide { RawWasiClocksSystemClock030 } { RawWasiClocksSystemClock030.get_resolution() }
+    let __lf_27 = (__raw_ret_26).to_u64()
+    __lf_27
+    }
+}
+
+pub fn system_clock_now() -> Instant {
+    provide { SystemClockLive } { SystemClock.now() }
+}
+
+pub fn system_clock_get_resolution() -> u64 {
+    provide { SystemClockLive } { SystemClock.get_resolution() }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiRandomRandom030 {
+    @wasm_import("wasi:random/random@0.3.0", "get-random-bytes")
+    fn get_random_bytes(p0: i64, p1: i32);
+    @wasm_import("wasi:random/random@0.3.0", "get-random-u64")
+    fn get_random_u64() -> i64;
+}
+
+pub service Random {
+    fn get_random_bytes(max_len: u64) -> Vec<u8>;
+    fn get_random_u64() -> u64;
+}
+
+pub layer RandomLive: Random {
+    fn get_random_bytes(max_len: u64) -> Vec<u8> {
+    let __ret_30 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_30.free()
+    provide { RawWasiRandomRandom030 } { RawWasiRandomRandom030.get_random_bytes((max_len).to_i64(), __ret_30.ptr32().to_i32()) }
+    let __rsl_31 = __ret_30.slice()
+    let __lp_33 = (try __rsl_31.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_34 = (try __rsl_31.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_32 = std.wasm.cabi.lift_bytes(__lp_33, __ll_34)
+    std.wasm.cabi.free_raw32(__lp_33, __ll_34)
+    __ld_32
+    }
+    fn get_random_u64() -> u64 {
+    let __raw_ret_38 = provide { RawWasiRandomRandom030 } { RawWasiRandomRandom030.get_random_u64() }
+    let __lf_39 = (__raw_ret_38).to_u64()
+    __lf_39
+    }
+}
+
+pub fn random_get_random_bytes(max_len: u64) -> Vec<u8> {
+    provide { RandomLive } { Random.get_random_bytes(max_len) }
+}
+
+pub fn random_get_random_u64() -> u64 {
+    provide { RandomLive } { Random.get_random_u64() }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliEnvironment030 {
+    @wasm_import("wasi:cli/environment@0.3.0", "get-environment")
+    fn get_environment(p0: i32);
+    @wasm_import("wasi:cli/environment@0.3.0", "get-arguments")
+    fn get_arguments(p0: i32);
+    @wasm_import("wasi:cli/environment@0.3.0", "get-initial-cwd")
+    fn get_initial_cwd(p0: i32);
+}
+
+pub service Environment {
+    fn get_environment() -> Vec<(str, str)>;
+    fn get_arguments() -> Vec<str>;
+    fn get_initial_cwd() -> Option<str>;
+}
+
+pub layer EnvironmentLive: Environment {
+    fn get_environment() -> Vec<(str, str)> {
+    let __ret_42 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_42.free()
+    provide { RawWasiCliEnvironment030 } { RawWasiCliEnvironment030.get_environment(__ret_42.ptr32().to_i32()) }
+    let __rsl_43 = __ret_42.slice()
+    let __lp_45 = (try __rsl_43.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_46 = (try __rsl_43.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_44: Vec<(str, str)> = Vec.with_capacity(__ll_46.to_u64())
+    let __esl_47 = std.wasm.cabi.Slice.from_raw32(__lp_45, __ll_46 * 16u32)
+    for __i_48 in 0..__ll_46.to_u64() {
+        let __sp_51 = (try __esl_47.read_u32_le((__i_48 * 16u64) + 0u64)).ok() ?? 0u32
+        let __sl_52 = (try __esl_47.read_u32_le(((__i_48 * 16u64) + 0u64) + 4u64)).ok() ?? 0u32
+        let __ld_50 = (try std.wasm.cabi.lift_str(__sp_51, __sl_52)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_51, __sl_52)
+        let __sp_54 = (try __esl_47.read_u32_le((__i_48 * 16u64) + 8u64)).ok() ?? 0u32
+        let __sl_55 = (try __esl_47.read_u32_le(((__i_48 * 16u64) + 8u64) + 4u64)).ok() ?? 0u32
+        let __ld_53 = (try std.wasm.cabi.lift_str(__sp_54, __sl_55)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_54, __sl_55)
+        let __ld_49 = (__ld_50, __ld_53)
+        __ld_44.push(__ld_49)
+    }
+    std.wasm.cabi.free_raw32(__lp_45, __ll_46 * 16u32)
+    __ld_44
+    }
+    fn get_arguments() -> Vec<str> {
+    let __ret_58 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_58.free()
+    provide { RawWasiCliEnvironment030 } { RawWasiCliEnvironment030.get_arguments(__ret_58.ptr32().to_i32()) }
+    let __rsl_59 = __ret_58.slice()
+    let __lp_61 = (try __rsl_59.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_62 = (try __rsl_59.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_60: Vec<str> = Vec.with_capacity(__ll_62.to_u64())
+    let __esl_63 = std.wasm.cabi.Slice.from_raw32(__lp_61, __ll_62 * 8u32)
+    for __i_64 in 0..__ll_62.to_u64() {
+        let __sp_66 = (try __esl_63.read_u32_le(__i_64 * 8u64)).ok() ?? 0u32
+        let __sl_67 = (try __esl_63.read_u32_le((__i_64 * 8u64) + 4u64)).ok() ?? 0u32
+        let __ld_65 = (try std.wasm.cabi.lift_str(__sp_66, __sl_67)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_66, __sl_67)
+        __ld_60.push(__ld_65)
+    }
+    std.wasm.cabi.free_raw32(__lp_61, __ll_62 * 8u32)
+    __ld_60
+    }
+    fn get_initial_cwd() -> Option<str> {
+    let __ret_70 = std.wasm.cabi.Block.alloc_zeroed(12u64, 4u64)
+    defer __ret_70.free()
+    provide { RawWasiCliEnvironment030 } { RawWasiCliEnvironment030.get_initial_cwd(__ret_70.ptr32().to_i32()) }
+    let __rsl_71 = __ret_70.slice()
+    let __disc_73 = ((try __rsl_71.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_72: Option<str> = if __disc_73 == 0u32 {
+        Option.None
+    } else {
+        let __sp_75 = (try __rsl_71.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __sl_76 = (try __rsl_71.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_74 = (try std.wasm.cabi.lift_str(__sp_75, __sl_76)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_75, __sl_76)
+        Option.Some(__ld_74)
+    }
+    __ld_72
+    }
+}
+
+pub fn environment_get_environment() -> Vec<(str, str)> {
+    provide { EnvironmentLive } { Environment.get_environment() }
+}
+
+pub fn environment_get_arguments() -> Vec<str> {
+    provide { EnvironmentLive } { Environment.get_arguments() }
+}
+
+pub fn environment_get_initial_cwd() -> Option<str> {
+    provide { EnvironmentLive } { Environment.get_initial_cwd() }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliExit030 {
+    @wasm_import("wasi:cli/exit@0.3.0", "exit")
+    fn exit(p0: i32);
+    @wasm_import("wasi:cli/exit@0.3.0", "exit-with-code")
+    fn exit_with_code(p0: i32);
+}
+
+pub service Exit {
+    fn exit(status: Result<(), ()>);
+    fn exit_with_code(status_code: u8);
+}
+
+pub layer ExitLive: Exit {
+    fn exit(status: Result<(), ()>) {
+    let __rs_79: i32 = 0i32
+    match status {
+        Result.Ok(__okv_80) => {
+            __rs_79 = 0i32
+            let _ = __okv_80
+        }
+        Result.Err(__errv_81) => {
+            __rs_79 = 1i32
+            let _ = __errv_81
+        }
+    }
+    provide { RawWasiCliExit030 } { RawWasiCliExit030.exit(__rs_79) }
+    }
+    fn exit_with_code(status_code: u8) {
+    provide { RawWasiCliExit030 } { RawWasiCliExit030.exit_with_code((status_code).to_i32()) }
+    }
+}
+
+pub fn exit_exit(status: Result<(), ()>) {
+    provide { ExitLive } { Exit.exit(status) }
+}
+
+pub fn exit_exit_with_code(status_code: u8) {
+    provide { ExitLive } { Exit.exit_with_code(status_code) }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliTerminalInput030 {
+    @wasm_import("wasi:cli/terminal-input@0.3.0", "[resource-drop]terminal-input")
+    fn drop_terminal_input(handle: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliTerminalOutput030 {
+    @wasm_import("wasi:cli/terminal-output@0.3.0", "[resource-drop]terminal-output")
+    fn drop_terminal_output(handle: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliTerminalStdin030 {
+    @wasm_import("wasi:cli/terminal-stdin@0.3.0", "get-terminal-stdin")
+    fn get_terminal_stdin(p0: i32);
+}
+
+pub service TerminalStdin {
+    fn get_terminal_stdin() -> Option<TerminalInput>;
+}
+
+pub layer TerminalStdinLive: TerminalStdin {
+    fn get_terminal_stdin() -> Option<TerminalInput> {
+    let __ret_88 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_88.free()
+    provide { RawWasiCliTerminalStdin030 } { RawWasiCliTerminalStdin030.get_terminal_stdin(__ret_88.ptr32().to_i32()) }
+    let __rsl_89 = __ret_88.slice()
+    let __disc_91 = ((try __rsl_89.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_90: Option<TerminalInput> = if __disc_91 == 0u32 {
+        Option.None
+    } else {
+        let __ld_92 = TerminalInput.from_raw_handle((try __rsl_89.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Option.Some(move __ld_92)
+    }
+    move __ld_90
+    }
+}
+
+pub fn terminal_stdin_get_terminal_stdin() -> Option<TerminalInput> {
+    provide { TerminalStdinLive } { TerminalStdin.get_terminal_stdin() }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliTerminalStdout030 {
+    @wasm_import("wasi:cli/terminal-stdout@0.3.0", "get-terminal-stdout")
+    fn get_terminal_stdout(p0: i32);
+}
+
+pub service TerminalStdout {
+    fn get_terminal_stdout() -> Option<TerminalOutput>;
+}
+
+pub layer TerminalStdoutLive: TerminalStdout {
+    fn get_terminal_stdout() -> Option<TerminalOutput> {
+    let __ret_95 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_95.free()
+    provide { RawWasiCliTerminalStdout030 } { RawWasiCliTerminalStdout030.get_terminal_stdout(__ret_95.ptr32().to_i32()) }
+    let __rsl_96 = __ret_95.slice()
+    let __disc_98 = ((try __rsl_96.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_97: Option<TerminalOutput> = if __disc_98 == 0u32 {
+        Option.None
+    } else {
+        let __ld_99 = TerminalOutput.from_raw_handle((try __rsl_96.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Option.Some(move __ld_99)
+    }
+    move __ld_97
+    }
+}
+
+pub fn terminal_stdout_get_terminal_stdout() -> Option<TerminalOutput> {
+    provide { TerminalStdoutLive } { TerminalStdout.get_terminal_stdout() }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiCliTerminalStderr030 {
+    @wasm_import("wasi:cli/terminal-stderr@0.3.0", "get-terminal-stderr")
+    fn get_terminal_stderr(p0: i32);
+}
+
+pub service TerminalStderr {
+    fn get_terminal_stderr() -> Option<TerminalOutput>;
+}
+
+pub layer TerminalStderrLive: TerminalStderr {
+    fn get_terminal_stderr() -> Option<TerminalOutput> {
+    let __ret_102 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_102.free()
+    provide { RawWasiCliTerminalStderr030 } { RawWasiCliTerminalStderr030.get_terminal_stderr(__ret_102.ptr32().to_i32()) }
+    let __rsl_103 = __ret_102.slice()
+    let __disc_105 = ((try __rsl_103.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_104: Option<TerminalOutput> = if __disc_105 == 0u32 {
+        Option.None
+    } else {
+        let __ld_106 = TerminalOutput.from_raw_handle((try __rsl_103.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Option.Some(move __ld_106)
+    }
+    move __ld_104
+    }
+}
+
+pub fn terminal_stderr_get_terminal_stderr() -> Option<TerminalOutput> {
+    provide { TerminalStderrLive } { TerminalStderr.get_terminal_stderr() }
+}
+

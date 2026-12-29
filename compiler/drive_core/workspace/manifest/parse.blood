@@ -186,6 +186,21 @@ pub struct Grant {
     allow_callbacks: Vec<str> = []
 }
 
+/// One external WIT world/package or `.wasm` component entry declared in `package.blood` (`wit: [Wit { ... }]`).
+///
+/// The compiler resolves `path` (a `.wit` file, a WIT directory with `deps/`, or a compiled `.wasm`
+/// component binary) at checkout/ingest time, generates typed Blood bindings in memory, and packages
+/// the component automatically. Set `invert: true` when pointing to a compiled provider `.wasm`
+/// component whose exports you want to import and call.
+@derive(Eq)
+pub struct WitSpec {
+    pub path: str
+    pub world: Option<str> = .None
+    pub ns: str = ""
+    pub target: str = ""
+    pub invert: bool = false
+}
+
 /// A package: what it is called, what it may do, and what it depends on. `trust` is a claim
 /// only the root `workspace.blood` vouches for (`pkg_table`); a lone package is `User`.
 /// `caps` and `test_caps` are optional (Model B): a local package that writes neither derives its
@@ -215,6 +230,8 @@ pub struct PackageManifest {
     /// Optional root-only Blood compiler version pin (`X.Y.Z`, no leading `v`).
     /// Allowed only on standalone `package.blood`; rejected when `workspace.blood` is present.
     toolchain: str = ""
+    /// Declarative external WIT worlds/packages ingested at compile time (`wit: [Wit { ... }]`).
+    pub wit: Vec<WitSpec> = []
 }
 
 /// A workspace: the packages a bare command sees, the optional default subset of member paths,
@@ -1099,15 +1116,77 @@ priv fn pkg_name_text(tree: blood.Surface, id: blood.SurfaceExprId) -> str fails
     v
 }
 
+priv fn pkg_wit_path_has_dotdot(p: str) -> bool {
+    for seg in p.split("/") {
+        if seg == ".." { break true }
+    } else { false }
+}
+
+priv fn pkg_wit_ns_ok(ns: str) -> bool {
+    for seg in ns.split(".") {
+        if seg == "" { return false }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            let ok_ch = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok_ch || (i == 0 && b >= 48u8 && b <= 57u8) { return false }
+        }
+    }
+    true
+}
+
+priv fn pkg_wit_spec(tree: blood.Surface, id: blood.SurfaceExprId) -> WitSpec fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Wit", ["path", "world", "ns", "target", "invert"])?
+    let path_id = pkg_need(tree, id, fields, "Wit", "path")?
+    let path = pkg_text(tree, path_id, "path")?
+    if path.trim() == "" || !pkg_plain_bytes(path) || path.starts_with("/") || path.contains("\\") || pkg_wit_path_has_dotdot(path) {
+        fail ManifestError.WrongShape {
+            at: tree.exprs[path_id.index()].span,
+            field: "path",
+            want: "a relative .wit file, WIT directory, or .wasm component path inside the package (no leading `/`, `\\`, or `..`)",
+        }
+    }
+    let world: Option<str> = match pkg_field(fields, "world") {
+        Option.Some(wid) => {
+            let w = pkg_text(tree, wid, "world")?
+            if w.trim() == "" {
+                fail ManifestError.WrongShape { at: tree.exprs[wid.index()].span, field: "world", want: "a non-empty WIT world name" }
+            }
+            Option.Some(w)
+        }
+        Option.None => Option.None
+    }
+    let ns = pkg_text_or(tree, fields, "ns", "")?
+    if ns != "" && !pkg_wit_ns_ok(ns) {
+        let nid = pkg_field(fields, "ns") ?? id
+        fail ManifestError.WrongShape {
+            at: tree.exprs[nid.index()].span,
+            field: "ns",
+            want: "a dotted Blood namespace like \"my_pkg.wit\"",
+        }
+    }
+    let target = pkg_text_or(tree, fields, "target", "")?
+    if target != "" && target != "wasip2" && target != "wasip3" && target != "wasm32-wasip2" && target != "wasm32-wasip3" {
+        let tid = pkg_field(fields, "target") ?? id
+        fail ManifestError.WrongShape {
+            at: tree.exprs[tid.index()].span,
+            field: "target",
+            want: "\"wasip2\" or \"wasip3\"",
+        }
+    }
+    let invert = pkg_flag(tree, fields, "invert")?
+    WitSpec { path, world, ns, target, invert }
+}
+
 /// One `Package { .. }` value. A dep name written twice (including across `deps` and `test_deps`)
 /// is refused so each manifest gives one canonical edge per dependency name.
 priv fn pkg_package(tree: blood.Surface, id: blood.SurfaceExprId) -> PackageManifest fails { ManifestError } {
-    let fields = pkg_fields(tree, id, "Package", ["name", "trust", "version", "src", "entry", "caps", "test_caps", "ffi", "windows", "batches", "unloaded", "deps", "test_deps", "grants", "toolchain"])?
+    let fields = pkg_fields(tree, id, "Package", ["name", "trust", "version", "src", "entry", "caps", "test_caps", "ffi", "windows", "batches", "unloaded", "deps", "test_deps", "grants", "toolchain", "wit"])?
     let deps = pkg_dep_list(tree, fields, "deps", Set.new<str>())?
     let dep_names = Set.new<str>()
     for d in deps { let _ = dep_names.insert_str_view(d.name) }
     let test_deps = pkg_dep_list(tree, fields, "test_deps", dep_names)?
     let grants = pkg_grants(tree, fields)?
+    let wit: Vec<WitSpec> = [pkg_wit_spec(tree, it)? for it in pkg_list(tree, fields, "wit", "a list of Wit")?]
     PackageManifest {
         name: pkg_name_text(tree, pkg_need(tree, id, fields, "Package", "name")?)?,
         trust: pkg_trust(tree, fields)?,
@@ -1124,6 +1203,7 @@ priv fn pkg_package(tree: blood.Surface, id: blood.SurfaceExprId) -> PackageMani
         test_deps,
         grants,
         toolchain: pkg_toolchain_field(tree, fields)?,
+        wit,
     }
 }
 

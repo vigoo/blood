@@ -72,7 +72,9 @@ pub fn std.sys.uts_nodename(name: std.os.UtsName) -> str fails { std.Malformed }
 /// (`std.os.Argv`).
 pub layer std.sys.SystemEnv: std.sys.Env {
     fn var(name: str) -> std.Option<str> {
-        if std.os.target() is .Windows {
+        if std.os.target() is .Wasm {
+            std.rt.wasi_env_var(name)
+        } else if std.os.target() is .Windows {
             try {
                 std.Option.Some { value: win_env_var(name)? }
             } catch {
@@ -87,7 +89,9 @@ pub layer std.sys.SystemEnv: std.sys.Env {
         }
     }
     fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
-        if std.os.target() is .Windows {
+        if std.os.target() is .Wasm {
+            std.rt.wasi_env_var_bytes(name)
+        } else if std.os.target() is .Windows {
             std.rt.env_live_var_bytes(name)
         } else {
             os_env_bytes_raw(name)
@@ -314,6 +318,10 @@ priv fn write_stdio(
     mut written: u64,
 ) fails { std.sys.IoError } requires written == 0 {
     if bytes.len() == 0 { return }
+    if std.os.target() is .Wasm {
+        wasi_stdio_write(stdio_output_fd(output), stdio_output_label(output), bytes, mut written)?
+        return
+    }
     let tok = stdio_enter_blocking()
     defer std.rt.exit_blocking(tok)
     try {
@@ -361,6 +369,7 @@ priv shareable extern service std.sys.StdioSys {
 /// `is_tty` and zero-length calls.
 pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm { return wasi_stdio_read(std.sys.READ_SPARE, mut into)? }
         let tok = stdio_enter_blocking();
         defer std.rt.exit_blocking(tok);
         if std.os.target() is .Windows {
@@ -402,6 +411,8 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn is_tty(fd: i32) -> bool {
         if fd < 0 {
             false
+        } else if std.os.target() is .Wasm {
+            wasi_stdio_is_tty(fd)
         } else if std.os.target() is .Windows {
             win_is_tty(fd)
         } else {
@@ -410,6 +421,10 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
     }
     fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         if max_bytes == 0u64 { return 0u64 };
+        if std.os.target() is .Wasm {
+            let want: u64 = if max_bytes > std.sys.READ_SPARE { std.sys.READ_SPARE } else { max_bytes }
+            return wasi_stdio_read(want, mut into)?
+        }
         if std.os.target() is .Windows {
             let tok = stdio_enter_blocking();
             defer std.rt.exit_blocking(tok);
@@ -1064,6 +1079,7 @@ pub fn std.sys.Tty.prompt_no_echo(
 /// `GetConsoleMode`/`SetConsoleMode`/`GetConsoleScreenBufferInfo` on Windows.
 pub layer std.sys.Tty.Live: std.sys.Tty {
     fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") }
         try {
             provide { std.os.Libc } { std.os.term_winsize(fd.raw)? }
         } catch {

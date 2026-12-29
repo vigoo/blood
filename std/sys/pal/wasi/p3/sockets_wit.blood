@@ -1,0 +1,1203 @@
+/// Generated WIT world bindings for `wasi:pal/sock-imports@0.3.0`.
+namespace std.wasi_p3_sock;
+
+pub enum SocketsTypesErrorCode {
+    AccessDenied,
+    NotSupported,
+    InvalidArgument,
+    OutOfMemory,
+    Timeout,
+    InvalidState,
+    AddressNotBindable,
+    AddressInUse,
+    RemoteUnreachable,
+    ConnectionRefused,
+    ConnectionBroken,
+    ConnectionReset,
+    ConnectionAborted,
+    DatagramTooLarge,
+    Other { value: Option<str> },
+}
+
+@derive(std.Eq, Copy)
+pub enum IpAddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+pub enum IpAddress {
+    Ipv4 { value: (u8, u8, u8, u8) },
+    Ipv6 { value: (u16, u16, u16, u16, u16, u16, u16, u16) },
+}
+
+pub struct Ipv4SocketAddress {
+    pub port: u16,
+    pub address: (u8, u8, u8, u8),
+}
+
+pub struct Ipv6SocketAddress {
+    pub port: u16,
+    pub flow_info: u32,
+    pub address: (u16, u16, u16, u16, u16, u16, u16, u16),
+    pub scope_id: u32,
+}
+
+pub enum IpSocketAddress {
+    Ipv4 { value: Ipv4SocketAddress },
+    Ipv6 { value: Ipv6SocketAddress },
+}
+
+pub linear struct TcpSocket {
+    priv handle: u32,
+}
+
+pub fn TcpSocket.raw_handle(r: TcpSocket) -> u32 { r.handle }
+pub fn TcpSocket.from_raw_handle(handle: u32) -> TcpSocket { TcpSocket { handle } }
+pub fn TcpSocket.into_raw_handle(move r: TcpSocket) -> u32 {
+    let TcpSocket { handle } = move r
+    handle
+}
+pub fn TcpSocket.close(move r: TcpSocket) {
+    let TcpSocket { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.drop_tcp_socket(handle) }
+    }
+}
+
+pub linear struct UdpSocket {
+    priv handle: u32,
+}
+
+pub fn UdpSocket.raw_handle(r: UdpSocket) -> u32 { r.handle }
+pub fn UdpSocket.from_raw_handle(handle: u32) -> UdpSocket { UdpSocket { handle } }
+pub fn UdpSocket.into_raw_handle(move r: UdpSocket) -> u32 {
+    let UdpSocket { handle } = move r
+    handle
+}
+pub fn UdpSocket.close(move r: UdpSocket) {
+    let UdpSocket { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.drop_udp_socket(handle) }
+    }
+}
+
+pub enum SocketsIpNameLookupErrorCode {
+    AccessDenied,
+    InvalidArgument,
+    NameUnresolvable,
+    TemporaryResolverFailure,
+    PermanentResolverFailure,
+    Other { value: Option<str> },
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiSocketsTypes030 {
+    @wasm_import("wasi:sockets/types@0.3.0", "[static]tcp-socket.create")
+    fn tcp_socket_create(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.bind")
+    fn tcp_socket_bind(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32, p8: i32, p9: i32, p10: i32, p11: i32, p12: i32, p13: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[async-lower][method]tcp-socket.connect")
+    fn async_tcp_socket_connect(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.listen")
+    fn tcp_socket_listen(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.send")
+    fn tcp_socket_send(p0: i32, p1: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.receive")
+    fn tcp_socket_receive(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-local-address")
+    fn tcp_socket_get_local_address(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-remote-address")
+    fn tcp_socket_get_remote_address(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-is-listening")
+    fn tcp_socket_get_is_listening(p0: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-address-family")
+    fn tcp_socket_get_address_family(p0: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-listen-backlog-size")
+    fn tcp_socket_set_listen_backlog_size(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-keep-alive-enabled")
+    fn tcp_socket_get_keep_alive_enabled(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-keep-alive-enabled")
+    fn tcp_socket_set_keep_alive_enabled(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-keep-alive-idle-time")
+    fn tcp_socket_get_keep_alive_idle_time(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-keep-alive-idle-time")
+    fn tcp_socket_set_keep_alive_idle_time(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-keep-alive-interval")
+    fn tcp_socket_get_keep_alive_interval(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-keep-alive-interval")
+    fn tcp_socket_set_keep_alive_interval(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-keep-alive-count")
+    fn tcp_socket_get_keep_alive_count(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-keep-alive-count")
+    fn tcp_socket_set_keep_alive_count(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-hop-limit")
+    fn tcp_socket_get_hop_limit(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-hop-limit")
+    fn tcp_socket_set_hop_limit(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-receive-buffer-size")
+    fn tcp_socket_get_receive_buffer_size(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-receive-buffer-size")
+    fn tcp_socket_set_receive_buffer_size(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.get-send-buffer-size")
+    fn tcp_socket_get_send_buffer_size(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]tcp-socket.set-send-buffer-size")
+    fn tcp_socket_set_send_buffer_size(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[static]udp-socket.create")
+    fn udp_socket_create(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.bind")
+    fn udp_socket_bind(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32, p8: i32, p9: i32, p10: i32, p11: i32, p12: i32, p13: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.connect")
+    fn udp_socket_connect(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32, p8: i32, p9: i32, p10: i32, p11: i32, p12: i32, p13: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.disconnect")
+    fn udp_socket_disconnect(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[async-lower][method]udp-socket.send")
+    fn async_udp_socket_send(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[async-lower][method]udp-socket.receive")
+    fn async_udp_socket_receive(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-local-address")
+    fn udp_socket_get_local_address(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-remote-address")
+    fn udp_socket_get_remote_address(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-address-family")
+    fn udp_socket_get_address_family(p0: i32) -> i32;
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-unicast-hop-limit")
+    fn udp_socket_get_unicast_hop_limit(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.set-unicast-hop-limit")
+    fn udp_socket_set_unicast_hop_limit(p0: i32, p1: i32, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-receive-buffer-size")
+    fn udp_socket_get_receive_buffer_size(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.set-receive-buffer-size")
+    fn udp_socket_set_receive_buffer_size(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.get-send-buffer-size")
+    fn udp_socket_get_send_buffer_size(p0: i32, p1: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[method]udp-socket.set-send-buffer-size")
+    fn udp_socket_set_send_buffer_size(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[resource-drop]tcp-socket")
+    fn drop_tcp_socket(handle: u32);
+    @wasm_import("wasi:sockets/types@0.3.0", "[resource-drop]udp-socket")
+    fn drop_udp_socket(handle: u32);
+}
+
+pub fn TcpSocket.create(address_family: IpAddressFamily) -> Result<TcpSocket, SocketsTypesErrorCode> {
+    let __ed_2: i32 = match address_family {
+        IpAddressFamily.Ipv4 => 0i32
+        IpAddressFamily.Ipv6 => 1i32
+    }
+    let __ret_3 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_3.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_create(__ed_2, __ret_3.ptr32().to_i32()) }
+    let __rsl_4 = __ret_3.slice()
+    let __disc_6 = ((try __rsl_4.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_5: Result<TcpSocket, SocketsTypesErrorCode> = if __disc_6 == 0u32 {
+        let __ld_7 = TcpSocket.from_raw_handle((try __rsl_4.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_7)
+    } else {
+        let __ld_8 = __cabi_load_t36(__rsl_4, (0u64) + 4u64)
+        Result.Err(__ld_8)
+    }
+    move __ld_5
+}
+
+pub fn TcpSocket.bind(self_res: TcpSocket, local_address: IpSocketAddress) -> Result<(), SocketsTypesErrorCode> {
+    let __vs_17: i32 = 0i32
+    let __vs_18: i32 = 0i32
+    let __vs_19: i32 = 0i32
+    let __vs_20: i32 = 0i32
+    let __vs_21: i32 = 0i32
+    let __vs_22: i32 = 0i32
+    let __vs_23: i32 = 0i32
+    let __vs_24: i32 = 0i32
+    let __vs_25: i32 = 0i32
+    let __vs_26: i32 = 0i32
+    let __vs_27: i32 = 0i32
+    let __vs_28: i32 = 0i32
+    match local_address {
+        IpSocketAddress.Ipv4 { value: __vp_29 } => {
+            __vs_17 = 0i32
+            let (__te_30, __te_31, __te_32, __te_33) = __vp_29.address
+            __vs_18 = (__vp_29.port).to_i32()
+            __vs_19 = (__te_30).to_i32()
+            __vs_20 = (__te_31).to_i32()
+            __vs_21 = (__te_32).to_i32()
+            __vs_22 = (__te_33).to_i32()
+        }
+        IpSocketAddress.Ipv6 { value: __vp_34 } => {
+            __vs_17 = 1i32
+            let (__te_35, __te_36, __te_37, __te_38, __te_39, __te_40, __te_41, __te_42) = __vp_34.address
+            __vs_18 = (__vp_34.port).to_i32()
+            __vs_19 = (__vp_34.flow_info).to_i32()
+            __vs_20 = (__te_35).to_i32()
+            __vs_21 = (__te_36).to_i32()
+            __vs_22 = (__te_37).to_i32()
+            __vs_23 = (__te_38).to_i32()
+            __vs_24 = (__te_39).to_i32()
+            __vs_25 = (__te_40).to_i32()
+            __vs_26 = (__te_41).to_i32()
+            __vs_27 = (__te_42).to_i32()
+            __vs_28 = (__vp_34.scope_id).to_i32()
+        }
+    }
+    let __ret_43 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_43.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_bind((TcpSocket.raw_handle(self_res)).to_i32(), __vs_17, __vs_18, __vs_19, __vs_20, __vs_21, __vs_22, __vs_23, __vs_24, __vs_25, __vs_26, __vs_27, __vs_28, __ret_43.ptr32().to_i32()) }
+    let __rsl_44 = __ret_43.slice()
+    let __disc_46 = ((try __rsl_44.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_45: Result<(), SocketsTypesErrorCode> = if __disc_46 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_47 = __cabi_load_t36(__rsl_44, (0u64) + 4u64)
+        Result.Err(__ld_47)
+    }
+    __ld_45
+}
+
+pub fn TcpSocket.connect(self_res: TcpSocket, remote_address: IpSocketAddress) -> Result<(), SocketsTypesErrorCode> {
+    let __cleanup_48: Vec<(u32, u32)> = []
+    let __pblk_49 = std.wasm.cabi.Block.alloc_zeroed(36u64, 4u64)
+    defer __pblk_49.free()
+    let __psl_50 = __pblk_49.slice()
+    let _ = (try __psl_50.write_u32(0u64, TcpSocket.raw_handle(self_res))).ok()
+    __cabi_store_t_t43(remote_address, __psl_50, 4u64, mut __cleanup_48)
+    let __ret_65 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_65.free()
+    let __ast_66 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.async_tcp_socket_connect(__pblk_49.ptr32().to_i32(), __ret_65.ptr32().to_i32()) }
+    let (__acode_67, __asub_68) = std.wasm.p3.decode_subtask_result(__ast_66.to_u32())
+    if !(__acode_67 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_68)
+    }
+    for (cp, cl) in __cleanup_48 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_69 = __ret_65.slice()
+    let __disc_71 = ((try __rsl_69.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_70: Result<(), SocketsTypesErrorCode> = if __disc_71 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_72 = __cabi_load_t36(__rsl_69, (0u64) + 4u64)
+        Result.Err(__ld_72)
+    }
+    __ld_70
+}
+
+pub fn TcpSocket.listen(self_res: TcpSocket) -> Result<std.wasm.p3.StreamReader<TcpSocket>, SocketsTypesErrorCode> {
+    let __ret_75 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_75.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_listen((TcpSocket.raw_handle(self_res)).to_i32(), __ret_75.ptr32().to_i32()) }
+    let __rsl_76 = __ret_75.slice()
+    let __disc_78 = ((try __rsl_76.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_77: Result<std.wasm.p3.StreamReader<TcpSocket>, SocketsTypesErrorCode> = if __disc_78 == 0u32 {
+        let __ld_79 = std.wasm.p3.StreamReader.wrap<TcpSocket>((try __rsl_76.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_79)
+    } else {
+        let __ld_80 = __cabi_load_t36(__rsl_76, (0u64) + 4u64)
+        Result.Err(__ld_80)
+    }
+    move __ld_77
+}
+
+pub fn TcpSocket.send(self_res: TcpSocket, move data: std.wasm.p3.ByteStreamReader) -> std.wasm.p3.FutureReader<Result<(), SocketsTypesErrorCode>> {
+    let __raw_ret_84 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_send((TcpSocket.raw_handle(self_res)).to_i32(), ((data).into_drop_handle()).to_i32()) }
+    let __lf_85 = std.wasm.p3.FutureReader.wrap<Result<(), SocketsTypesErrorCode>>((__raw_ret_84).to_u32())
+    move __lf_85
+}
+
+pub fn TcpSocket.receive(self_res: TcpSocket) -> (std.wasm.p3.ByteStreamReader, std.wasm.p3.FutureReader<Result<(), SocketsTypesErrorCode>>) {
+    let __ret_88 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_88.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_receive((TcpSocket.raw_handle(self_res)).to_i32(), __ret_88.ptr32().to_i32()) }
+    let __rsl_89 = __ret_88.slice()
+    let __ld_91 = std.wasm.p3.ByteStreamReader.wrap((try __rsl_89.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_92 = std.wasm.p3.FutureReader.wrap<Result<(), SocketsTypesErrorCode>>((try __rsl_89.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_90 = (move __ld_91, move __ld_92)
+    move __ld_90
+}
+
+pub fn TcpSocket.get_local_address(self_res: TcpSocket) -> Result<IpSocketAddress, SocketsTypesErrorCode> {
+    let __ret_95 = std.wasm.cabi.Block.alloc_zeroed(36u64, 4u64)
+    defer __ret_95.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_local_address((TcpSocket.raw_handle(self_res)).to_i32(), __ret_95.ptr32().to_i32()) }
+    let __rsl_96 = __ret_95.slice()
+    let __disc_98 = ((try __rsl_96.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_97: Result<IpSocketAddress, SocketsTypesErrorCode> = if __disc_98 == 0u32 {
+        let __ld_99 = __cabi_load_t43(__rsl_96, (0u64) + 4u64)
+        Result.Ok(__ld_99)
+    } else {
+        let __ld_122 = __cabi_load_t36(__rsl_96, (0u64) + 4u64)
+        Result.Err(__ld_122)
+    }
+    __ld_97
+}
+
+pub fn TcpSocket.get_remote_address(self_res: TcpSocket) -> Result<IpSocketAddress, SocketsTypesErrorCode> {
+    let __ret_125 = std.wasm.cabi.Block.alloc_zeroed(36u64, 4u64)
+    defer __ret_125.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_remote_address((TcpSocket.raw_handle(self_res)).to_i32(), __ret_125.ptr32().to_i32()) }
+    let __rsl_126 = __ret_125.slice()
+    let __disc_128 = ((try __rsl_126.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_127: Result<IpSocketAddress, SocketsTypesErrorCode> = if __disc_128 == 0u32 {
+        let __ld_129 = __cabi_load_t43(__rsl_126, (0u64) + 4u64)
+        Result.Ok(__ld_129)
+    } else {
+        let __ld_130 = __cabi_load_t36(__rsl_126, (0u64) + 4u64)
+        Result.Err(__ld_130)
+    }
+    __ld_127
+}
+
+pub fn TcpSocket.get_is_listening(self_res: TcpSocket) -> bool {
+    let __raw_ret_134 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_is_listening((TcpSocket.raw_handle(self_res)).to_i32()) }
+    let __lf_135 = (__raw_ret_134) != 0i32
+    __lf_135
+}
+
+pub fn TcpSocket.get_address_family(self_res: TcpSocket) -> IpAddressFamily {
+    let __raw_ret_139 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_address_family((TcpSocket.raw_handle(self_res)).to_i32()) }
+    let __lf_140 = match (__raw_ret_139).to_u32() {
+        0u32 => IpAddressFamily.Ipv4
+        1u32 => IpAddressFamily.Ipv6
+        _ => IpAddressFamily.Ipv4
+    }
+    __lf_140
+}
+
+pub fn TcpSocket.set_listen_backlog_size(self_res: TcpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_143 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_143.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_listen_backlog_size((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_143.ptr32().to_i32()) }
+    let __rsl_144 = __ret_143.slice()
+    let __disc_146 = ((try __rsl_144.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_145: Result<(), SocketsTypesErrorCode> = if __disc_146 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_147 = __cabi_load_t36(__rsl_144, (0u64) + 4u64)
+        Result.Err(__ld_147)
+    }
+    __ld_145
+}
+
+pub fn TcpSocket.get_keep_alive_enabled(self_res: TcpSocket) -> Result<bool, SocketsTypesErrorCode> {
+    let __ret_150 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_150.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_keep_alive_enabled((TcpSocket.raw_handle(self_res)).to_i32(), __ret_150.ptr32().to_i32()) }
+    let __rsl_151 = __ret_150.slice()
+    let __disc_153 = ((try __rsl_151.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_152: Result<bool, SocketsTypesErrorCode> = if __disc_153 == 0u32 {
+        let __ld_154 = (try __rsl_151.read_bool((0u64) + 4u64)).ok() ?? false
+        Result.Ok(__ld_154)
+    } else {
+        let __ld_155 = __cabi_load_t36(__rsl_151, (0u64) + 4u64)
+        Result.Err(__ld_155)
+    }
+    __ld_152
+}
+
+pub fn TcpSocket.set_keep_alive_enabled(self_res: TcpSocket, value: bool) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_158 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_158.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_keep_alive_enabled((TcpSocket.raw_handle(self_res)).to_i32(), if value { 1i32 } else { 0i32 }, __ret_158.ptr32().to_i32()) }
+    let __rsl_159 = __ret_158.slice()
+    let __disc_161 = ((try __rsl_159.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_160: Result<(), SocketsTypesErrorCode> = if __disc_161 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_162 = __cabi_load_t36(__rsl_159, (0u64) + 4u64)
+        Result.Err(__ld_162)
+    }
+    __ld_160
+}
+
+pub fn TcpSocket.get_keep_alive_idle_time(self_res: TcpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_165 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_165.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_keep_alive_idle_time((TcpSocket.raw_handle(self_res)).to_i32(), __ret_165.ptr32().to_i32()) }
+    let __rsl_166 = __ret_165.slice()
+    let __disc_168 = ((try __rsl_166.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_167: Result<u64, SocketsTypesErrorCode> = if __disc_168 == 0u32 {
+        let __ld_169 = (try __rsl_166.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_169)
+    } else {
+        let __ld_170 = __cabi_load_t36(__rsl_166, (0u64) + 8u64)
+        Result.Err(__ld_170)
+    }
+    __ld_167
+}
+
+pub fn TcpSocket.set_keep_alive_idle_time(self_res: TcpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_173 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_173.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_keep_alive_idle_time((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_173.ptr32().to_i32()) }
+    let __rsl_174 = __ret_173.slice()
+    let __disc_176 = ((try __rsl_174.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_175: Result<(), SocketsTypesErrorCode> = if __disc_176 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_177 = __cabi_load_t36(__rsl_174, (0u64) + 4u64)
+        Result.Err(__ld_177)
+    }
+    __ld_175
+}
+
+pub fn TcpSocket.get_keep_alive_interval(self_res: TcpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_180 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_180.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_keep_alive_interval((TcpSocket.raw_handle(self_res)).to_i32(), __ret_180.ptr32().to_i32()) }
+    let __rsl_181 = __ret_180.slice()
+    let __disc_183 = ((try __rsl_181.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_182: Result<u64, SocketsTypesErrorCode> = if __disc_183 == 0u32 {
+        let __ld_184 = (try __rsl_181.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_184)
+    } else {
+        let __ld_185 = __cabi_load_t36(__rsl_181, (0u64) + 8u64)
+        Result.Err(__ld_185)
+    }
+    __ld_182
+}
+
+pub fn TcpSocket.set_keep_alive_interval(self_res: TcpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_188 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_188.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_keep_alive_interval((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_188.ptr32().to_i32()) }
+    let __rsl_189 = __ret_188.slice()
+    let __disc_191 = ((try __rsl_189.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_190: Result<(), SocketsTypesErrorCode> = if __disc_191 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_192 = __cabi_load_t36(__rsl_189, (0u64) + 4u64)
+        Result.Err(__ld_192)
+    }
+    __ld_190
+}
+
+pub fn TcpSocket.get_keep_alive_count(self_res: TcpSocket) -> Result<u32, SocketsTypesErrorCode> {
+    let __ret_195 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_195.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_keep_alive_count((TcpSocket.raw_handle(self_res)).to_i32(), __ret_195.ptr32().to_i32()) }
+    let __rsl_196 = __ret_195.slice()
+    let __disc_198 = ((try __rsl_196.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_197: Result<u32, SocketsTypesErrorCode> = if __disc_198 == 0u32 {
+        let __ld_199 = (try __rsl_196.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        Result.Ok(__ld_199)
+    } else {
+        let __ld_200 = __cabi_load_t36(__rsl_196, (0u64) + 4u64)
+        Result.Err(__ld_200)
+    }
+    __ld_197
+}
+
+pub fn TcpSocket.set_keep_alive_count(self_res: TcpSocket, value: u32) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_203 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_203.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_keep_alive_count((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i32(), __ret_203.ptr32().to_i32()) }
+    let __rsl_204 = __ret_203.slice()
+    let __disc_206 = ((try __rsl_204.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_205: Result<(), SocketsTypesErrorCode> = if __disc_206 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_207 = __cabi_load_t36(__rsl_204, (0u64) + 4u64)
+        Result.Err(__ld_207)
+    }
+    __ld_205
+}
+
+pub fn TcpSocket.get_hop_limit(self_res: TcpSocket) -> Result<u8, SocketsTypesErrorCode> {
+    let __ret_210 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_210.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_hop_limit((TcpSocket.raw_handle(self_res)).to_i32(), __ret_210.ptr32().to_i32()) }
+    let __rsl_211 = __ret_210.slice()
+    let __disc_213 = ((try __rsl_211.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_212: Result<u8, SocketsTypesErrorCode> = if __disc_213 == 0u32 {
+        let __ld_214 = (try __rsl_211.read_u8((0u64) + 4u64)).ok() ?? 0u8
+        Result.Ok(__ld_214)
+    } else {
+        let __ld_215 = __cabi_load_t36(__rsl_211, (0u64) + 4u64)
+        Result.Err(__ld_215)
+    }
+    __ld_212
+}
+
+pub fn TcpSocket.set_hop_limit(self_res: TcpSocket, value: u8) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_218 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_218.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_hop_limit((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i32(), __ret_218.ptr32().to_i32()) }
+    let __rsl_219 = __ret_218.slice()
+    let __disc_221 = ((try __rsl_219.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_220: Result<(), SocketsTypesErrorCode> = if __disc_221 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_222 = __cabi_load_t36(__rsl_219, (0u64) + 4u64)
+        Result.Err(__ld_222)
+    }
+    __ld_220
+}
+
+pub fn TcpSocket.get_receive_buffer_size(self_res: TcpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_225 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_225.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_receive_buffer_size((TcpSocket.raw_handle(self_res)).to_i32(), __ret_225.ptr32().to_i32()) }
+    let __rsl_226 = __ret_225.slice()
+    let __disc_228 = ((try __rsl_226.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_227: Result<u64, SocketsTypesErrorCode> = if __disc_228 == 0u32 {
+        let __ld_229 = (try __rsl_226.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_229)
+    } else {
+        let __ld_230 = __cabi_load_t36(__rsl_226, (0u64) + 8u64)
+        Result.Err(__ld_230)
+    }
+    __ld_227
+}
+
+pub fn TcpSocket.set_receive_buffer_size(self_res: TcpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_233 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_233.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_receive_buffer_size((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_233.ptr32().to_i32()) }
+    let __rsl_234 = __ret_233.slice()
+    let __disc_236 = ((try __rsl_234.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_235: Result<(), SocketsTypesErrorCode> = if __disc_236 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_237 = __cabi_load_t36(__rsl_234, (0u64) + 4u64)
+        Result.Err(__ld_237)
+    }
+    __ld_235
+}
+
+pub fn TcpSocket.get_send_buffer_size(self_res: TcpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_240 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_240.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_get_send_buffer_size((TcpSocket.raw_handle(self_res)).to_i32(), __ret_240.ptr32().to_i32()) }
+    let __rsl_241 = __ret_240.slice()
+    let __disc_243 = ((try __rsl_241.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_242: Result<u64, SocketsTypesErrorCode> = if __disc_243 == 0u32 {
+        let __ld_244 = (try __rsl_241.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_244)
+    } else {
+        let __ld_245 = __cabi_load_t36(__rsl_241, (0u64) + 8u64)
+        Result.Err(__ld_245)
+    }
+    __ld_242
+}
+
+pub fn TcpSocket.set_send_buffer_size(self_res: TcpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_248 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_248.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.tcp_socket_set_send_buffer_size((TcpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_248.ptr32().to_i32()) }
+    let __rsl_249 = __ret_248.slice()
+    let __disc_251 = ((try __rsl_249.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_250: Result<(), SocketsTypesErrorCode> = if __disc_251 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_252 = __cabi_load_t36(__rsl_249, (0u64) + 4u64)
+        Result.Err(__ld_252)
+    }
+    __ld_250
+}
+
+pub fn UdpSocket.create(address_family: IpAddressFamily) -> Result<UdpSocket, SocketsTypesErrorCode> {
+    let __ed_255: i32 = match address_family {
+        IpAddressFamily.Ipv4 => 0i32
+        IpAddressFamily.Ipv6 => 1i32
+    }
+    let __ret_256 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_256.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_create(__ed_255, __ret_256.ptr32().to_i32()) }
+    let __rsl_257 = __ret_256.slice()
+    let __disc_259 = ((try __rsl_257.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_258: Result<UdpSocket, SocketsTypesErrorCode> = if __disc_259 == 0u32 {
+        let __ld_260 = UdpSocket.from_raw_handle((try __rsl_257.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_260)
+    } else {
+        let __ld_261 = __cabi_load_t36(__rsl_257, (0u64) + 4u64)
+        Result.Err(__ld_261)
+    }
+    move __ld_258
+}
+
+pub fn UdpSocket.bind(self_res: UdpSocket, local_address: IpSocketAddress) -> Result<(), SocketsTypesErrorCode> {
+    let __vs_264: i32 = 0i32
+    let __vs_265: i32 = 0i32
+    let __vs_266: i32 = 0i32
+    let __vs_267: i32 = 0i32
+    let __vs_268: i32 = 0i32
+    let __vs_269: i32 = 0i32
+    let __vs_270: i32 = 0i32
+    let __vs_271: i32 = 0i32
+    let __vs_272: i32 = 0i32
+    let __vs_273: i32 = 0i32
+    let __vs_274: i32 = 0i32
+    let __vs_275: i32 = 0i32
+    match local_address {
+        IpSocketAddress.Ipv4 { value: __vp_276 } => {
+            __vs_264 = 0i32
+            let (__te_277, __te_278, __te_279, __te_280) = __vp_276.address
+            __vs_265 = (__vp_276.port).to_i32()
+            __vs_266 = (__te_277).to_i32()
+            __vs_267 = (__te_278).to_i32()
+            __vs_268 = (__te_279).to_i32()
+            __vs_269 = (__te_280).to_i32()
+        }
+        IpSocketAddress.Ipv6 { value: __vp_281 } => {
+            __vs_264 = 1i32
+            let (__te_282, __te_283, __te_284, __te_285, __te_286, __te_287, __te_288, __te_289) = __vp_281.address
+            __vs_265 = (__vp_281.port).to_i32()
+            __vs_266 = (__vp_281.flow_info).to_i32()
+            __vs_267 = (__te_282).to_i32()
+            __vs_268 = (__te_283).to_i32()
+            __vs_269 = (__te_284).to_i32()
+            __vs_270 = (__te_285).to_i32()
+            __vs_271 = (__te_286).to_i32()
+            __vs_272 = (__te_287).to_i32()
+            __vs_273 = (__te_288).to_i32()
+            __vs_274 = (__te_289).to_i32()
+            __vs_275 = (__vp_281.scope_id).to_i32()
+        }
+    }
+    let __ret_290 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_290.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_bind((UdpSocket.raw_handle(self_res)).to_i32(), __vs_264, __vs_265, __vs_266, __vs_267, __vs_268, __vs_269, __vs_270, __vs_271, __vs_272, __vs_273, __vs_274, __vs_275, __ret_290.ptr32().to_i32()) }
+    let __rsl_291 = __ret_290.slice()
+    let __disc_293 = ((try __rsl_291.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_292: Result<(), SocketsTypesErrorCode> = if __disc_293 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_294 = __cabi_load_t36(__rsl_291, (0u64) + 4u64)
+        Result.Err(__ld_294)
+    }
+    __ld_292
+}
+
+pub fn UdpSocket.connect(self_res: UdpSocket, remote_address: IpSocketAddress) -> Result<(), SocketsTypesErrorCode> {
+    let __vs_297: i32 = 0i32
+    let __vs_298: i32 = 0i32
+    let __vs_299: i32 = 0i32
+    let __vs_300: i32 = 0i32
+    let __vs_301: i32 = 0i32
+    let __vs_302: i32 = 0i32
+    let __vs_303: i32 = 0i32
+    let __vs_304: i32 = 0i32
+    let __vs_305: i32 = 0i32
+    let __vs_306: i32 = 0i32
+    let __vs_307: i32 = 0i32
+    let __vs_308: i32 = 0i32
+    match remote_address {
+        IpSocketAddress.Ipv4 { value: __vp_309 } => {
+            __vs_297 = 0i32
+            let (__te_310, __te_311, __te_312, __te_313) = __vp_309.address
+            __vs_298 = (__vp_309.port).to_i32()
+            __vs_299 = (__te_310).to_i32()
+            __vs_300 = (__te_311).to_i32()
+            __vs_301 = (__te_312).to_i32()
+            __vs_302 = (__te_313).to_i32()
+        }
+        IpSocketAddress.Ipv6 { value: __vp_314 } => {
+            __vs_297 = 1i32
+            let (__te_315, __te_316, __te_317, __te_318, __te_319, __te_320, __te_321, __te_322) = __vp_314.address
+            __vs_298 = (__vp_314.port).to_i32()
+            __vs_299 = (__vp_314.flow_info).to_i32()
+            __vs_300 = (__te_315).to_i32()
+            __vs_301 = (__te_316).to_i32()
+            __vs_302 = (__te_317).to_i32()
+            __vs_303 = (__te_318).to_i32()
+            __vs_304 = (__te_319).to_i32()
+            __vs_305 = (__te_320).to_i32()
+            __vs_306 = (__te_321).to_i32()
+            __vs_307 = (__te_322).to_i32()
+            __vs_308 = (__vp_314.scope_id).to_i32()
+        }
+    }
+    let __ret_323 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_323.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_connect((UdpSocket.raw_handle(self_res)).to_i32(), __vs_297, __vs_298, __vs_299, __vs_300, __vs_301, __vs_302, __vs_303, __vs_304, __vs_305, __vs_306, __vs_307, __vs_308, __ret_323.ptr32().to_i32()) }
+    let __rsl_324 = __ret_323.slice()
+    let __disc_326 = ((try __rsl_324.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_325: Result<(), SocketsTypesErrorCode> = if __disc_326 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_327 = __cabi_load_t36(__rsl_324, (0u64) + 4u64)
+        Result.Err(__ld_327)
+    }
+    __ld_325
+}
+
+pub fn UdpSocket.disconnect(self_res: UdpSocket) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_330 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_330.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_disconnect((UdpSocket.raw_handle(self_res)).to_i32(), __ret_330.ptr32().to_i32()) }
+    let __rsl_331 = __ret_330.slice()
+    let __disc_333 = ((try __rsl_331.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_332: Result<(), SocketsTypesErrorCode> = if __disc_333 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_334 = __cabi_load_t36(__rsl_331, (0u64) + 4u64)
+        Result.Err(__ld_334)
+    }
+    __ld_332
+}
+
+pub fn UdpSocket.send(self_res: UdpSocket, data: Vec<u8>, remote_address: Option<IpSocketAddress>) -> Result<(), SocketsTypesErrorCode> {
+    let __cleanup_335: Vec<(u32, u32)> = []
+    let __pblk_336 = std.wasm.cabi.Block.alloc_zeroed(48u64, 4u64)
+    defer __pblk_336.free()
+    let __psl_337 = __pblk_336.slice()
+    let _ = (try __psl_337.write_u32(0u64, UdpSocket.raw_handle(self_res))).ok()
+    let __lblk_338 = std.wasm.cabi.lower_bytes(data[..])
+    let (__lp_339, __ll_340) = __lblk_338.into_raw32()
+    __cleanup_335.push((__lp_339, __ll_340))
+    let _ = (try __psl_337.write_u32(4u64, __lp_339)).ok()
+    let _ = (try __psl_337.write_u32((4u64) + 4u64, __ll_340)).ok()
+    match remote_address {
+        Option.None => {
+            let _ = (try __psl_337.write_u8(12u64, 0u8)).ok()
+        }
+        Option.Some(__optv_341) => {
+            let _ = (try __psl_337.write_u8(12u64, 1u8)).ok()
+            __cabi_store_t_t43(__optv_341, __psl_337, (12u64) + 4u64, mut __cleanup_335)
+        }
+    }
+    let __ret_342 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_342.free()
+    let __ast_343 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.async_udp_socket_send(__pblk_336.ptr32().to_i32(), __ret_342.ptr32().to_i32()) }
+    let (__acode_344, __asub_345) = std.wasm.p3.decode_subtask_result(__ast_343.to_u32())
+    if !(__acode_344 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_345)
+    }
+    for (cp, cl) in __cleanup_335 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_346 = __ret_342.slice()
+    let __disc_348 = ((try __rsl_346.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_347: Result<(), SocketsTypesErrorCode> = if __disc_348 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_349 = __cabi_load_t36(__rsl_346, (0u64) + 4u64)
+        Result.Err(__ld_349)
+    }
+    __ld_347
+}
+
+pub fn UdpSocket.receive(self_res: UdpSocket) -> Result<(Vec<u8>, IpSocketAddress), SocketsTypesErrorCode> {
+    let __ret_352 = std.wasm.cabi.Block.alloc_zeroed(44u64, 4u64)
+    defer __ret_352.free()
+    let __ast_353 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.async_udp_socket_receive((UdpSocket.raw_handle(self_res)).to_i32(), __ret_352.ptr32().to_i32()) }
+    let (__acode_354, __asub_355) = std.wasm.p3.decode_subtask_result(__ast_353.to_u32())
+    if !(__acode_354 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_355)
+    }
+    let __rsl_356 = __ret_352.slice()
+    let __disc_358 = ((try __rsl_356.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_357: Result<(Vec<u8>, IpSocketAddress), SocketsTypesErrorCode> = if __disc_358 == 0u32 {
+        let __lp_361 = (try __rsl_356.read_u32_le(((0u64) + 4u64) + 0u64)).ok() ?? 0u32
+        let __ll_362 = (try __rsl_356.read_u32_le((((0u64) + 4u64) + 0u64) + 4u64)).ok() ?? 0u32
+        let __ld_360 = std.wasm.cabi.lift_bytes(__lp_361, __ll_362)
+        std.wasm.cabi.free_raw32(__lp_361, __ll_362)
+        let __ld_363 = __cabi_load_t43(__rsl_356, ((0u64) + 4u64) + 8u64)
+        let __ld_359 = (__ld_360, __ld_363)
+        Result.Ok(__ld_359)
+    } else {
+        let __ld_364 = __cabi_load_t36(__rsl_356, (0u64) + 4u64)
+        Result.Err(__ld_364)
+    }
+    __ld_357
+}
+
+pub fn UdpSocket.get_local_address(self_res: UdpSocket) -> Result<IpSocketAddress, SocketsTypesErrorCode> {
+    let __ret_367 = std.wasm.cabi.Block.alloc_zeroed(36u64, 4u64)
+    defer __ret_367.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_local_address((UdpSocket.raw_handle(self_res)).to_i32(), __ret_367.ptr32().to_i32()) }
+    let __rsl_368 = __ret_367.slice()
+    let __disc_370 = ((try __rsl_368.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_369: Result<IpSocketAddress, SocketsTypesErrorCode> = if __disc_370 == 0u32 {
+        let __ld_371 = __cabi_load_t43(__rsl_368, (0u64) + 4u64)
+        Result.Ok(__ld_371)
+    } else {
+        let __ld_372 = __cabi_load_t36(__rsl_368, (0u64) + 4u64)
+        Result.Err(__ld_372)
+    }
+    __ld_369
+}
+
+pub fn UdpSocket.get_remote_address(self_res: UdpSocket) -> Result<IpSocketAddress, SocketsTypesErrorCode> {
+    let __ret_375 = std.wasm.cabi.Block.alloc_zeroed(36u64, 4u64)
+    defer __ret_375.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_remote_address((UdpSocket.raw_handle(self_res)).to_i32(), __ret_375.ptr32().to_i32()) }
+    let __rsl_376 = __ret_375.slice()
+    let __disc_378 = ((try __rsl_376.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_377: Result<IpSocketAddress, SocketsTypesErrorCode> = if __disc_378 == 0u32 {
+        let __ld_379 = __cabi_load_t43(__rsl_376, (0u64) + 4u64)
+        Result.Ok(__ld_379)
+    } else {
+        let __ld_380 = __cabi_load_t36(__rsl_376, (0u64) + 4u64)
+        Result.Err(__ld_380)
+    }
+    __ld_377
+}
+
+pub fn UdpSocket.get_address_family(self_res: UdpSocket) -> IpAddressFamily {
+    let __raw_ret_384 = provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_address_family((UdpSocket.raw_handle(self_res)).to_i32()) }
+    let __lf_385 = match (__raw_ret_384).to_u32() {
+        0u32 => IpAddressFamily.Ipv4
+        1u32 => IpAddressFamily.Ipv6
+        _ => IpAddressFamily.Ipv4
+    }
+    __lf_385
+}
+
+pub fn UdpSocket.get_unicast_hop_limit(self_res: UdpSocket) -> Result<u8, SocketsTypesErrorCode> {
+    let __ret_388 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_388.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_unicast_hop_limit((UdpSocket.raw_handle(self_res)).to_i32(), __ret_388.ptr32().to_i32()) }
+    let __rsl_389 = __ret_388.slice()
+    let __disc_391 = ((try __rsl_389.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_390: Result<u8, SocketsTypesErrorCode> = if __disc_391 == 0u32 {
+        let __ld_392 = (try __rsl_389.read_u8((0u64) + 4u64)).ok() ?? 0u8
+        Result.Ok(__ld_392)
+    } else {
+        let __ld_393 = __cabi_load_t36(__rsl_389, (0u64) + 4u64)
+        Result.Err(__ld_393)
+    }
+    __ld_390
+}
+
+pub fn UdpSocket.set_unicast_hop_limit(self_res: UdpSocket, value: u8) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_396 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_396.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_set_unicast_hop_limit((UdpSocket.raw_handle(self_res)).to_i32(), (value).to_i32(), __ret_396.ptr32().to_i32()) }
+    let __rsl_397 = __ret_396.slice()
+    let __disc_399 = ((try __rsl_397.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_398: Result<(), SocketsTypesErrorCode> = if __disc_399 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_400 = __cabi_load_t36(__rsl_397, (0u64) + 4u64)
+        Result.Err(__ld_400)
+    }
+    __ld_398
+}
+
+pub fn UdpSocket.get_receive_buffer_size(self_res: UdpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_403 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_403.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_receive_buffer_size((UdpSocket.raw_handle(self_res)).to_i32(), __ret_403.ptr32().to_i32()) }
+    let __rsl_404 = __ret_403.slice()
+    let __disc_406 = ((try __rsl_404.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_405: Result<u64, SocketsTypesErrorCode> = if __disc_406 == 0u32 {
+        let __ld_407 = (try __rsl_404.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_407)
+    } else {
+        let __ld_408 = __cabi_load_t36(__rsl_404, (0u64) + 8u64)
+        Result.Err(__ld_408)
+    }
+    __ld_405
+}
+
+pub fn UdpSocket.set_receive_buffer_size(self_res: UdpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_411 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_411.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_set_receive_buffer_size((UdpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_411.ptr32().to_i32()) }
+    let __rsl_412 = __ret_411.slice()
+    let __disc_414 = ((try __rsl_412.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_413: Result<(), SocketsTypesErrorCode> = if __disc_414 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_415 = __cabi_load_t36(__rsl_412, (0u64) + 4u64)
+        Result.Err(__ld_415)
+    }
+    __ld_413
+}
+
+pub fn UdpSocket.get_send_buffer_size(self_res: UdpSocket) -> Result<u64, SocketsTypesErrorCode> {
+    let __ret_418 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_418.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_get_send_buffer_size((UdpSocket.raw_handle(self_res)).to_i32(), __ret_418.ptr32().to_i32()) }
+    let __rsl_419 = __ret_418.slice()
+    let __disc_421 = ((try __rsl_419.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_420: Result<u64, SocketsTypesErrorCode> = if __disc_421 == 0u32 {
+        let __ld_422 = (try __rsl_419.read_u64_le((0u64) + 8u64)).ok() ?? 0u64
+        Result.Ok(__ld_422)
+    } else {
+        let __ld_423 = __cabi_load_t36(__rsl_419, (0u64) + 8u64)
+        Result.Err(__ld_423)
+    }
+    __ld_420
+}
+
+pub fn UdpSocket.set_send_buffer_size(self_res: UdpSocket, value: u64) -> Result<(), SocketsTypesErrorCode> {
+    let __ret_426 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_426.free()
+    provide { RawWasiSocketsTypes030 } { RawWasiSocketsTypes030.udp_socket_set_send_buffer_size((UdpSocket.raw_handle(self_res)).to_i32(), (value).to_i64(), __ret_426.ptr32().to_i32()) }
+    let __rsl_427 = __ret_426.slice()
+    let __disc_429 = ((try __rsl_427.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_428: Result<(), SocketsTypesErrorCode> = if __disc_429 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_430 = __cabi_load_t36(__rsl_427, (0u64) + 4u64)
+        Result.Err(__ld_430)
+    }
+    __ld_428
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiSocketsIpNameLookup030 {
+    @wasm_import("wasi:sockets/ip-name-lookup@0.3.0", "[async-lower]resolve-addresses")
+    fn async_resolve_addresses(p0: i32, p1: i32, retptr: i32) -> i32;
+}
+
+pub service IpNameLookup default IpNameLookup.Live {
+    fn resolve_addresses(name: str) -> Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode>;
+}
+
+pub layer IpNameLookup.Live: IpNameLookup {
+    fn resolve_addresses(name: str) -> Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode> {
+    let __cleanup_431: Vec<(u32, u32)> = []
+    let __sblk_433 = std.wasm.cabi.lower_str(name)
+    let (__sp_434, __sl_435) = __sblk_433.into_raw32()
+    __cleanup_431.push((__sp_434, __sl_435))
+    let __ret_436 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_436.free()
+    let __ast_437 = provide { RawWasiSocketsIpNameLookup030 } { RawWasiSocketsIpNameLookup030.async_resolve_addresses(__sp_434.to_i32(), __sl_435.to_i32(), __ret_436.ptr32().to_i32()) }
+    let (__acode_438, __asub_439) = std.wasm.p3.decode_subtask_result(__ast_437.to_u32())
+    if !(__acode_438 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_439)
+    }
+    for (cp, cl) in __cleanup_431 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_440 = __ret_436.slice()
+    let __disc_442 = ((try __rsl_440.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_441: Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode> = if __disc_442 == 0u32 {
+        let __lp_444 = (try __rsl_440.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __ll_445 = (try __rsl_440.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_443: Vec<IpAddress> = Vec.with_capacity(__ll_445.to_u64())
+        let __esl_446 = std.wasm.cabi.Slice.from_raw32(__lp_444, __ll_445 * 18u32)
+        for __i_447 in 0..__ll_445.to_u64() {
+            let __ld_448 = __cabi_load_t40(__esl_446, __i_447 * 18u64)
+            __ld_443.push(__ld_448)
+        }
+        std.wasm.cabi.free_raw32(__lp_444, __ll_445 * 18u32)
+        Result.Ok(__ld_443)
+    } else {
+        let __ld_469 = __cabi_load_t46(__rsl_440, (0u64) + 4u64)
+        Result.Err(__ld_469)
+    }
+    __ld_441
+    }
+}
+
+pub fn ip_name_lookup_resolve_addresses(name: str) -> Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode> {
+    provide { IpNameLookup.Live } { IpNameLookup.resolve_addresses(name) }
+}
+
+pub linear struct IpNameLookupResolveAddressesTask {
+    priv subtask: u32,
+    priv done: bool,
+    priv ret_blk: std.wasm.cabi.Block,
+    priv cleanup: Vec<(u32, u32)>,
+}
+
+pub fn IpNameLookupResolveAddressesTask.handle(t: IpNameLookupResolveAddressesTask) -> u32 { t.subtask }
+
+pub fn IpNameLookup.start_resolve_addresses(name: str) -> IpNameLookupResolveAddressesTask {
+    let __acln_476: Vec<(u32, u32)> = []
+    let __sblk_477 = std.wasm.cabi.lower_str(name)
+    let (__sp_478, __sl_479) = __sblk_477.into_raw32()
+    __acln_476.push((__sp_478, __sl_479))
+    let __arblk_480 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    let __packed = provide { RawWasiSocketsIpNameLookup030 } { RawWasiSocketsIpNameLookup030.async_resolve_addresses(__sp_478.to_i32(), __sl_479.to_i32(), __arblk_480.ptr32().to_i32()) }
+    let (__st, __sub) = std.wasm.p3.decode_subtask_result(__packed.to_u32())
+    let __done = __st is std.wasm.p3.SubtaskStatus.Returned || __st is std.wasm.p3.SubtaskStatus.ReturnedCancelled
+    IpNameLookupResolveAddressesTask { subtask: __sub, done: __done, ret_blk: move __arblk_480, cleanup: __acln_476 }
+}
+
+pub fn IpNameLookupResolveAddressesTask.await_result(move t: IpNameLookupResolveAddressesTask) -> Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode> {
+    let IpNameLookupResolveAddressesTask { subtask, done, ret_blk, cleanup } = move t
+    if !done && subtask != 0u32 {
+        std.wasm.p3.wait_subtask(subtask)
+    }
+    for (__cp, __cl) in cleanup { std.wasm.cabi.free_raw32(__cp, __cl) }
+    let __arsl_481 = ret_blk.slice()
+    let __disc_483 = ((try __arsl_481.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_482: Result<Vec<IpAddress>, SocketsIpNameLookupErrorCode> = if __disc_483 == 0u32 {
+        let __lp_485 = (try __arsl_481.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __ll_486 = (try __arsl_481.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_484: Vec<IpAddress> = Vec.with_capacity(__ll_486.to_u64())
+        let __esl_487 = std.wasm.cabi.Slice.from_raw32(__lp_485, __ll_486 * 18u32)
+        for __i_488 in 0..__ll_486.to_u64() {
+            let __ld_489 = __cabi_load_t40(__esl_487, __i_488 * 18u64)
+            __ld_484.push(__ld_489)
+        }
+        std.wasm.cabi.free_raw32(__lp_485, __ll_486 * 18u32)
+        Result.Ok(__ld_484)
+    } else {
+        let __ld_490 = __cabi_load_t46(__arsl_481, (0u64) + 4u64)
+        Result.Err(__ld_490)
+    }
+    ret_blk.free()
+    __ld_482
+}
+
+priv fn __cabi_load_t36(__sl: std.wasm.cabi.Slice, __off: u64) -> SocketsTypesErrorCode {
+    let __disc_9 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_9 {
+        0u32 => SocketsTypesErrorCode.AccessDenied
+        1u32 => SocketsTypesErrorCode.NotSupported
+        2u32 => SocketsTypesErrorCode.InvalidArgument
+        3u32 => SocketsTypesErrorCode.OutOfMemory
+        4u32 => SocketsTypesErrorCode.Timeout
+        5u32 => SocketsTypesErrorCode.InvalidState
+        6u32 => SocketsTypesErrorCode.AddressNotBindable
+        7u32 => SocketsTypesErrorCode.AddressInUse
+        8u32 => SocketsTypesErrorCode.RemoteUnreachable
+        9u32 => SocketsTypesErrorCode.ConnectionRefused
+        10u32 => SocketsTypesErrorCode.ConnectionBroken
+        11u32 => SocketsTypesErrorCode.ConnectionReset
+        12u32 => SocketsTypesErrorCode.ConnectionAborted
+        13u32 => SocketsTypesErrorCode.DatagramTooLarge
+        14u32 => {
+            let __disc_11 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_10: Option<str> = if __disc_11 == 0u32 {
+                Option.None
+            } else {
+                let __sp_13 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_14 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_12 = (try std.wasm.cabi.lift_str(__sp_13, __sl_14)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_13, __sl_14)
+                Option.Some(__ld_12)
+            }
+            SocketsTypesErrorCode.Other { value: __ld_10 }
+        }
+        _ => SocketsTypesErrorCode.AccessDenied
+    }
+}
+
+priv fn __cabi_store_t_t41(__val: Ipv4SocketAddress, __sl: std.wasm.cabi.Slice, __off: u64, mut __cln: Vec<(u32, u32)>) {
+    let _ = (try __sl.write_u16(__off + 0u64, __val.port)).ok()
+    let (__te_52, __te_53, __te_54, __te_55) = __val.address
+    let _ = (try __sl.write_u8((__off + 2u64) + 0u64, __te_52)).ok()
+    let _ = (try __sl.write_u8((__off + 2u64) + 1u64, __te_53)).ok()
+    let _ = (try __sl.write_u8((__off + 2u64) + 2u64, __te_54)).ok()
+    let _ = (try __sl.write_u8((__off + 2u64) + 3u64, __te_55)).ok()
+}
+
+priv fn __cabi_store_t_t42(__val: Ipv6SocketAddress, __sl: std.wasm.cabi.Slice, __off: u64, mut __cln: Vec<(u32, u32)>) {
+    let _ = (try __sl.write_u16(__off + 0u64, __val.port)).ok()
+    let _ = (try __sl.write_u32(__off + 4u64, __val.flow_info)).ok()
+    let (__te_57, __te_58, __te_59, __te_60, __te_61, __te_62, __te_63, __te_64) = __val.address
+    let _ = (try __sl.write_u16((__off + 8u64) + 0u64, __te_57)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 2u64, __te_58)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 4u64, __te_59)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 6u64, __te_60)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 8u64, __te_61)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 10u64, __te_62)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 12u64, __te_63)).ok()
+    let _ = (try __sl.write_u16((__off + 8u64) + 14u64, __te_64)).ok()
+    let _ = (try __sl.write_u32(__off + 24u64, __val.scope_id)).ok()
+}
+
+priv fn __cabi_store_t_t43(__val: IpSocketAddress, __sl: std.wasm.cabi.Slice, __off: u64, mut __cln: Vec<(u32, u32)>) {
+    match __val {
+        IpSocketAddress.Ipv4 { value: __vp_51 } => {
+            let _ = (try __sl.write_u8(__off, (0u32).to_u8())).ok()
+            __cabi_store_t_t41(__vp_51, __sl, __off + 4u64, mut __cln)
+        }
+        IpSocketAddress.Ipv6 { value: __vp_56 } => {
+            let _ = (try __sl.write_u8(__off, (1u32).to_u8())).ok()
+            __cabi_store_t_t42(__vp_56, __sl, __off + 4u64, mut __cln)
+        }
+    }
+}
+
+priv fn __cabi_load_t41(__sl: std.wasm.cabi.Slice, __off: u64) -> Ipv4SocketAddress {
+    let __ld_102 = (try __sl.read_u16_le(__off + 0u64)).ok() ?? 0u16
+    let __ld_104 = (try __sl.read_u8((__off + 2u64) + 0u64)).ok() ?? 0u8
+    let __ld_105 = (try __sl.read_u8((__off + 2u64) + 1u64)).ok() ?? 0u8
+    let __ld_106 = (try __sl.read_u8((__off + 2u64) + 2u64)).ok() ?? 0u8
+    let __ld_107 = (try __sl.read_u8((__off + 2u64) + 3u64)).ok() ?? 0u8
+    let __ld_103 = (__ld_104, __ld_105, __ld_106, __ld_107)
+    Ipv4SocketAddress { port: __ld_102, address: __ld_103 }
+}
+
+priv fn __cabi_load_t42(__sl: std.wasm.cabi.Slice, __off: u64) -> Ipv6SocketAddress {
+    let __ld_109 = (try __sl.read_u16_le(__off + 0u64)).ok() ?? 0u16
+    let __ld_110 = (try __sl.read_u32_le(__off + 4u64)).ok() ?? 0u32
+    let __ld_112 = (try __sl.read_u16_le((__off + 8u64) + 0u64)).ok() ?? 0u16
+    let __ld_113 = (try __sl.read_u16_le((__off + 8u64) + 2u64)).ok() ?? 0u16
+    let __ld_114 = (try __sl.read_u16_le((__off + 8u64) + 4u64)).ok() ?? 0u16
+    let __ld_115 = (try __sl.read_u16_le((__off + 8u64) + 6u64)).ok() ?? 0u16
+    let __ld_116 = (try __sl.read_u16_le((__off + 8u64) + 8u64)).ok() ?? 0u16
+    let __ld_117 = (try __sl.read_u16_le((__off + 8u64) + 10u64)).ok() ?? 0u16
+    let __ld_118 = (try __sl.read_u16_le((__off + 8u64) + 12u64)).ok() ?? 0u16
+    let __ld_119 = (try __sl.read_u16_le((__off + 8u64) + 14u64)).ok() ?? 0u16
+    let __ld_111 = (__ld_112, __ld_113, __ld_114, __ld_115, __ld_116, __ld_117, __ld_118, __ld_119)
+    let __ld_120 = (try __sl.read_u32_le(__off + 24u64)).ok() ?? 0u32
+    Ipv6SocketAddress { port: __ld_109, flow_info: __ld_110, address: __ld_111, scope_id: __ld_120 }
+}
+
+priv fn __cabi_load_t43(__sl: std.wasm.cabi.Slice, __off: u64) -> IpSocketAddress {
+    let __disc_100 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_100 {
+        0u32 => {
+            let __ld_101 = __cabi_load_t41(__sl, __off + 4u64)
+            IpSocketAddress.Ipv4 { value: __ld_101 }
+        }
+        1u32 => {
+            let __ld_108 = __cabi_load_t42(__sl, __off + 4u64)
+            IpSocketAddress.Ipv6 { value: __ld_108 }
+        }
+        _ => {
+            let __ld_121 = __cabi_load_t41(__sl, __off + 4u64)
+            IpSocketAddress.Ipv4 { value: __ld_121 }
+        }
+    }
+}
+
+priv fn __cabi_load_t40(__sl: std.wasm.cabi.Slice, __off: u64) -> IpAddress {
+    let __disc_449 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_449 {
+        0u32 => {
+            let __ld_451 = (try __sl.read_u8((__off + 2u64) + 0u64)).ok() ?? 0u8
+            let __ld_452 = (try __sl.read_u8((__off + 2u64) + 1u64)).ok() ?? 0u8
+            let __ld_453 = (try __sl.read_u8((__off + 2u64) + 2u64)).ok() ?? 0u8
+            let __ld_454 = (try __sl.read_u8((__off + 2u64) + 3u64)).ok() ?? 0u8
+            let __ld_450 = (__ld_451, __ld_452, __ld_453, __ld_454)
+            IpAddress.Ipv4 { value: __ld_450 }
+        }
+        1u32 => {
+            let __ld_456 = (try __sl.read_u16_le((__off + 2u64) + 0u64)).ok() ?? 0u16
+            let __ld_457 = (try __sl.read_u16_le((__off + 2u64) + 2u64)).ok() ?? 0u16
+            let __ld_458 = (try __sl.read_u16_le((__off + 2u64) + 4u64)).ok() ?? 0u16
+            let __ld_459 = (try __sl.read_u16_le((__off + 2u64) + 6u64)).ok() ?? 0u16
+            let __ld_460 = (try __sl.read_u16_le((__off + 2u64) + 8u64)).ok() ?? 0u16
+            let __ld_461 = (try __sl.read_u16_le((__off + 2u64) + 10u64)).ok() ?? 0u16
+            let __ld_462 = (try __sl.read_u16_le((__off + 2u64) + 12u64)).ok() ?? 0u16
+            let __ld_463 = (try __sl.read_u16_le((__off + 2u64) + 14u64)).ok() ?? 0u16
+            let __ld_455 = (__ld_456, __ld_457, __ld_458, __ld_459, __ld_460, __ld_461, __ld_462, __ld_463)
+            IpAddress.Ipv6 { value: __ld_455 }
+        }
+        _ => {
+            let __ld_465 = (try __sl.read_u8((__off + 2u64) + 0u64)).ok() ?? 0u8
+            let __ld_466 = (try __sl.read_u8((__off + 2u64) + 1u64)).ok() ?? 0u8
+            let __ld_467 = (try __sl.read_u8((__off + 2u64) + 2u64)).ok() ?? 0u8
+            let __ld_468 = (try __sl.read_u8((__off + 2u64) + 3u64)).ok() ?? 0u8
+            let __ld_464 = (__ld_465, __ld_466, __ld_467, __ld_468)
+            IpAddress.Ipv4 { value: __ld_464 }
+        }
+    }
+}
+
+priv fn __cabi_load_t46(__sl: std.wasm.cabi.Slice, __off: u64) -> SocketsIpNameLookupErrorCode {
+    let __disc_470 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_470 {
+        0u32 => SocketsIpNameLookupErrorCode.AccessDenied
+        1u32 => SocketsIpNameLookupErrorCode.InvalidArgument
+        2u32 => SocketsIpNameLookupErrorCode.NameUnresolvable
+        3u32 => SocketsIpNameLookupErrorCode.TemporaryResolverFailure
+        4u32 => SocketsIpNameLookupErrorCode.PermanentResolverFailure
+        5u32 => {
+            let __disc_472 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_471: Option<str> = if __disc_472 == 0u32 {
+                Option.None
+            } else {
+                let __sp_474 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_475 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_473 = (try std.wasm.cabi.lift_str(__sp_474, __sl_475)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_474, __sl_475)
+                Option.Some(__ld_473)
+            }
+            SocketsIpNameLookupErrorCode.Other { value: __ld_471 }
+        }
+        _ => SocketsIpNameLookupErrorCode.AccessDenied
+    }
+}
+

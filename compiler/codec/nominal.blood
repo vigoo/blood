@@ -466,7 +466,25 @@ pub fn read_nominal(kind: DefTag, bs: [u8], mut r: Reader, mut d: blood.Def) -> 
         let fields = nominal_read_fields(bs, mut r, mut d)?
         for k: u64 in 0..head.field_at.len() { if head.field_at[k] >= fields.len() { fail Malformed { at } }; fields[head.field_at[k]].align = head.field_align[k] }
         let attrs = read_nominal_attrs_tail(head.has_attrs, bs, mut r, mut d)?
-        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut: head.interior_mut, attrs }
+        let component: Option<blood.DefComponentAttr> = Option.None
+        let struct_wit: Option<blood.WitMeta> = Option.None
+        if r.at + 4 <= bs.len && peek_marker(bs, mut r, NOMINAL_COMPONENT_WIT)? {
+            let cw_at = r.at - 4
+            let has_comp = nominal_flag(bs, mut r)?
+            if has_comp { component = Option.Some(read_component_attr(bs, mut r, mut d)?) }
+            let has_wit = nominal_flag(bs, mut r)?
+            if has_wit { struct_wit = Option.Some(read_wit_meta(bs, mut r)?) }
+            let nfw = compound_count(bs, mut r)?
+            if !has_comp && !has_wit && nfw == 0u64 { fail Malformed { at: cw_at } }
+            let prev_fi: Option<u64> = Option.None
+            for _ in 0..nfw {
+                let fi = read_le(bs, mut r, 4)?
+                if fi >= fields.len() || (prev_fi is Option.Some(p) && fi <= p) { fail Malformed { at: r.at - 4 } }
+                prev_fi = Option.Some(fi)
+                fields[fi].wit = Option.Some(read_wit_meta(bs, mut r)?)
+            }
+        }
+        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut: head.interior_mut, attrs, component, wit: struct_wit }
     } else {
         if head.interior_mut { fail Malformed { at } }
         let repr = if head.code == 0 { blood.EnumRepr.Default }
@@ -488,7 +506,32 @@ pub fn read_nominal(kind: DefTag, bs: [u8], mut r: Reader, mut d: blood.Def) -> 
             for _i: u64 in 0..n { let vat = r.at; let v = read_nominal_variant(bs, mut r, mut d)?; nominal_unique(mut names, v.name, vat)?; variants.push(v) }
         }
         let attrs = read_nominal_attrs_tail(head.has_attrs, bs, mut r, mut d)?
-        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs }
+        let enum_wit: Option<blood.WitMeta> = Option.None
+        if r.at + 4 <= bs.len && peek_marker(bs, mut r, NOMINAL_COMPONENT_WIT)? {
+            let cw_at = r.at - 4
+            let has_ewit = nominal_flag(bs, mut r)?
+            if has_ewit { enum_wit = Option.Some(read_wit_meta(bs, mut r)?) }
+            let nvw = compound_count(bs, mut r)?
+            if !has_ewit && nvw == 0u64 { fail Malformed { at: cw_at } }
+            let prev_vi: Option<u64> = Option.None
+            for _ in 0..nvw {
+                let vi = read_le(bs, mut r, 4)?
+                if vi >= variants.len() || (prev_vi is Option.Some(p) && vi <= p) { fail Malformed { at: r.at - 4 } }
+                prev_vi = Option.Some(vi)
+                let has_vwit = nominal_flag(bs, mut r)?
+                if has_vwit { variants[vi].wit = Option.Some(read_wit_meta(bs, mut r)?) }
+                let nfw = compound_count(bs, mut r)?
+                if !has_vwit && nfw == 0u64 { fail Malformed { at: r.at - 4 } }
+                let prev_fi: Option<u64> = Option.None
+                for _ in 0..nfw {
+                    let fi = read_le(bs, mut r, 4)?
+                    if fi >= variants[vi].fields.len() || (prev_fi is Option.Some(p) && fi <= p) { fail Malformed { at: r.at - 4 } }
+                    prev_fi = Option.Some(fi)
+                    variants[vi].fields[fi].wit = Option.Some(read_wit_meta(bs, mut r)?)
+                }
+            }
+        }
+        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs, wit: enum_wit }
     }
 }
 
@@ -528,12 +571,32 @@ priv fn nominal_put_header(
 
 pub fn put_nominal(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malformed } {
     match d.kind {
-        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut, attrs } => {
+        blood.DefKind.Struct { origin, type_params, ownership, fields, repr, align, interior_mut, attrs, component, wit } => {
             nominal_put_header(d, mut out, def_tag_byte(DefTag.Struct), origin, type_params, ownership, struct_repr_code(repr), align, fields, NominalHeadFlags { interior_mut, has_attrs: attrs.len() != 0 })?
             nominal_put_fields(d, def_type_params(d), mut out, fields)?
             if attrs.len() != 0 { put_attrs(d, attrs, mut out)? }
+            let fwits: Vec<(u64, blood.WitMeta)> = []
+            for fi in 0..fields.len() {
+                if fields[fi].wit is Option.Some(wm) { fwits.push((fi, wm.clone())) }
+            }
+            if component is Option.Some || wit is Option.Some || fwits.len() != 0u64 {
+                put_le(mut out, NOMINAL_COMPONENT_WIT, 4)
+                match component {
+                    Option.Some(c) => { out.push(1u8); put_component_attr(d, c, mut out)? }
+                    Option.None => out.push(0u8)
+                }
+                match wit {
+                    Option.Some(wm) => { out.push(1u8); put_wit_meta(wm, mut out)? }
+                    Option.None => out.push(0u8)
+                }
+                nominal_put_count(mut out, fwits.len())?
+                for (fi, wm) in fwits {
+                    put_le(mut out, fi, 4)
+                    put_wit_meta(wm, mut out)?
+                }
+            }
         }
-        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs } => {
+        blood.DefKind.Enum { origin, type_params, ownership, variants, repr, align, attrs, wit } => {
             nominal_put_header(d, mut out, def_tag_byte(DefTag.Enum), origin, type_params, ownership, enum_repr_code(repr), align, [], NominalHeadFlags { interior_mut: false, has_attrs: attrs.len() != 0 })?
             let n = variants.len()
             if n == 0 { fail Malformed { at: out.len() } }
@@ -549,6 +612,43 @@ pub fn put_nominal(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
                 for v in variants { nominal_unique(mut names, v.name, out.len())?; put_nominal_variant(d, v, mut out)? }
             }
             if attrs.len() != 0 { put_attrs(d, attrs, mut out)? }
+            let any_vwit = false
+            for v in variants {
+                if v.wit is Option.Some { any_vwit = true; break }
+                for f in v.fields { if f.wit is Option.Some { any_vwit = true; break } }
+                if any_vwit { break }
+            }
+            if wit is Option.Some || any_vwit {
+                put_le(mut out, NOMINAL_COMPONENT_WIT, 4)
+                match wit {
+                    Option.Some(wm) => { out.push(1u8); put_wit_meta(wm, mut out)? }
+                    Option.None => out.push(0u8)
+                }
+                let vwits: Vec<u64> = []
+                for vi in 0..variants.len() {
+                    let v = variants[vi]
+                    let has_any = v.wit is Option.Some || (for f in v.fields { if f.wit is Option.Some { break true } } else { false })
+                    if has_any { vwits.push(vi) }
+                }
+                nominal_put_count(mut out, vwits.len())?
+                for vi in vwits {
+                    put_le(mut out, vi, 4)
+                    let v = variants[vi]
+                    match v.wit {
+                        Option.Some(wm) => { out.push(1u8); put_wit_meta(wm, mut out)? }
+                        Option.None => out.push(0u8)
+                    }
+                    let fwits: Vec<(u64, blood.WitMeta)> = []
+                    for fi in 0..v.fields.len() {
+                        if v.fields[fi].wit is Option.Some(wm) { fwits.push((fi, wm.clone())) }
+                    }
+                    nominal_put_count(mut out, fwits.len())?
+                    for (fi, wm) in fwits {
+                        put_le(mut out, fi, 4)
+                        put_wit_meta(wm, mut out)?
+                    }
+                }
+            }
         }
         _ => fail Unsupported { what: "not a struct or enum" }
     }

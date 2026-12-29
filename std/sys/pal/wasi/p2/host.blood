@@ -1,0 +1,138 @@
+/// WASI 0.2.6 (`wasm32-wasip2`) CLI stdio, terminal, argv, environment, and exit implementation.
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_p2` (`wit_p2.blood`).
+namespace std;
+
+/// Write `bytes` to stdout (`fd == 1`) or stderr (`fd == 2`) via `wasi:cli/{stdout,stderr}` +
+/// `wasi:io/streams#blocking-write-and-flush`, chunked to <= 4096 bytes per WASI 0.2 spec.
+pub fn std.rt.wasi_p2_stdio_write(fd: i32, bytes: [u8], mut written: u64) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let stream = if fd == 2i32 {
+        std.wasi_p2.stderr_get_stderr()
+    } else {
+        std.wasi_p2.stdout_get_stdout()
+    }
+    defer stream.close()
+    wasi_p2_output_stream_write_all(stream, bytes, mut written)?
+}
+
+/// Write `bytes` to any WASI 0.2 `OutputStream`, chunked to <= 4096 bytes.
+priv fn wasi_p2_output_stream_write_all(stream: std.wasi_p2.OutputStream, bytes: [u8], mut written: u64) fails { std.os.Errno } {
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let rem = bytes.len() - off
+        let chunk_len = if rem > 4096u64 { 4096u64 } else { rem }
+        let chunk: Vec<u8> = Vec.with_capacity(chunk_len)
+        for i in off..(off + chunk_len) { chunk.push(bytes[i]) }
+        match std.wasi_p2.OutputStream.blocking_write_and_flush(stream, chunk) {
+            Result.Ok(_) => {
+                off += chunk_len
+                written = off
+            }
+            Result.Err(se) => match move se {
+                std.wasi_p2.StreamError.LastOperationFailed { value } => {
+                    value.close()
+                    fail std.os.Errno { code: std.os.EIO }
+                }
+                std.wasi_p2.StreamError.Closed => fail std.os.Errno { code: std.os.EPIPE }
+            }
+        }
+    }
+}
+
+/// Read up to `want` bytes from stdin via `wasi:cli/stdin` + `wasi:io/streams#blocking-read`.
+pub fn std.rt.wasi_p2_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let stream = std.wasi_p2.stdin_get_stdin()
+    defer stream.close()
+    wasi_p2_input_stream_read(stream, want, mut into)?
+}
+
+/// Read up to `want` bytes from any WASI 0.2 `InputStream`; returns `0` on EOF (`closed`).
+priv fn wasi_p2_input_stream_read(stream: std.wasi_p2.InputStream, want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    match std.wasi_p2.InputStream.blocking_read(stream, want) {
+        Result.Ok(data) => {
+            if data.len() > 0u64 { into.push_bytes(data[..]) }
+            data.len()
+        }
+        Result.Err(se) => match move se {
+            std.wasi_p2.StreamError.LastOperationFailed { value } => {
+                value.close()
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            std.wasi_p2.StreamError.Closed => 0u64
+        }
+    }
+}
+
+/// Check whether stdin (`0`), stdout (`1`), or stderr (`2`) is attached to a terminal via
+/// `wasi:cli/terminal-{stdin,stdout,stderr}@0.2.6`.
+pub fn std.rt.wasi_p2_is_tty(fd: i32) -> bool {
+    if !(std.os.wasm_env() is .WasiP2) { return false }
+    if fd == 0i32 {
+        match std.wasi_p2.terminal_stdin_get_terminal_stdin() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
+        }
+    } else if fd == 1i32 {
+        match std.wasi_p2.terminal_stdout_get_terminal_stdout() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
+        }
+    } else if fd == 2i32 {
+        match std.wasi_p2.terminal_stderr_get_terminal_stderr() {
+            Option.Some(t) => { t.close(); true }
+            Option.None => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Read all CLI arguments (`argv[0..argc]`) via `wasi:cli/environment#get-arguments`.
+pub fn std.rt.wasi_p2_args() -> Vec<std.bytes.Bytes> {
+    if !(std.os.wasm_env() is .WasiP2) { return [] }
+    let args = std.wasi_p2.environment_get_arguments()
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len())
+    for a in args {
+        let b = std.bytes.Bytes.new()
+        if a.len() > 0u64 { b.push_str(a) }
+        out.push(b)
+    }
+    out
+}
+
+/// Read all environment entries via `wasi:cli/environment#get-environment`.
+pub fn std.rt.wasi_p2_environ() -> Vec<std.sys.EnvEntryBytes> {
+    if !(std.os.wasm_env() is .WasiP2) { return [] }
+    let entries = std.wasi_p2.environment_get_environment()
+    let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(entries.len())
+    for (k, v) in entries {
+        let key_b = std.bytes.Bytes.new()
+        if k.len() > 0u64 { key_b.push_str(k) }
+        let val_b = std.bytes.Bytes.new()
+        if v.len() > 0u64 { val_b.push_str(v) }
+        out.push(std.sys.EnvEntryBytes { key: key_b, value: val_b })
+    }
+    out
+}
+
+/// Look up a single environment variable by `name`.
+pub fn std.rt.wasi_p2_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
+    for entry in std.rt.wasi_p2_environ() {
+        if entry.key.view_of().len() == name.len() {
+            let matched = for i in 0..name.len() {
+                if entry.key.view_of()[i] != name.byte(i) { break false }
+            } else { true }
+            if matched { return Option.Some(entry.value.clone()) }
+        }
+    }
+    Option.None
+}
+
+/// Exit the WASI 0.2 component with `code` (`0` = Ok, non-zero = Err).
+pub fn std.rt.wasi_p2_exit(code: i32) {
+    if !(std.os.wasm_env() is .WasiP2) { return }
+    let status: Result<(), ()> = if code == 0i32 { Result.Ok(()) } else { Result.Err(()) }
+    std.wasi_p2.exit_exit(status)
+}

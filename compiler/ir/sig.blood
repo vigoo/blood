@@ -337,14 +337,24 @@ pub const STD_OS_DIR_FD_ORIGIN: NominalOrigin = NominalOrigin { a: 0x820fb4c8bb7
 pub const STD_SYNC_ORDERING_ORIGIN: NominalOrigin = NominalOrigin { a: 0x4479c6c3ebf0555b, b: 0x7fb8c505d2c16e08 }
 /// Canonical `std.os.Os` nominal origin.
 pub const STD_OS_ORIGIN: NominalOrigin = NominalOrigin { a: 0x2cab3b6b68f23495, b: 0x73d9a2e53835d10e }
+/// Canonical `std.os.WasmEnv` nominal origin (`derived_origin("std.os", "WasmEnv")`).
+pub const STD_WASM_ENV_ORIGIN: NominalOrigin = NominalOrigin { a: 17507155378801956705u64, b: 11563137522507439789u64 }
 /// Canonical sealed `std.mem.Zeroable` trait nominal origin.
 pub const STD_MEM_ZEROABLE_ORIGIN: NominalOrigin = NominalOrigin { a: 0x6382deb6a735b3d1, b: 0x5ebe5374faf57545 }
+/// Component Model metadata on a signature (`SigNode.{Service, Layer, Struct}`).
+@derive(Eq, bind.Pack)
+pub enum SigComponentAttr {
+    Import { iface: str, resource: Option<SlotPath> = Option.None }
+    Export { iface: str = "", resource: Option<SlotPath> = Option.None }
+    Resource { iface: str, wit_name: str = "" }
+}
+
 @derive(bind.Pack)
 /// attrs: a BLAKE3 digest of the field's attribute bytes (refs inside stay slot-relative), so a
 /// derived impl keyed on this sig changes when an attribute does. None when it has none.
 /// default: the field's default as an index into Sig.values when it is closed (SigValue); None
 /// with has_default true when the default is something else, which a constructor refuses.
-pub struct SigField { name: str, ty: TyId, has_default: bool, private: bool, attrs: Option<Hash> = Option<Hash>.None, default: Option<u32> = Option<u32>.None, align: u32 = 0 }
+pub struct SigField { name: str, ty: TyId, has_default: bool, private: bool, attrs: Option<Hash> = Option<Hash>.None, default: Option<u32> = Option<u32>.None, align: u32 = 0, wit: Option<WitMeta> = Option.None }
 
 /// A literal as written. A bare one stays untyped (Int is the written high and low words,
 /// Float the written bits, Char the code point) and is typed against the field at its use; a
@@ -385,7 +395,7 @@ pub enum SigValue {
 }
 
 @derive(bind.Pack)
-pub struct SigVariant { name: str, fields: Vec<SigField>, private: bool = false, attrs: Option<Hash> = Option<Hash>.None }
+pub struct SigVariant { name: str, fields: Vec<SigField>, private: bool = false, attrs: Option<Hash> = Option<Hash>.None, wit: Option<WitMeta> = Option.None }
 
 @derive(bind.Pack)
 pub struct SigBound { target: SlotPath, args: Vec<TyId> }
@@ -401,7 +411,7 @@ pub struct SigGeneric { bounds: Vec<SigBound>, linear: bool = false, default: Op
 @derive(bind.Pack)
 /// `target_mask`: a foreign op's `@target(os = ..)`, one bit per `std.os.Os` tag; `255` is every OS.
 /// `ptr_params`: the foreign op's `@ptr` parameters, bit `i` for parameter `i`, each one C pointer.
-pub struct SigOp { name: str, params: Vec<SigParam>, ret: TyId, fails: Vec<SlotPath>, symbol: Option<str>, private: bool = false, variadic_from: Option<u8> = Option<u8>.None , from: Vec<SigFromRow> = [], target_mask: u8 = 255, ptr_params: u64 = 0, defaults: Vec<Option<u32>> = [] }
+pub struct SigOp { name: str, params: Vec<SigParam>, ret: TyId, fails: Vec<SlotPath>, symbol: Option<str>, private: bool = false, variadic_from: Option<u8> = Option<u8>.None , from: Vec<SigFromRow> = [], target_mask: u8 = 255, ptr_params: u64 = 0, defaults: Vec<Option<u32>> = [], wit: Option<WitMeta> = Option.None }
 
 /// Ambient host capability vocabulary.
 /// `Cap.Poll`, `Cap.TlsRoots`, `Cap.Signals`, `Cap.Caps`, and `Cap.HostTelemetry` are internal
@@ -562,16 +572,16 @@ pub enum SigNode {
     /// `repr` and `align` (0: none written) are interface: they decide every user's layout.
     /// `interior_mut`: std's `@interior_mut`, a value whose bytes change behind a shared reference.
     /// `lang`: the `@lang` word (`LANG_ITEMS`) the compiler knows this nominal by, `""` for none.
-    Struct { origin: NominalOrigin, fields: Vec<SigField>, ownership: DeclOwnership, repr: StructRepr = StructRepr.Default, align: u32 = 0, interior_mut: bool = false, lang: str = "", attrs: Option<Hash> = Option<Hash>.None }
-    Enum { origin: NominalOrigin, variants: Vec<SigVariant>, ownership: DeclOwnership, repr: EnumRepr = EnumRepr.Default, align: u32 = 0, lang: str = "", attrs: Option<Hash> = Option<Hash>.None }
+    Struct { origin: NominalOrigin, fields: Vec<SigField>, ownership: DeclOwnership, repr: StructRepr = StructRepr.Default, align: u32 = 0, interior_mut: bool = false, lang: str = "", attrs: Option<Hash> = Option<Hash>.None, component: Option<SigComponentAttr> = Option.None, wit: Option<WitMeta> = Option.None }
+    Enum { origin: NominalOrigin, variants: Vec<SigVariant>, ownership: DeclOwnership, repr: EnumRepr = EnumRepr.Default, align: u32 = 0, lang: str = "", attrs: Option<Hash> = Option<Hash>.None, wit: Option<WitMeta> = Option.None }
     Const { origin: NominalOrigin, ty: TyId, value: SigConstValue = SigConstValue.Unread }
     Test { params: Vec<SigParam> }
     /// Declaration ordinal of each default, in graph order. No body or body slot is signed.
-    Service { origin: NominalOrigin, ops: Vec<SigOp>, foreign: bool, shareable: bool = false, defaults: Vec<u32> = [] }
+    Service { origin: NominalOrigin, ops: Vec<SigOp>, foreign: bool, shareable: bool = false, defaults: Vec<u32> = [], component: Option<SigComponentAttr> = Option.None, wit: Option<WitMeta> = Option.None }
     /// `state` is the layer's `let` steps and `cleanups` its `defer`/`errdefer` steps, each as
     /// the closed data or the call a provider writes for it: the steps' own bodies stay the
     /// layer's. `fails` is the header's row, what building the layer or leaving it may fail with.
-    Layer { services: Vec<SlotPath>, self_ty: Option<TyId>, params: Vec<SigParam>, needs: Vec<SlotPath>, ambient_caps: u32 = 0, routes: Vec<LayerRoute> = [], state: Vec<SigStateField> = [], fails: Vec<SlotPath> = [], cleanups: Vec<SigCleanup> = [] }
+    Layer { services: Vec<SlotPath>, self_ty: Option<TyId>, params: Vec<SigParam>, needs: Vec<SlotPath>, ambient_caps: u32 = 0, routes: Vec<LayerRoute> = [], state: Vec<SigStateField> = [], fails: Vec<SlotPath> = [], cleanups: Vec<SigCleanup> = [], component: Option<SigComponentAttr> = Option.None }
     /// deriver, attrs and uses are body-zone in canonical form, so they are not interface: a
     /// @derive expansion reads the trait's Def under its own key.
     Trait { origin: NominalOrigin, ops: Vec<SigOp>, defaults: Vec<u32> = [] }

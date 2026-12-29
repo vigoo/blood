@@ -277,7 +277,11 @@ priv fn cc_compile_target_flag_with(target: str, macos_deployment_target: str) -
     let t = std.text.trim(target)
     if t == "" { return "" }
     match cc_parsed_target(t) {
-        Option.Some { value: pt } => cc_effective_target_flag_with(pt, macos_deployment_target)
+        Option.Some { value: pt } => if pt.spec is compiler.TargetSpec.Wasm32(.WasiP3) {
+            "--target=wasm32-wasip2"
+        } else {
+            cc_effective_target_flag_with(pt, macos_deployment_target)
+        }
         Option.None => "--target=$t"
     }
 }
@@ -698,6 +702,11 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         macos_minos: plan.macos_minos,
         output_mode: plan.output_mode,
         header: plan.header.clone(),
+        wit_path: plan.wit_path.clone(),
+        wit_world: plan.wit_world.clone(),
+        wit_invert: plan.wit_invert,
+        wit_text: plan.wit_text.clone(),
+        emit_wit: plan.emit_wit.clone(),
     }
 }
 

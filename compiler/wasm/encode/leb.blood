@@ -1,0 +1,58 @@
+/// Low-level WebAssembly & Component Model binary encoding primitives (LEB128, strings, section framing).
+namespace blood.wasm;
+
+/// Append unsigned LEB128-encoded `u32` to `out`.
+pub fn push_u32_leb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            return
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Append signed LEB128-encoded `i32` to `out`.
+pub fn push_i32_sleb(mut out: Vec<u8>, val: i32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let sign = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign) || (v == -1i32 && sign) {
+            out.push(byte)
+            return
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Append length-prefixed UTF-8 WebAssembly name to `out`.
+pub fn push_wasm_str(mut out: Vec<u8>, s: str) {
+    push_u32_leb(mut out, s.len().to_u32())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+/// Append a Component Model `ComponentExternName` (`0x00` kebab/interface name + LEB128 string).
+pub fn push_extern_name(mut out: Vec<u8>, name: str) {
+    out.push(0x00u8)
+    push_wasm_str(mut out, name)
+}
+
+/// Append a raw WebAssembly/Component section (`id` + byte length + `payload`).
+pub fn push_raw_section(mut out: Vec<u8>, sec_id: u8, payload: [u8]) {
+    out.push(sec_id)
+    push_u32_leb(mut out, payload.len().to_u32())
+    for b in payload { out.push(b) }
+}
+
+/// Append a vector-framed section (`id` + total length + `count` + `items_bytes`).
+pub fn push_vec_section(mut out: Vec<u8>, sec_id: u8, count: u32, items: [u8]) {
+    let body: Vec<u8> = []
+    push_u32_leb(mut body, count)
+    for b in items { body.push(b) }
+    push_raw_section(mut out, sec_id, body[..])
+}

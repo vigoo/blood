@@ -133,6 +133,7 @@ pub struct UnitCallee {
     clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false,
     memory: FnMemory = FnMemory.Impure, willreturn: bool = false,
     with_capacity_empty: bool = false, switch_arm_inline: bool = false,
+    pub may_suspend: bool = false,
 }
 @derive(bind.Pack)
 pub struct UnitBakedBuf { fields: Vec<u64>, len: u64 }
@@ -223,6 +224,8 @@ pub struct UnitInput {
     pub sym_hashes: Vec<(u32, SymbolHash)> = [],
     /// Optional shard-level `PCLMULQDQ` twin plan for x86-64 probe targets.
     pub clmul: ClmulUnitPlan = ClmulUnitPlan {},
+    /// True on `wasm32-wasip3` when this unit transitively reaches `std.wasm.p3.suspend_current`.
+    pub may_suspend: bool = false,
 }
 pub fn unit_locate_mode(input: UnitInput) -> LocateMode {
     match input.locate { LocateMode.Off => if input.located { LocateMode.Lines } else { LocateMode.Off }, m => m }

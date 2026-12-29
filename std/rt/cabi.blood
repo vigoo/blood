@@ -1,0 +1,45 @@
+/// Runtime linear-memory bridge for `std.wasm.cabi`.
+///
+/// Lives in `namespace std.rt` so `std/wasm/cabi.blood` can offer safe, bounds-checked
+/// Canonical ABI v2 marshaling to every Blood package without requiring `std.Unsafe`.
+namespace std.rt;
+
+@overflow(trap)
+pub fn cabi_alloc(size: u64, align: u64) -> u64 {
+    if size == 0u64 {
+        return if align == 0u64 { 1u64 } else { align }
+    }
+    let addr = rt_alloc(size)
+    if addr == 0u64 { rt_trap(TRAP_HOST_MEMORY_LIMIT, 0u64) }
+    addr
+}
+
+@overflow(trap)
+pub fn cabi_free(base: u64, size: u64) {
+    if size == 0u64 || base == 0u64 { return }
+    rt_free(base)
+}
+
+@inline
+@overflow(trap)
+pub fn cabi_load_u8(base: u64, off: u64) -> u8 {
+    rt_load_u8(base, off)
+}
+
+@inline
+@overflow(trap)
+pub fn cabi_store_u8(base: u64, off: u64, val: u8) {
+    rt_store_u8(base, off, val)
+}
+
+@inline
+@overflow(trap)
+pub fn cabi_load_u64(base: u64, off: u64) -> u64 {
+    rt_load_u64(base, off)
+}
+
+@inline
+@overflow(trap)
+pub fn cabi_store_u64(base: u64, off: u64, val: u64) {
+    rt_store_u64(base, off, val)
+}

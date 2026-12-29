@@ -751,6 +751,7 @@ priv fn probe_capture(mut disk: Disk, clean: str, program: PkgProgram, manifest:
         .Some(ext) => (ext.pkg_cache, ext.allow_local, ext.official_repo_digest, ext.official_version, ext.roots, ext.dirs, ext.files, ext.receipts)
         .None => ("", false, Option.None, "", Vec.new<str>(), Vec.new<ProbeFixed>(), Vec.new<ProbeFixed>(), Vec.new<ProbeFixed>())
     }
+    if program.virtual_files.len() > 0u64 { return .Some([]) }
     let ev = ProbeEvidence {
         version: PROBE_VERSION, purpose: program.purpose, manifest, files: program.files.clone(),
         pkgs: program.pkgs.clone(), dependencies: program.dependencies.clone(), pkg_names, unnameable: program.unnameable.clone(),

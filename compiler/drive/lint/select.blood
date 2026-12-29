@@ -973,6 +973,10 @@ priv fn lint_k2_batch_wave2(
     })
 }
 
+priv fn lint_is_virtual_wit_path(path: str) -> bool {
+    path.starts_with(".wit-gen/") || path.contains("/.wit-gen/")
+}
+
 /// Merge one finished definition's receipt, fixes, and spans into the report in order.
 priv fn lint_k2_apply_one(
     move done: LintBatchDone,
@@ -1203,12 +1207,16 @@ priv fn lint_k2_stream_report_with(
     let helper_facts = Map.new<blood_core.DefId, blood.lint.HelperFacts>()
     let domain_state = LintDomainState { enabled: cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain) }
     let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
+    let has_virtual_wit = for d in decls {
+        if lint_is_virtual_wit_path(d.path) { break true }
+    } else { false }
     let cands: Vec<u64> = []
     for i in 0..entries.len() {
         let entry = entries[i]
         if mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
-        if target_paths is Option.Some || sel_names is Option.Some {
+        if has_virtual_wit || target_paths is Option.Some || sel_names is Option.Some {
             let path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+            if has_virtual_wit && lint_is_virtual_wit_path(path) { continue }
             if target_paths is Option.Some(wanted) {
                 if !wanted.contains(path) { continue }
             }

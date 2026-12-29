@@ -1,0 +1,127 @@
+/// End-to-end test for custom WIT world bindings (`blood wit bindgen` + `blood build --wit --world`).
+///
+/// Proves that a user package with ZERO `ffi` declarations, ZERO `@wasm_import`/`@wasm_export`,
+/// and ZERO manual `std.wasm.cabi` code compiles to a spec-valid Component Model binary whose
+/// decoded WIT matches the source world (imports + resources + records + variants + exports).
+namespace blood.drive;
+
+test "custom WIT world end-to-end: bindgen + build --emit component --wit --world + wasm-tools validate" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "blood-wit-custom-e2e")?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+
+        let wit_src = """
+package demo:app@0.1.0;
+
+interface types {
+    record user {
+        id: u64,
+        name: string,
+        tags: list<string>,
+        active: bool,
+    }
+    enum role { guest, member, admin }
+    flags perms { read, write, exec }
+    variant status { ok(user), not-found, err(string) }
+}
+
+interface store {
+    use types.{user, status, perms};
+    resource bucket {
+        constructor(name: string);
+        get: func(key: string) -> option<list<u8>>;
+        put: func(key: string, val: list<u8>) -> result<_, string>;
+    }
+    lookup: func(id: u64, p: perms) -> status;
+}
+
+interface api {
+    use types.{user, role};
+    greet: func(u: user, r: role) -> result<string, string>;
+}
+
+world greeter {
+    import store;
+    export api;
+}
+"""
+        let wit_file = "${dir}/world.wit"
+        std.sys.write_text(wit_file, wit_src)?
+
+        let wit_res = blood.wit.resolve_wit_path(wit_file)?
+        let Option.Some(wid) = wit_res.find_world("demo:app/greeter@0.1.0") else { assert false; return }
+        let gen_code = blood.wit.generate_world_bindings_with(
+            wit_res,
+            wid,
+            blood.wit.BindgenOptions { namespace_name: "greeter", target_os: "wasip2", priv_raw: true, emit_exports: true },
+        )
+
+        let ws = "${dir}/ws"
+        let db = "${dir}/db"
+        std.sys.Fs.make_dir_all("${ws}/app")?
+        let (lib, id) = wasi_p1_open_std(ws)?
+        // Note: NO `ffi` block in package.blood — sandboxed WIT imports require zero native FFI grants!
+        tgt_write("${ws}/app/package.blood", "Package {\n    name: \"greeter\",\n    version: \"0.1.0\",\n}\n")?
+        tgt_write("${ws}/app/bindings.blood", gen_code)?
+        tgt_write("${ws}/app/main.blood", """
+namespace greeter;
+
+pub fn api_greet(u: User, r: Role) -> Result<str, str> {
+    let b = Bucket.new("users")
+    defer b.close()
+    let _ = Bucket.put(b, "last", [1u8, 2u8, 3u8])
+    let cached = Bucket.get(b, u.name)
+    let st = store_lookup(u.id, Perms { bits: Perms.READ | Perms.WRITE })
+    let role_s = match r {
+        Role.Guest => "guest"
+        Role.Member => "member"
+        Role.Admin => "admin"
+    }
+    match st {
+        Status.Ok { value } => Result.Ok("Hello $${value.name} ($${role_s}), cached=$${cached is Option.Some}!")
+        Status.NotFound => Result.Ok("Hello $${u.name} ($${role_s}), tags=$${u.tags.len()}!")
+        Status.Err { value } => Result.Err("lookup failed: $${value}")
+    }
+}
+""")?
+
+        let out_wasm = "${dir}/greeter.wasm"
+        let cmd = Command.Build {
+            entry: "greeter",
+            out: out_wasm.clone(),
+            target: "wasm32-wasip2",
+            dev: true,
+            kind: blood.drive_core.LinkKind.Component,
+            wit_path: Option.Some(wit_file.clone()),
+            wit_world: Option.Some("greeter"),
+        }
+        let rep = tgt_run_with_std(tgt_inv(db, cmd), ws, mut lib, id)?
+        if rep.code != 0u8 {
+            std.sys.Stdio.eprintln("custom WIT component build failed: ${rep.text}")
+        }
+        assert rep.code == 0u8
+
+        // Verify Component Model magic header (`00 61 73 6d 0d 00 01 00`).
+        let bytes = std.sys.Fs.read(out_wasm)?
+        assert bytes.len() > 8u64
+        assert bytes[0] == 0x00u8 && bytes[1] == 0x61u8 && bytes[2] == 0x73u8 && bytes[3] == 0x6Du8
+        assert bytes[4] == 0x0Du8 && bytes[5] == 0x00u8 && bytes[6] == 0x01u8 && bytes[7] == 0x00u8
+
+        // If `wasm-tools` is available in `~/.cargo/bin`, validate and decode WIT.
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let vr = wasi_p1_run_wasmtime(wt_bin, ["validate", out_wasm.clone()])?
+            if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasm-tools validate failed: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+            }
+            assert vr.status is std.sys.Exit.Code { code: 0 }
+            let wr = wasi_p1_run_wasmtime(wt_bin, ["component", "wit", out_wasm])?
+            assert wr.status is std.sys.Exit.Code { code: 0 }
+            let decoded = std.text.from_utf8_lossy(wr.stdout[..])
+            assert decoded.contains("import demo:app/store@0.1.0;")
+            assert decoded.contains("export demo:app/api@0.1.0;")
+            assert decoded.contains("resource bucket")
+        }
+    }
+}

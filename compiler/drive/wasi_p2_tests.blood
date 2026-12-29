@@ -1,0 +1,854 @@
+/// End-to-end WASI Preview 2 (`wasm32-wasip2`) & Component Model conformance suite executed under real `wasmtime`.
+namespace blood.drive;
+
+priv fn wasi_p2_build_entry(
+    ws: str,
+    db: str,
+    entry: str,
+    out_wasm: str,
+    emit_kind: blood.drive_core.LinkKind,
+    mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let cmd = Command.Build {
+        entry: entry.clone(),
+        out: out_wasm.clone(),
+        target: "wasm32-wasip2",
+        dev: true,
+        kind: emit_kind,
+    }
+    let res = tgt_run_with_std(tgt_inv(db, cmd), ws, mut lib, id)?
+    if res.code != 0u8 {
+        std.sys.Stdio.eprintln("build failed for $entry: ${res.text}")
+    }
+    assert res.code == 0u8
+}
+
+priv fn wasi_p2_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(0u64) }
+    if needle.len() > hay.len() { return Option.None }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn wasi_p2_ascii_lower(s: str) -> str {
+    let out: str = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn wasi_p2_trim_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == 32u8 || s.byte(start) == 9u8 || s.byte(start) == 13u8 || s.byte(start) == 10u8) {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8 || s.byte(end - 1u64) == 13u8 || s.byte(end - 1u64) == 10u8) {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+priv fn wasi_p2_parse_u64(s: str) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    acc
+}
+
+priv fn wasi_p2_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+/// Minimal local HTTP/1.1 test server running on an already-bound loopback listener.
+/// Serves deterministic routes for E2E `wasi:http/outgoing-handler@0.2.6` testing and exits on `GET /shutdown`.
+priv fn wasi_p2_http_test_server(port_tx: std.sync.Channel<u16>) needs { std.sys.Net } {
+    let Ok(listener) = (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })) else {
+        let _ = port_tx.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    let _ = port_tx.send(port)
+    if port == 0u16 { return }
+    for _ in 0u64..32u64 {
+        let Ok(conn) = (try std.sys.Net.accept(listener)) else { break }
+        defer std.sys.Net.close_quiet(move conn)
+
+        // Read until end of HTTP headers `\r\n\r\n`.
+        let raw = std.bytes.Bytes.new()
+        let hdr_end: Option<u64> = Option.None
+        while hdr_end is Option.None && raw.len() < 65536u64 {
+            let Ok(n) = (try std.sys.Net.recv_upto(conn, mut raw, 4096u64)) else { break }
+            if n == 0u64 { break }
+            let cur = std.text.from_utf8_lossy(raw.view_of())
+            hdr_end = wasi_p2_find_sub(cur, "\r\n\r\n")
+        }
+        let Option.Some(he) = hdr_end else { continue }
+        let body_start = he + 4u64
+        let head_str = std.text.from_utf8_lossy(raw.view_of()[0..he])
+
+        // Parse request line `METHOD TARGET HTTP/1.1` and selected headers.
+        let method: str = "GET"
+        let target: str = "/"
+        let content_len: u64 = 0u64
+        let is_chunked = false
+        let x_test_hdr: str = ""
+        let req_ct: str = ""
+        let line_idx: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos <= head_str.len() {
+            let nl = wasi_p2_find_sub(head_str[pos..head_str.len()], "\r\n")
+            let end = match nl { Option.Some(d) => pos + d, Option.None => head_str.len() }
+            let line = head_str[pos..end]
+            if line_idx == 0u64 {
+                if wasi_p2_find_sub(line, " ") is Option.Some(sp1) {
+                    method = line[0u64..sp1].clone()
+                    let rest = line[sp1 + 1u64..line.len()]
+                    if wasi_p2_find_sub(rest, " ") is Option.Some(sp2) {
+                        target = rest[0u64..sp2].clone()
+                    } else {
+                        target = rest.clone()
+                    }
+                }
+            } else if wasi_p2_find_sub(line, ":") is Option.Some(col) {
+                let k = wasi_p2_ascii_lower(wasi_p2_trim_ws(line[0u64..col]))
+                let v = wasi_p2_trim_ws(line[col + 1u64..line.len()])
+                if k == "content-length" { content_len = wasi_p2_parse_u64(v) }
+                else if k == "transfer-encoding" && wasi_p2_ascii_lower(v).contains("chunked") { is_chunked = true }
+                else if k == "x-test-hdr" { x_test_hdr = v.clone() }
+                else if k == "content-type" { req_ct = v.clone() }
+            }
+            line_idx += 1u64
+            match nl { Option.Some(_) => { pos = end + 2u64 }, Option.None => break }
+        }
+
+        // Read remaining request body bytes (`Content-Length` or `Transfer-Encoding: chunked`).
+        let req_body: str = ""
+        if is_chunked {
+            loop {
+                let cur = std.text.from_utf8_lossy(raw.view_of()[body_start..raw.len()])
+                if cur.contains("0\r\n\r\n") { break }
+                let Ok(n) = (try std.sys.Net.recv_upto(conn, mut raw, 4096u64)) else { break }
+                if n == 0u64 { break }
+            }
+            let chunk_raw = std.text.from_utf8_lossy(raw.view_of()[body_start..raw.len()])
+            let cpos: u64 = 0u64
+            while cpos < chunk_raw.len() {
+                let Option.Some(crlf) = wasi_p2_find_sub(chunk_raw[cpos..chunk_raw.len()], "\r\n") else { break }
+                let hex_s = wasi_p2_trim_ws(chunk_raw[cpos..cpos + crlf])
+                let clen: u64 = 0u64
+                for i in 0u64..hex_s.len() {
+                    let b = hex_s.byte(i)
+                    let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                        else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+                        else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+                        else { break }
+                    clen = clen * 16u64 + d
+                }
+                cpos = cpos + crlf + 2u64
+                if clen == 0u64 { break }
+                if cpos + clen <= chunk_raw.len() {
+                    req_body.push(chunk_raw[cpos..cpos + clen])
+                }
+                cpos = cpos + clen + 2u64
+            }
+        } else {
+            while raw.len() < body_start + content_len {
+                let need = (body_start + content_len) - raw.len()
+                let Ok(n) = (try std.sys.Net.recv_upto(conn, mut raw, if need > 4096u64 { 4096u64 } else { need })) else { break }
+                if n == 0u64 { break }
+            }
+            if raw.len() > body_start {
+                req_body = std.text.from_utf8_lossy(raw.view_of()[body_start..raw.len()])
+            }
+        }
+
+        let shutdown = false
+        let resp: str = if method == "GET" && target == "/shutdown" {
+            shutdown = true
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBYE"
+        } else if method == "GET" && target == "/hello?foo=bar&n=42" {
+            let body = "HELLO|foo=bar&n=42|${x_test_hdr}"
+            "HTTP/1.1 200 OK\r\nX-Echo-Hdr: ${x_test_hdr}\r\nX-Server: blood-e2e\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else if method == "POST" && target == "/echo" {
+            "HTTP/1.1 201 Created\r\nX-Method: POST\r\nX-Req-Ct: ${req_ct}\r\nContent-Length: ${req_body.len()}\r\nConnection: close\r\n\r\n${req_body}"
+        } else if method == "PUT" && target == "/item/7" {
+            let body = "PUT:${req_body}"
+            "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        } else if method == "DELETE" && target == "/item/7" {
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if method == "GET" && target == "/large" {
+            let payload: str = ""
+            for _ in 0u64..5000u64 { payload.push("0123456789abcdef") }
+            "HTTP/1.1 200 OK\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n${payload}"
+        } else if method == "GET" && target == "/status/404" {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 14\r\nConnection: close\r\n\r\nNOT_FOUND_BODY"
+        } else if method == "GET" && target == "/status/500" {
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 7\r\nConnection: close\r\n\r\nERR_500"
+        } else if method == "GET" && target == "/multi-header" {
+            "HTTP/1.1 200 OK\r\nX-Multi: alpha\r\nX-Multi: beta\r\nContent-Length: 5\r\nConnection: close\r\n\r\nMULTI"
+        } else {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNO_SUCH_R"
+        }
+        let resp_bytes = wasi_p2_str_to_bytes(resp)
+        let _ = (try std.sys.Net.send(conn, resp_bytes[..])).ok()
+        if shutdown { break }
+    }
+}
+
+/// Send a raw HTTP/1.1 request over loopback TCP and return the full response text.
+priv fn wasi_p2_raw_http_request(port: u16, req_text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    defer std.sys.Net.close_quiet(move conn)
+    let req_bytes = wasi_p2_str_to_bytes(req_text)
+    std.sys.Net.send(conn, req_bytes[..])?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut out, 4096u64)?
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Pick an ephemeral free loopback port by binding and closing a temporary TCP listener.
+priv fn wasi_p2_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+priv fn wasi_p2_run_http_client_e2e(
+    wt: str,
+    http_client_wasm: str,
+    closed_port: u16,
+) -> std.sys.Output needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port_ch = std.sync.Channel.new<u16>(1u64)
+    defer std.sync.Channel.release(move port_ch)
+    let r_http = scope(max_concurrency = 2) {
+        let srv = fork {
+            wasi_p2_http_test_server(port_ch)
+        }
+        let http_port = port_ch.recv() ?? 0u16
+        assert http_port > 0u16
+        let cli_res = try wasi_p1_run_wasmtime(wt.clone(), [
+            "run", "-S", "http=y",
+            "--env", "TEST_PORT=${http_port}",
+            "--env", "CLOSED_PORT=${closed_port}",
+            "--", http_client_wasm.clone(),
+        ])
+        let _ = (try wasi_p2_raw_http_request(http_port, "GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")).ok()
+        let _ = std.tasks.Task.join(move srv)
+        cli_res
+    }
+    r_http?
+}
+
+test "WASI Preview 2 end-to-end conformance suite under wasmtime" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.ProcSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let Option.Some(wt) = blood.drive_core.find_wasmtime() else {
+            std.test.skip("wasmtime not found on PATH or BLOOD_WASMTIME")
+            return
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-wasi-p2-e2e")?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+        let ws = "$dir/ws"
+        let db = "$dir/db"
+        let work = "$dir/work"
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.make_dir_all("$ws/proxy")?
+        std.sys.Fs.make_dir_all(work)?
+
+        let (lib, id) = wasi_p1_open_std(ws)?
+        if std.sys.Fs.exists("$ws/std")? {
+            tgt_write("$ws/workspace.blood", "Workspace { members: [\"std\", \"app\", \"proxy\"] }\n")?
+        } else {
+            tgt_write("$ws/workspace.blood", "Workspace { members: [\"app\", \"proxy\"] }\n")?
+        }
+        tgt_write("$ws/app/package.blood", """
+Package {
+    name: "app",
+    version: "0.1.0",
+    caps: [.Stdio, .Env, .Fs, .Clock, .Random, .Net, .Process, .Tty],
+}
+""")?
+        tgt_write("$ws/proxy/package.blood", """
+Package {
+    name: "proxy",
+    version: "0.1.0",
+    caps: [.Stdio, .Net],
+}
+""")?
+
+        // 1. CLI exit code, stdout (>4 KiB multi-chunk streaming), stderr, args, env, and WasmEnv.WasiP2 check.
+        tgt_write("$ws/app/cli.blood", """
+namespace app;
+
+pub fn app.cli.main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    assert std.os.target() is .Wasm
+    assert std.os.wasm_env() is .WasiP2
+    let big: str = ""
+    for _ in 0u64..200u64 { big.push("0123456789abcdef0123456789abcdef") }
+    let _ = (try std.sys.Stdio.write_out("WASI_P2_OK len=$${big.len()}\\n")).ok()
+    let _ = (try std.sys.Stdio.write_out(big)).ok()
+    std.sys.Stdio.eprintln("WASI_P2_ERR")
+    let args = std.os.args()
+    assert args.len() == 2u64
+    let a0 = args[0]
+    let a1 = args[1]
+    let env_v = std.sys.Env.var("BLOOD_P2_VAR") ?? ""
+    let _ = (try std.sys.Stdio.write_out("ARGS=$${a0}|$${a1} ENV=$${env_v}\\n")).ok()
+    0u8
+}
+
+pub fn app.fail.main() -> u8 {
+    1u8
+}
+""")?
+
+        // 2. Filesystem CRUD + edge cases (empty file, overwrite truncation, missing file error, multi-entry dir)
+        //    + clocks + sleep + random uniqueness + poll.
+        tgt_write("$ws/app/fs_sys.blood", """
+namespace app;
+
+pub fn app.fs.main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    let ok = try {
+        std.sys.Fs.make_dir_all("/work/sub/deep")?
+        std.sys.Fs.write("/work/sub/deep/hello.txt", [72u8, 105u8, 33u8])?
+        assert std.sys.Fs.exists("/work/sub/deep/hello.txt")?
+        assert std.sys.Fs.read_text("/work/sub/deep/hello.txt")? == "Hi!"
+        let st = std.sys.Fs.stat("/work/sub/deep/hello.txt")?
+        assert st.kind is std.sys.FileKind.File && st.len == 3u64
+
+        // Empty file write/stat/read.
+        std.sys.Fs.write("/work/sub/deep/empty.txt", [])?
+        let est = std.sys.Fs.stat("/work/sub/deep/empty.txt")?
+        assert est.kind is std.sys.FileKind.File && est.len == 0u64
+        assert std.sys.Fs.read_text("/work/sub/deep/empty.txt")? == ""
+
+        // Overwrite existing file with shorter content must truncate cleanly.
+        std.sys.Fs.write("/work/sub/deep/trunc.txt", [65u8, 66u8, 67u8, 68u8, 69u8, 70u8])?
+        assert std.sys.Fs.read_text("/work/sub/deep/trunc.txt")? == "ABCDEF"
+        std.sys.Fs.write("/work/sub/deep/trunc.txt", [88u8, 89u8])?
+        let tst = std.sys.Fs.stat("/work/sub/deep/trunc.txt")?
+        assert tst.len == 2u64 && std.sys.Fs.read_text("/work/sub/deep/trunc.txt")? == "XY"
+
+        // Missing file must return IoError cleanly (not trap).
+        let missing_failed = try {
+            let _ = std.sys.Fs.read_text("/work/sub/deep/no-such-file.txt")?
+            false
+        } catch { _ => true }
+        assert missing_failed
+
+        std.sys.Fs.rename("/work/sub/deep/hello.txt", "/work/sub/deep/moved.txt")?
+        assert !std.sys.Fs.exists("/work/sub/deep/hello.txt")?
+        assert std.sys.Fs.read_text("/work/sub/deep/moved.txt")? == "Hi!"
+        let entries = std.sys.Fs.list("/work/sub/deep")?
+        assert entries.len() == 3u64
+        let _ = std.sys.Fs.copy_file("/work/sub/deep/moved.txt", "/work/sub/deep/copied.txt")?
+        assert std.sys.Fs.read_text("/work/sub/deep/copied.txt")? == "Hi!"
+        std.sys.Fs.remove_tree("/work/sub")?
+        assert !std.sys.Fs.exists("/work/sub")?
+
+        // Clocks + sleep + random uniqueness + poll
+        let t0 = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(15i64))
+        let t1 = std.sys.Clock.now()
+        assert t1 >= t0
+        let wall = std.sys.Clock.wall()
+        assert wall.ns > 1_700_000_000_000_000_000i64
+        let rnd1 = std.sys.Random.bytes(32u64)?
+        let rnd2 = std.sys.Random.bytes(32u64)?
+        assert rnd1.len() == 32u64 && rnd2.len() == 32u64
+        let any_nz = for b in rnd1 { if b != 0u8 { break true } } else { false }
+        assert any_nz
+        let any_diff = for i in 0u64..32u64 { if rnd1[i] != rnd2[i] { break true } } else { false }
+        assert any_diff
+        let p = std.sys.Poll.open()?
+        let evs: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut p, mut evs, std.Option.Some { value: 5_000_000u64 })?
+        assert n == 0u64
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("IO_ERR path=$${path}")
+            false
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("MALFORMED_ERR")
+            false
+        }
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("ERRNO=$${code}")
+            false
+        }
+    }
+    if ok {
+        let _ = (try std.sys.Stdio.write_out("FS_CLOCK_RAND_OK\\n")).ok()
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("FS_CLOCK_RAND_FAIL")
+        1u8
+    }
+}
+""")?
+
+        // 3. Custom WIT component (`--emit component` + `@wasm_export` + `blood.wasm.encode_component`).
+        tgt_write("$ws/app/calc.blood", """
+namespace app;
+
+@wasm_export("demo:calc/ops@0.1.0#add")
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+""")?
+
+        // 4. Networking (TCP sequential accepts, 40 KiB streaming, EOF, connection refused;
+        //    UDP bidirectional 1B & 1024B datagrams + sender port; DNS localhost & nonexistent; TTY).
+        tgt_write("$ws/app/net.blood", """
+namespace app;
+
+pub fn app.net.main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns } {
+    // Piped stdin/stdout/stderr must report is_tty == false.
+    assert !std.sys.Stdio.is_tty(0i32)
+    assert !std.sys.Stdio.is_tty(1i32)
+    assert !std.sys.Stdio.is_tty(2i32)
+    let ok = try {
+        // DNS resolution for localhost + clean failure on nonexistent `.invalid` domain.
+        let addrs = std.sys.Dns.resolve("localhost")?
+        assert addrs.len() >= 1u64
+        let bad_dns_failed = try {
+            let _ = std.sys.Dns.resolve("blood-nonexistent-host.invalid")?
+            false
+        } catch { _ => true }
+        assert bad_dns_failed
+
+        // TCP loopback: listen on 127.0.0.1:0.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port > 0u16
+
+        // Connection #1: small PING/PONG + clean EOF detection after client closes.
+        {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+            let server = try { std.sys.Net.accept(listener)? } catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+            defer std.sys.Net.close_quiet(move server)
+            {
+                defer std.sys.Net.close_quiet(move client)
+                std.sys.Net.send(client, [80u8, 73u8, 78u8, 71u8])?
+                let buf = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(server, mut buf, 64u64)?
+                assert n == 4u64 && std.text.from_utf8_lossy(buf.view_of()) == "PING"
+                std.sys.Net.send(server, [80u8, 79u8, 78u8, 71u8])?
+                let rbuf = std.bytes.Bytes.new()
+                let rn = std.sys.Net.recv_upto(client, mut rbuf, 64u64)?
+                assert rn == 4u64 && std.text.from_utf8_lossy(rbuf.view_of()) == "PONG"
+            }
+            let eof_buf = std.bytes.Bytes.new()
+            let eof_n = std.sys.Net.recv_upto(server, mut eof_buf, 64u64)?
+            assert eof_n == 0u64
+        }
+
+        // Connection #2 on the SAME listener: 40,000-byte multi-chunk streaming payload.
+        {
+            let client2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+            let server2 = try { std.sys.Net.accept(listener)? } catch { e => { std.sys.Net.close_quiet(move client2); fail e } }
+            defer std.sys.Net.close_quiet(move server2)
+            {
+                defer std.sys.Net.close_quiet(move client2)
+                let chunk: Vec<u8> = []
+                for i in 0u64..1000u64 { chunk.push((i % 251u64).to_u8()) }
+                for _ in 0u64..40u64 {
+                    std.sys.Net.send(client2, chunk[..])?
+                }
+            }
+            let got = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Net.recv_upto(server2, mut got, 4096u64)?
+                if n == 0u64 { break }
+            }
+            assert got.len() == 40000u64
+            let gv = got.view_of()
+            for i in 0u64..40000u64 {
+                assert gv[i] == ((i % 1000u64) % 251u64).to_u8()
+            }
+        }
+
+        // TCP connection refused on a closed port must return IoError cleanly (no trap).
+        let closed_port = {
+            let tmp_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tmp_l)
+            std.sys.Net.local_port(tmp_l)?
+        }
+        let refused_failed = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(closed_port), Option.None)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); false }
+            .Err(_) => true
+        }
+        assert refused_failed
+
+        // UDP loopback: bidirectional 1-byte and 1024-byte datagrams + sender port check.
+        let u1 = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move u1)
+        let u2 = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move u2)
+        let p1 = std.sys.Net.local_port(u1)?
+        let p2 = std.sys.Net.local_port(u2)?
+
+        let s1 = std.sys.Net.send_to(u1, std.sys.SocketAddr.localhost(p2), [42u8])?
+        assert s1 == 1u64
+        let ubuf1 = std.bytes.Bytes.new()
+        let info1 = std.sys.Net.recv_from(u2, mut ubuf1, 64u64)?
+        assert info1.len == 1u64 && ubuf1.view_of()[0] == 42u8 && info1.addr.port() == p1
+
+        let big_dgram: Vec<u8> = []
+        for i in 0u64..1024u64 { big_dgram.push(((i * 7u64 + 3u64) % 256u64).to_u8()) }
+        let s2 = std.sys.Net.send_to(u2, std.sys.SocketAddr.localhost(p1), big_dgram[..])?
+        assert s2 == 1024u64
+        let ubuf2 = std.bytes.Bytes.new()
+        let info2 = std.sys.Net.recv_from(u1, mut ubuf2, 2048u64)?
+        assert info2.len == 1024u64 && info2.addr.port() == p2
+        let uv2 = ubuf2.view_of()
+        for i in 0u64..1024u64 {
+            assert uv2[i] == ((i * 7u64 + 3u64) % 256u64).to_u8()
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("NET_IO_ERR path=$${path}")
+            false
+        }
+        _ => {
+            std.sys.Stdio.eprintln("NET_DNS_ERR")
+            false
+        }
+    }
+    if ok {
+        let _ = (try std.sys.Stdio.write_out("NET_DNS_OK\\n")).ok()
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("NET_DNS_FAIL")
+        1u8
+    }
+}
+""")?
+
+        // 5. Outgoing HTTP client E2E (`wasi:http/outgoing-handler@0.2.6`) against a live local HTTP/1.1 server.
+        tgt_write("$ws/app/http_client.blood", """
+namespace app;
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn read_all_body(body_h: u32, stream_h: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    loop {
+        let (chunk, done) = std.wasm.http_read_chunk(stream_h, 8192u64)
+        for b in chunk { out.push(b) }
+        if done { break }
+    }
+    std.wasm.http_close_body(body_h, stream_h)
+    out
+}
+
+priv fn find_hdr(hdrs: [std.wasm.WasiHttpHeader], name: str) -> str {
+    for h in hdrs {
+        if h.name == name { return std.text.from_utf8_lossy(h.value[..]) }
+    }
+    ""
+}
+
+pub fn app.http_client.main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let port_s = std.sys.Env.var("TEST_PORT") ?? ""
+    let closed_s = std.sys.Env.var("CLOSED_PORT") ?? ""
+    assert port_s != "" && closed_s != ""
+    let auth = "127.0.0.1:$${port_s}"
+    let closed_auth = "127.0.0.1:$${closed_s}"
+    let ok = try {
+        // 5a. GET with query string + custom request header + response header verification.
+        let h1: Vec<std.wasm.WasiHttpHeader> = [
+            std.wasm.WasiHttpHeader { name: "x-test-hdr", value: str_bytes("blood-val") },
+        ]
+        let r1 = std.wasm.http_open(0u32, 0u32, auth, "/hello?foo=bar&n=42", h1[..], [])?
+        let b1 = read_all_body(r1.body_h, r1.stream_h)
+        assert r1.status == 200u16
+        assert find_hdr(r1.headers[..], "x-echo-hdr") == "blood-val"
+        assert find_hdr(r1.headers[..], "x-server") == "blood-e2e"
+        assert std.text.from_utf8_lossy(b1[..]) == "HELLO|foo=bar&n=42|blood-val"
+
+        // 5b. POST with Content-Type and JSON body -> 201 Created echoing exact body.
+        let h2: Vec<std.wasm.WasiHttpHeader> = [
+            std.wasm.WasiHttpHeader { name: "content-type", value: str_bytes("application/json") },
+        ]
+        let payload2 = str_bytes("{\\"k\\":\\"v\\",\\"n\\":123}")
+        let r2 = std.wasm.http_open(2u32, 0u32, auth, "/echo", h2[..], payload2[..])?
+        let b2 = read_all_body(r2.body_h, r2.stream_h)
+        assert r2.status == 201u16
+        assert find_hdr(r2.headers[..], "x-method") == "POST"
+        assert find_hdr(r2.headers[..], "x-req-ct") == "application/json"
+        assert std.text.from_utf8_lossy(b2[..]) == "{\\"k\\":\\"v\\",\\"n\\":123}"
+
+        // 5c. PUT with body -> 200 OK.
+        let p3 = str_bytes("updated-payload")
+        let r3 = std.wasm.http_open(3u32, 0u32, auth, "/item/7", [], p3[..])?
+        let b3 = read_all_body(r3.body_h, r3.stream_h)
+        assert r3.status == 200u16 && std.text.from_utf8_lossy(b3[..]) == "PUT:updated-payload"
+
+        // 5d. DELETE -> 204 No Content with empty body.
+        let r4 = std.wasm.http_open(4u32, 0u32, auth, "/item/7", [], [])?
+        let b4 = read_all_body(r4.body_h, r4.stream_h)
+        assert r4.status == 204u16 && b4.len() == 0u64
+
+        // 5e. Large 80,000-byte streaming response spanning multiple read chunks.
+        let r5 = std.wasm.http_open(0u32, 0u32, auth, "/large", [], [])?
+        let b5 = read_all_body(r5.body_h, r5.stream_h)
+        assert r5.status == 200u16 && b5.len() == 80000u64
+        let pat = "0123456789abcdef"
+        for i in 0u64..80000u64 {
+            assert b5[i] == pat.byte(i % 16u64)
+        }
+
+        // 5f. Non-2xx status codes (404 and 500) preserve status & body.
+        let r6 = std.wasm.http_open(0u32, 0u32, auth, "/status/404", [], [])?
+        let b6 = read_all_body(r6.body_h, r6.stream_h)
+        assert r6.status == 404u16 && std.text.from_utf8_lossy(b6[..]) == "NOT_FOUND_BODY"
+
+        let r7 = std.wasm.http_open(0u32, 0u32, auth, "/status/500", [], [])?
+        let b7 = read_all_body(r7.body_h, r7.stream_h)
+        assert r7.status == 500u16 && std.text.from_utf8_lossy(b7[..]) == "ERR_500"
+
+        // 5g. Duplicate response headers (`x-multi: alpha`, `x-multi: beta`) both preserved.
+        let r8 = std.wasm.http_open(0u32, 0u32, auth, "/multi-header", [], [])?
+        let b8 = read_all_body(r8.body_h, r8.stream_h)
+        assert r8.status == 200u16 && std.text.from_utf8_lossy(b8[..]) == "MULTI"
+        let saw_alpha = false
+        let saw_beta = false
+        for h in r8.headers {
+            if h.name == "x-multi" {
+                let v = std.text.from_utf8_lossy(h.value[..])
+                if v == "alpha" { saw_alpha = true }
+                if v == "beta" { saw_beta = true }
+            }
+        }
+        assert saw_alpha && saw_beta
+
+        // 5h. Connection refused on closed port returns Err(Errno) cleanly (no trap).
+        let refused = match (try std.wasm.http_open(0u32, 0u32, closed_auth, "/nope", [], [])) {
+            .Ok(op) => { std.wasm.http_close_body(op.body_h, op.stream_h); false }
+            .Err(_) => true
+        }
+        assert refused
+
+        // 5i. Cleanly shut down the local test server.
+        let r9 = std.wasm.http_open(0u32, 0u32, auth, "/shutdown", [], [])?
+        let b9 = read_all_body(r9.body_h, r9.stream_h)
+        assert r9.status == 200u16 && std.text.from_utf8_lossy(b9[..]) == "BYE"
+        true
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("HTTP_CLIENT_ERRNO=$${code}")
+            false
+        }
+    }
+    if ok {
+        let _ = (try std.sys.Stdio.write_out("HTTP_CLIENT_OK\\n")).ok()
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("HTTP_CLIENT_FAIL")
+        1u8
+    }
+}
+""")?
+
+        // 6. Incoming HTTP proxy component (`wasi:http/proxy@0.2.6`) served under `wasmtime serve`.
+        tgt_write("$ws/proxy/http_proxy.blood", """
+namespace proxy;
+
+priv fn pbytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+@wasm_export("wasi:http/incoming-handler@0.2.6#handle")
+pub fn handle_http(req_h: u32, response_out_h: u32) {
+    let req = std.wasm.http_lift_incoming(req_h)
+    let client_hdr: str = ""
+    for h in req.headers {
+        if h.name == "x-client" { client_hdr = std.text.from_utf8_lossy(h.value[..]) }
+    }
+    let mname = match req.method_disc {
+        0u8 => "GET"
+        2u8 => "POST"
+        _ => "OTHER"
+    }
+    let rh: Vec<std.wasm.WasiHttpHeader> = [
+        std.wasm.WasiHttpHeader { name: "x-proxy", value: pbytes("blood") },
+    ]
+    if req.method_disc == 0u8 && req.path == "/hello?x=1" {
+        let body = pbytes("$${mname}|$${req.path}|$${client_hdr}")
+        std.wasm.http_send_outgoing_response(response_out_h, 200u16, rh[..], body[..])
+    } else if req.method_disc == 2u8 && req.path == "/echo" {
+        std.wasm.http_send_outgoing_response(response_out_h, 201u16, rh[..], req.body[..])
+    } else {
+        let body = pbytes("not-found")
+        std.wasm.http_send_outgoing_response(response_out_h, 404u16, rh[..], body[..])
+    }
+}
+""")?
+
+        let cli_ok_wasm = "$dir/cli_ok.wasm"
+        let cli_fail_wasm = "$dir/cli_fail.wasm"
+        let fs_sys_wasm = "$dir/fs_sys.wasm"
+        let net_wasm = "$dir/net.wasm"
+        let http_client_wasm = "$dir/http_client.wasm"
+        let http_proxy_wasm = "$dir/http_proxy.wasm"
+        let calc_core_wasm = "$dir/calc_core.wasm"
+
+        wasi_p2_build_entry(ws, db, "app.cli.main", cli_ok_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "app.fail.main", cli_fail_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "app.fs.main", fs_sys_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "app.net.main", net_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "app.http_client.main", http_client_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "proxy.handle_http", http_proxy_wasm, blood.drive_core.LinkKind.Component, mut lib, id.clone())?
+        wasi_p2_build_entry(ws, db, "app.add", calc_core_wasm, blood.drive_core.LinkKind.Component, mut lib, id)?
+
+        // Verify Component Model header `\0asm\x0d\x00\x01\x00` on emitted command & proxy binaries.
+        let hdr = std.sys.Fs.read(cli_ok_wasm)?
+        assert hdr.len() > 8u64 && hdr[4] == 0x0Du8 && hdr[6] == 0x01u8
+        let phdr = std.sys.Fs.read(http_proxy_wasm)?
+        assert phdr.len() > 8u64 && phdr[4] == 0x0Du8 && phdr[6] == 0x01u8
+
+        // Wrap custom `--emit component` core module into a Component Model binary using `blood.wit` + `blood.wasm`.
+        let calc_wit = """
+package demo:calc@0.1.0;
+
+interface ops {
+    add: func(a: s32, b: s32) -> s32;
+}
+
+world calculator {
+    export ops;
+}
+"""
+        let calc_res = blood.wit.resolve_wit(calc_wit)?
+        let calc_core_bytes = std.sys.Fs.read(calc_core_wasm)?
+        let calc_comp_bytes = blood.wasm.encode_component(calc_core_bytes.view_of(), calc_res, 0u32)?
+        assert calc_comp_bytes.len() > 8u64 && calc_comp_bytes[4] == 0x0Du8 && calc_comp_bytes[6] == 0x01u8
+        let calc_comp_wasm = "$dir/calc_comp.wasm"
+        std.sys.Fs.write(calc_comp_wasm, calc_comp_bytes)?
+
+        // Validate all emitted components with `wasm-tools validate --features all` when available.
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "$home/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            for p in [cli_ok_wasm.clone(), cli_fail_wasm.clone(), fs_sys_wasm.clone(), net_wasm.clone(), http_client_wasm.clone(), http_proxy_wasm.clone(), calc_comp_wasm.clone()] {
+                let vr = wasi_p1_run_wasmtime(wt_bin, ["validate", "--features", "all", p.clone()])?
+                if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                    std.sys.Stdio.eprintln("wasm-tools validate failed for $p: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+                }
+                assert vr.status is std.sys.Exit.Code { code: 0 }
+            }
+        }
+
+        // Run CLI OK under wasmtime with env & args.
+        let r_ok = wasi_p1_run_wasmtime(wt, ["run", "--env", "BLOOD_P2_VAR=hello_p2", "--", cli_ok_wasm, "first", "second arg"])?
+        assert r_ok.status is std.sys.Exit.Code { code: 0 }
+        let out_s = std.text.from_utf8_lossy(r_ok.stdout[..])
+        let err_s = std.text.from_utf8_lossy(r_ok.stderr[..])
+        assert out_s.contains("WASI_P2_OK len=6400")
+        assert out_s.contains("ARGS=first|second arg ENV=hello_p2")
+        assert err_s.contains("WASI_P2_ERR")
+
+        // Run CLI fail under wasmtime.
+        let r_fail = wasi_p1_run_wasmtime(wt, ["run", "--", cli_fail_wasm])?
+        assert !(r_fail.status is std.sys.Exit.Code { code: 0 })
+
+        // Run FS + Clocks + Random + Poll under wasmtime with preopened /work dir.
+        let r_fs = wasi_p1_run_wasmtime(wt, ["run", "--dir", "${work}::/work", "--", fs_sys_wasm])?
+        if !(r_fs.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("fs_sys failed: stdout=${std.text.from_utf8_lossy(r_fs.stdout[..])} stderr=${std.text.from_utf8_lossy(r_fs.stderr[..])}")
+        }
+        assert r_fs.status is std.sys.Exit.Code { code: 0 }
+        assert std.text.from_utf8_lossy(r_fs.stdout[..]).contains("FS_CLOCK_RAND_OK")
+
+        // Run TCP + UDP + DNS + terminal `is_tty` under wasmtime with network + DNS enabled.
+        let r_net = wasi_p1_run_wasmtime(wt, ["run", "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", "--", net_wasm])?
+        if !(r_net.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("net failed: stdout=${std.text.from_utf8_lossy(r_net.stdout[..])} stderr=${std.text.from_utf8_lossy(r_net.stderr[..])}")
+        }
+        assert r_net.status is std.sys.Exit.Code { code: 0 }
+        assert std.text.from_utf8_lossy(r_net.stdout[..]).contains("NET_DNS_OK")
+
+        // Run Outgoing HTTP Client E2E under `wasmtime run -S http=y` against a live local HTTP/1.1 server.
+        let closed_port = wasi_p2_free_port()?
+        let r_http = wasi_p2_run_http_client_e2e(wt.clone(), http_client_wasm.clone(), closed_port)?
+        if !(r_http.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("http_client failed: stdout=${std.text.from_utf8_lossy(r_http.stdout[..])} stderr=${std.text.from_utf8_lossy(r_http.stderr[..])}")
+        }
+        assert r_http.status is std.sys.Exit.Code { code: 0 }
+        assert std.text.from_utf8_lossy(r_http.stdout[..]).contains("HTTP_CLIENT_OK")
+
+        // Run Incoming HTTP Proxy E2E (`wasi:http/proxy@0.2.6`) under `wasmtime serve`.
+        let proxy_port = wasi_p2_free_port()?
+        let srv_pid = std.sys.SpawnPid { value: 0i32 }
+        let serve_argv: Vec<str> = [wt.clone(), "serve", "--addr", "127.0.0.1:${proxy_port}", http_proxy_wasm.clone()]
+        let _ = std.sys.ProcSys.spawn_attrs(mut srv_pid, wt.clone(), Option.None, Option.None, serve_argv, [])?
+        assert srv_pid.value > 0i32
+        defer {
+            let _ = std.sys.ProcSys.kill(srv_pid.value, 15i32)
+            let st = std.sys.SpawnStatus { value: 0i32 }
+            let _ = (try std.sys.ProcSys.wait(srv_pid.value, mut st, 0i32)).ok()
+        }
+        // Wait for `wasmtime serve` to bind and accept connections (up to 5s).
+        let ready = false
+        for _ in 0u64..100u64 {
+            match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), Option.None)) {
+                .Ok(c) => { std.sys.Net.close_quiet(move c); ready = true; break }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(50i64))
+            }
+        }
+        assert ready
+
+        // 6a. GET /hello?x=1 with custom request header.
+        let p_resp1 = wasi_p2_raw_http_request(proxy_port, "GET /hello?x=1 HTTP/1.1\r\nHost: 127.0.0.1:${proxy_port}\r\nX-Client: blood-test\r\nConnection: close\r\n\r\n")?
+        assert p_resp1.contains("200 OK")
+        assert p_resp1.contains("x-proxy: blood") || p_resp1.contains("X-Proxy: blood")
+        assert p_resp1.contains("GET|/hello?x=1|blood-test")
+
+        // 6b. POST /echo with 500-byte payload -> 201 Created echoing exact body.
+        let echo_body: str = ""
+        for _ in 0u64..50u64 { echo_body.push("0123456789") }
+        let p_resp2 = wasi_p2_raw_http_request(proxy_port, "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:${proxy_port}\r\nContent-Length: ${echo_body.len()}\r\nConnection: close\r\n\r\n${echo_body}")?
+        assert p_resp2.contains("201 Created")
+        assert p_resp2.contains(echo_body)
+
+        // 6c. GET /missing -> 404 Not Found.
+        let p_resp3 = wasi_p2_raw_http_request(proxy_port, "GET /missing HTTP/1.1\r\nHost: 127.0.0.1:${proxy_port}\r\nConnection: close\r\n\r\n")?
+        assert p_resp3.contains("404 Not Found")
+        assert p_resp3.contains("not-found")
+    }
+}

@@ -1,0 +1,1079 @@
+/// High-level WIT-to-Component Model encoder (mirrors `wit-component::ComponentEncoder`).
+///
+/// Built on top of [[ComponentBuilder]] and [[CoreModuleBuilder]] in `compiler/wasm/encode/`:
+/// 1. Embeds the core Wasm module.
+/// 2. Computes transitive topological interface imports and emits component imports + lowers.
+/// 3. Synthesizes `$shim` / `$fixup` adapter modules whenever imported functions need memory/realloc.
+/// 4. Instantiates the core module and wires `memory` + `cabi_realloc`.
+/// 5. Lifts and exports all world-level functions and interfaces (including nominal types).
+namespace blood.wasm;
+
+priv enum ShimKind {
+    Lower { comp_func_idx: u32, is_async: bool, needs_realloc: bool },
+    TaskReturn { resultlist: Vec<u8>, needs_utf8: bool },
+    WaitableSetWait,
+    WaitableSetPoll,
+    ErrorContextNew,
+    ErrorContextDebugMessage,
+    ExportDtor { export_name: str },
+    StreamRead { ty_idx: u32, is_async: bool, needs_realloc: bool, needs_utf8: bool },
+    StreamWrite { ty_idx: u32, is_async: bool, needs_utf8: bool },
+    FutureRead { ty_idx: u32, is_async: bool, needs_realloc: bool, needs_utf8: bool },
+    FutureWrite { ty_idx: u32, is_async: bool, needs_utf8: bool },
+}
+
+priv struct PendingExportResource {
+    ekey: str,
+    iid: u32,
+    tid: u32,
+    rname: str,
+    dtor_shim_slot: Option<u64>,
+}
+
+priv struct PendingShim {
+    mod_name: str,
+    func_name: str,
+    core_sig: CoreFuncType,
+    kind: ShimKind,
+}
+
+priv fn find_exported_func_for_task_return(
+    res: blood.wit.WitResolve,
+    world: blood.wit.ResolvedWorld,
+    mod_name: str,
+    fn_name: str,
+) -> Option<blood.wit.ResolvedFunc> {
+    if mod_name == "[export]$$root" {
+        for (ekey, entry) in world.exports {
+            if ekey == fn_name {
+                if entry is blood.wit.ResolvedWorldEntry.Func { func } {
+                    return Option.Some(func.clone())
+                }
+            }
+        }
+        return Option.None
+    }
+    if mod_name.starts_with("[export]") {
+        let iface_key = mod_name[8..mod_name.len()]
+        for (ekey, entry) in world.exports {
+            if ekey == iface_key {
+                if entry is blood.wit.ResolvedWorldEntry.Interface { id: iid } {
+                    for f in res.interfaces[iid.to_u64()].funcs {
+                        if blood.wit.cabi_core_func_name(res, f) == fn_name {
+                            return Option.Some(f.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Wrap `core_wasm` into a WebAssembly Component Model binary targeting world `world_id` of `res`.
+pub fn encode_component(
+    core_wasm: [u8],
+    res: blood.wit.WitResolve,
+    world_id: u32,
+) -> Vec<u8> fails { ComponentError } {
+    if world_id.to_u64() >= res.worlds.len() {
+        fail ComponentError { message: "world index ${world_id} out of range" }
+    }
+    let world = res.worlds[world_id.to_u64()]
+    let core_info = read_core_module(core_wasm)?
+    let cb = ComponentBuilder.new()
+
+    // 1. Embed main core module.
+    let main_mod_idx = cb.add_core_module(core_wasm)
+
+    // 2. Group core module's function imports by module name.
+    let core_imp_mods: Vec<str> = []
+    let core_imp_by_mod: Map<str, Vec<CoreImport>> = Map.new()
+    for imp in core_info.imports {
+        if !(imp.kind is CoreExternKind.Func) { continue }
+        match core_imp_by_mod.get_cloned(imp.module) {
+            Option.Some(list) => {
+                list.push(imp.clone())
+                core_imp_by_mod.insert(imp.module.clone(), list)
+            }
+            Option.None => {
+                core_imp_mods.push(imp.module.clone())
+                core_imp_by_mod.insert(imp.module.clone(), [imp.clone()])
+            }
+        }
+    }
+
+    // 3. Compute transitive topological order of needed imported interfaces.
+    let iface_key_map: Map<u32, str> = Map.new()
+    let needed_ifaces: Set<u32> = Set.new()
+    for (ikey, entry) in world.imports {
+        let blood.wit.ResolvedWorldEntry.Interface { id: iid } = entry else { continue }
+        iface_key_map.insert(iid, ikey.clone())
+        if core_imp_by_mod.get_view(ikey) is Option.Some(list) && list.len() > 0u64 {
+            let _ = needed_ifaces.insert(iid)
+        }
+    }
+    // Also pull in any imported interface whose types/resources are referenced by a world export
+    // (e.g. `wasi:http/incoming-handler` referencing `wasi:http/types.{incoming-request, response-outparam}`).
+    for (_, entry) in world.exports {
+        match entry {
+            blood.wit.ResolvedWorldEntry.Interface { id: eiid } => {
+                let deps: Set<u32> = Set.new()
+                collect_iface_type_deps(res, eiid, mut deps)
+                for ii in 0..res.interfaces.len() {
+                    let did = ii.to_u32()
+                    if did != eiid && deps.contains(did) { let _ = needed_ifaces.insert(did) }
+                }
+            }
+            blood.wit.ResolvedWorldEntry.Func { func } => {
+                let seen: Set<u32> = Set.new()
+                for p in func.params { collect_type_deps(res, p.ty, mut needed_ifaces, mut seen) }
+                if func.result is Option.Some(rt) { collect_type_deps(res, rt, mut needed_ifaces, mut seen) }
+            }
+            blood.wit.ResolvedWorldEntry.Type { .. } => ()
+        }
+    }
+    for _pass in 0..16u64 {
+        let before = needed_ifaces.len()
+        for ii in 0..res.interfaces.len() {
+            let iid = ii.to_u32()
+            if needed_ifaces.contains(iid) {
+                collect_iface_type_deps(res, iid, mut needed_ifaces)
+            }
+        }
+        if needed_ifaces.len() == before { break }
+    }
+    let ordered_imp_ifaces: Vec<(str, u32)> = []
+    let topo_seen: Set<u32> = Set.new()
+    for (_, entry) in world.imports {
+        let blood.wit.ResolvedWorldEntry.Interface { id: iid } = entry else { continue }
+        if needed_ifaces.contains(iid) {
+            topo_visit_iface(res, iid, needed_ifaces, iface_key_map, mut topo_seen, mut ordered_imp_ifaces)
+        }
+    }
+    for ii in 0..res.interfaces.len() {
+        let iid = ii.to_u32()
+        if needed_ifaces.contains(iid) {
+            topo_visit_iface(res, iid, needed_ifaces, iface_key_map, mut topo_seen, mut ordered_imp_ifaces)
+        }
+    }
+
+    let no_opts: [CanonOpt; 0] = []
+    let no_args: [(str, u32); 0] = []
+    let outer_comp_types: Map<u32, u32> = Map.new()
+    let direct_core_funcs: Map<str, u32> = Map.new()
+    let shim_slots: Vec<PendingShim> = []
+
+    // 4a. Import world-level freestanding functions (`$root#<name>` or `$root#[async-lower]<name>`).
+    for (ikey, entry) in world.imports {
+        let blood.wit.ResolvedWorldEntry.Func { func: wfunc } = entry else { continue }
+        let root_imps: Vec<CoreImport> = core_imp_by_mod.get_cloned("$$root") ?? []
+        let async_lower_name = "[async-lower]${ikey}"
+        let matched: Option<(CoreImport, bool)> = for ci in root_imps {
+            if ci.name == ikey { break Option.Some((ci.clone(), false)) }
+            if wfunc.is_async && ci.name == async_lower_name { break Option.Some((ci.clone(), true)) }
+        } else { Option.None }
+        let Option.Some((cimp, is_async_lower)) = matched else { continue }
+
+        let fscope = TypeScope { count: cb.next_comp_type, outer_types: outer_comp_types.clone() }
+        let ft_idx = encode_func_type(res, mut fscope, wfunc, false)?
+        cb.add_types_batch(fscope.entries[..])
+        let cf_idx = cb.import_func(ikey, ft_idx)
+        let key = "$$root\n${cimp.name}"
+        let root_needs_mem = func_needs_memory(res, wfunc, blood.wit.AbiDirection.GuestImport)
+            || (is_async_lower && (wfunc.result is Option.Some || blood.wit.cabi_async_lower_sig(res, wfunc).indirect_params))
+        if !root_needs_mem {
+            let direct_opts: Vec<CanonOpt> = if is_async_lower { [CanonOpt.Async] } else { [] }
+            direct_core_funcs.insert(key, cb.canon_lower(cf_idx, direct_opts[..]))
+        } else {
+            let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+            }
+            let needs_realloc = wfunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
+            shim_slots.push(PendingShim {
+                mod_name: "$$root",
+                func_name: cimp.name.clone(),
+                core_sig: csig,
+                kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: is_async_lower, needs_realloc },
+            })
+        }
+    }
+
+    // 4a-ii. Wire Component Model Async `$root` and `[export]*` built-in intrinsics.
+    if core_imp_by_mod.get_cloned("$$root") is Option.Some(root_imps) {
+        for cimp in root_imps {
+            let key = "$$root\n${cimp.name}"
+            if direct_core_funcs.get_cloned(key) is Option.Some { continue }
+            if cimp.name == "[waitable-set-new]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_set_new())
+            } else if cimp.name == "[waitable-set-drop]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_set_drop())
+            } else if cimp.name == "[waitable-join]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_join())
+            } else if cimp.name == "[subtask-drop]" {
+                direct_core_funcs.insert(key, cb.canon_subtask_drop())
+            } else if cimp.name == "[subtask-cancel]" {
+                direct_core_funcs.insert(key, cb.canon_subtask_cancel(false))
+            } else if cimp.name == "[context-get-0]" {
+                direct_core_funcs.insert(key, cb.canon_context_get(0x7Fu8, 0u32))
+            } else if cimp.name == "[context-set-0]" {
+                direct_core_funcs.insert(key, cb.canon_context_set(0x7Fu8, 0u32))
+            } else if cimp.name == "[backpressure-inc]" {
+                direct_core_funcs.insert(key, cb.canon_backpressure_inc())
+            } else if cimp.name == "[backpressure-dec]" {
+                direct_core_funcs.insert(key, cb.canon_backpressure_dec())
+            } else if cimp.name == "[error-context-drop]" {
+                direct_core_funcs.insert(key, cb.canon_error_context_drop())
+            } else if cimp.name == "[waitable-set-wait]" || cimp.name == "[waitable-set-poll]"
+                || cimp.name == "[error-context-new]" || cimp.name == "[error-context-debug-message]"
+            {
+                let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                    fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                }
+                let kind = if cimp.name == "[waitable-set-wait]" { ShimKind.WaitableSetWait }
+                    else if cimp.name == "[waitable-set-poll]" { ShimKind.WaitableSetPoll }
+                    else if cimp.name == "[error-context-new]" { ShimKind.ErrorContextNew }
+                    else { ShimKind.ErrorContextDebugMessage }
+                shim_slots.push(PendingShim { mod_name: "$$root", func_name: cimp.name.clone(), core_sig: csig, kind })
+            }
+        }
+    }
+
+    // 4b. Import every needed interface in topological order, alias its types & funcs, and lower.
+    for (full, iid) in ordered_imp_ifaces {
+        let iface = res.interfaces[iid.to_u64()]
+        let needed_imps: Vec<CoreImport> = core_imp_by_mod.get_cloned(full) ?? []
+
+        let iscope = TypeScope { cur_iface: Option.Some(iid), outer_types: outer_comp_types.clone() }
+        for ti in 0..res.types.len() {
+            let td = res.types[ti]
+            if td.iface == Option.Some(iid) && td.kind is blood.wit.ResolvedTypeDefKind.Resource {
+                let _ = encode_wit_typedef(res, mut iscope, ti.to_u32(), true)?
+            }
+        }
+        for ti in 0..res.types.len() {
+            let td = res.types[ti]
+            if td.iface == Option.Some(iid) && td.name is Option.Some {
+                let _ = encode_wit_typedef(res, mut iscope, ti.to_u32(), true)?
+            }
+        }
+        for f in iface.funcs {
+            let core_name = blood.wit.cabi_core_func_name(res, f)
+            let want_f = for cimp in needed_imps {
+                let cmp_name = if cimp.name.starts_with("[async-lower]") { cimp.name[13..cimp.name.len()] } else { cimp.name }
+                if cmp_name == core_name { break true }
+            } else { false }
+            if !want_f { continue }
+            let ft_idx = encode_func_type(res, mut iscope, f, true)?
+            iscope.inst.export_func(core_name, ft_idx)
+        }
+        let it_idx = cb.add_type(iscope.inst.encode()[..])
+        let inst_idx = cb.import_instance(full, it_idx)
+
+        // Alias all named types/resources exported by `inst_idx` into `outer_comp_types`.
+        for ti in 0..res.types.len() {
+            let td = res.types[ti]
+            if td.iface == Option.Some(iid) && td.name is Option.Some(tname) {
+                let cty_idx = cb.alias_instance_type(inst_idx, tname)
+                outer_comp_types.insert(ti.to_u32(), cty_idx)
+            }
+        }
+
+        // Alias & lower needed functions and `[resource-drop]*` imports.
+        for cimp in needed_imps {
+            let key = "${full}\n${cimp.name}"
+            if cimp.name.starts_with("[resource-drop]") {
+                let rname = cimp.name[15..cimp.name.len()]
+                let Option.Some(rtid) = iface.types.get_cloned(rname) else {
+                    fail ComponentError { message: "unknown resource '${rname}' in '${full}'" }
+                }
+                let Option.Some(rty_idx) = outer_comp_types.get_cloned(rtid) else {
+                    fail ComponentError { message: "missing component alias for resource '${rname}'" }
+                }
+                direct_core_funcs.insert(key, cb.canon_resource_drop(rty_idx))
+            } else {
+                let is_async_imp = cimp.name.starts_with("[async-lower]")
+                let base_imp_name = if is_async_imp { cimp.name[13..cimp.name.len()] } else { cimp.name }
+                let matched_opt: Option<blood.wit.ResolvedFunc> = for f in iface.funcs {
+                    if blood.wit.cabi_core_func_name(res, f) == base_imp_name { break Option.Some(f.clone()) }
+                } else { Option.None }
+                let Option.Some(wfunc) = matched_opt else {
+                    fail ComponentError { message: "core import '${full}#${cimp.name}' not found in WIT interface" }
+                }
+                let cf_idx = cb.alias_instance_func(inst_idx, base_imp_name)
+                let imp_needs_mem = func_needs_memory(res, wfunc, blood.wit.AbiDirection.GuestImport)
+                    || (is_async_imp && (wfunc.result is Option.Some || blood.wit.cabi_async_lower_sig(res, wfunc).indirect_params))
+                if !imp_needs_mem {
+                    let direct_opts: Vec<CanonOpt> = if is_async_imp { [CanonOpt.Async] } else { [] }
+                    direct_core_funcs.insert(key, cb.canon_lower(cf_idx, direct_opts[..]))
+                } else {
+                    let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                        fail ComponentError { message: "missing core func type for '${full}#${cimp.name}'" }
+                    }
+                    let needs_realloc = wfunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
+                    shim_slots.push(PendingShim {
+                        mod_name: full.clone(),
+                        func_name: cimp.name.clone(),
+                        core_sig: csig,
+                        kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: is_async_imp, needs_realloc },
+                    })
+                }
+            }
+        }
+    }
+
+    // 4b. Collect exported resources defined in exported interfaces and reserve `$shim` slots for
+    //     their `[dtor]` functions so `define_resource_type` can run before `main_mod_idx` is instantiated.
+    let pending_exp_res: Vec<PendingExportResource> = []
+    for (ekey, entry) in world.exports {
+        let blood.wit.ResolvedWorldEntry.Interface { id: iid } = entry else { continue }
+        let iface = res.interfaces[iid.to_u64()]
+        for (tname, tid) in iface.types.entries() {
+            if res.types[tid.to_u64()].iface != Option.Some(iid) { continue }
+            if !(res.types[tid.to_u64()].kind is blood.wit.ResolvedTypeDefKind.Resource) { continue }
+            let dtor_name = "[dtor]${ekey}#${tname}"
+            let dtor_slot: Option<u64> = if core_info.has_export(dtor_name, CoreExternKind.Func) {
+                let sidx = shim_slots.len()
+                shim_slots.push(PendingShim {
+                    mod_name: "[dtor]${ekey}",
+                    func_name: tname.clone(),
+                    core_sig: CoreFuncType { params: [CoreValType.I32], results: [] },
+                    kind: ShimKind.ExportDtor { export_name: dtor_name },
+                })
+                Option.Some(sidx)
+            } else {
+                Option.None
+            }
+            pending_exp_res.push(PendingExportResource {
+                ekey: ekey.clone(),
+                iid,
+                tid,
+                rname: tname.clone(),
+                dtor_shim_slot: dtor_slot,
+            })
+        }
+    }
+
+    // 4c-ii. Wire `[export]*` `[task-cancel]` and `[task-return]*` intrinsics now that
+    //        `outer_comp_types` holds every imported interface type & resource!
+    for mod_name in core_imp_mods {
+        if !mod_name.starts_with("[export]") { continue }
+        let Option.Some(eimps) = core_imp_by_mod.get_cloned(mod_name) else { continue }
+        for cimp in eimps {
+            let key = "${mod_name}\n${cimp.name}"
+            if direct_core_funcs.get_cloned(key) is Option.Some { continue }
+            if cimp.name == "[task-cancel]" {
+                direct_core_funcs.insert(key, cb.canon_task_cancel())
+            } else if cimp.name.starts_with("[task-return]") {
+                let fn_name = cimp.name[13..cimp.name.len()]
+                let Option.Some(efunc) = find_exported_func_for_task_return(res, world, mod_name, fn_name) else {
+                    fail ComponentError { message: "task-return '${mod_name}#${cimp.name}' does not match any exported function" }
+                }
+                let tr_scope = TypeScope { count: cb.next_comp_type, type_map: outer_comp_types.clone() }
+                let rl = encode_resultlist(res, mut tr_scope, efunc.result, false)?
+                cb.add_types_batch(tr_scope.entries[..])
+                let needs_mem = match efunc.result {
+                    Option.Some(rt) => {
+                        let flat_r: Vec<blood.wit.WasmValType> = []
+                        blood.wit.cabi_flatten_type(res, rt, mut flat_r)
+                        blood.wit.cabi_owns_memory(res, rt) || flat_r.len() > blood.wit.MAX_FLAT_PARAMS
+                    }
+                    Option.None => false
+                }
+                if !needs_mem {
+                    direct_core_funcs.insert(key, cb.canon_task_return(rl[..], no_opts[..]))
+                } else {
+                    let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                        fail ComponentError { message: "missing core func type for '${mod_name}#${cimp.name}'" }
+                    }
+                    shim_slots.push(PendingShim {
+                        mod_name: mod_name.clone(),
+                        func_name: cimp.name.clone(),
+                        core_sig: csig,
+                        kind: ShimKind.TaskReturn { resultlist: rl, needs_utf8: true },
+                    })
+                }
+            }
+        }
+    }
+
+    // 4d. Wire per-type `stream<T>` and `future<T>` canonical builtins (`0x0E`..`0x1B`) imported from `$root`.
+    //     Runs after Step 4b so `outer_comp_types` already holds every imported interface type & resource!
+    if core_imp_by_mod.get_cloned("$$root") is Option.Some(root_imps) {
+        let sf_ty_cache: Map<str, (u32, bool, bool, bool)> = Map.new()
+        let no_opts_sf: [CanonOpt; 0] = []
+        let async_only_sf: [CanonOpt; 1] = [CanonOpt.Async]
+        for cimp in root_imps {
+            let key = "$$root\n${cimp.name}"
+            if direct_core_funcs.get_cloned(key) is Option.Some { continue }
+            let Option.Some((is_stream, op_kind, type_spec)) = parse_stream_future_import(cimp.name) else {
+                continue
+            }
+            let cache_key = if is_stream { "S:${type_spec}" } else { "F:${type_spec}" }
+            let (sf_ty_idx, has_payload, needs_realloc, needs_utf8) = match sf_ty_cache.get_cloned(cache_key) {
+                Option.Some(cached) => cached
+                Option.None => {
+                    let sf_scope = TypeScope { count: cb.next_comp_type, type_map: outer_comp_types.clone() }
+                    let (ty_idx, hp, nr, nu) = encode_stream_future_type(is_stream, type_spec, res, mut sf_scope)?
+                    cb.add_types_batch(sf_scope.entries[..])
+                    let info = (ty_idx, hp, nr, nu)
+                    sf_ty_cache.insert(cache_key, info)
+                    info
+                }
+            }
+            if is_stream {
+                if op_kind == "new" {
+                    direct_core_funcs.insert(key, cb.canon_stream_new(sf_ty_idx))
+                } else if op_kind == "cancel-read" {
+                    direct_core_funcs.insert(key, cb.canon_stream_cancel_read(sf_ty_idx, false))
+                } else if op_kind == "async-cancel-read" {
+                    direct_core_funcs.insert(key, cb.canon_stream_cancel_read(sf_ty_idx, true))
+                } else if op_kind == "cancel-write" {
+                    direct_core_funcs.insert(key, cb.canon_stream_cancel_write(sf_ty_idx, false))
+                } else if op_kind == "async-cancel-write" {
+                    direct_core_funcs.insert(key, cb.canon_stream_cancel_write(sf_ty_idx, true))
+                } else if op_kind == "drop-readable" {
+                    direct_core_funcs.insert(key, cb.canon_stream_drop_readable(sf_ty_idx))
+                } else if op_kind == "drop-writable" {
+                    direct_core_funcs.insert(key, cb.canon_stream_drop_writable(sf_ty_idx))
+                } else if op_kind == "read" || op_kind == "async-read" {
+                    let is_async = op_kind == "async-read"
+                    if !has_payload {
+                        let opts_ref = if is_async { async_only_sf[..] } else { no_opts_sf[..] }
+                        direct_core_funcs.insert(key, cb.canon_stream_read(sf_ty_idx, opts_ref))
+                    } else {
+                        let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                            fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                        }
+                        shim_slots.push(PendingShim {
+                            mod_name: "$$root",
+                            func_name: cimp.name.clone(),
+                            core_sig: csig,
+                            kind: ShimKind.StreamRead { ty_idx: sf_ty_idx, is_async, needs_realloc, needs_utf8 },
+                        })
+                    }
+                } else if op_kind == "write" || op_kind == "async-write" {
+                    let is_async = op_kind == "async-write"
+                    if !has_payload {
+                        let opts_ref = if is_async { async_only_sf[..] } else { no_opts_sf[..] }
+                        direct_core_funcs.insert(key, cb.canon_stream_write(sf_ty_idx, opts_ref))
+                    } else {
+                        let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                            fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                        }
+                        shim_slots.push(PendingShim {
+                            mod_name: "$$root",
+                            func_name: cimp.name.clone(),
+                            core_sig: csig,
+                            kind: ShimKind.StreamWrite { ty_idx: sf_ty_idx, is_async, needs_utf8 },
+                        })
+                    }
+                }
+            } else {
+                if op_kind == "new" {
+                    direct_core_funcs.insert(key, cb.canon_future_new(sf_ty_idx))
+                } else if op_kind == "cancel-read" {
+                    direct_core_funcs.insert(key, cb.canon_future_cancel_read(sf_ty_idx, false))
+                } else if op_kind == "async-cancel-read" {
+                    direct_core_funcs.insert(key, cb.canon_future_cancel_read(sf_ty_idx, true))
+                } else if op_kind == "cancel-write" {
+                    direct_core_funcs.insert(key, cb.canon_future_cancel_write(sf_ty_idx, false))
+                } else if op_kind == "async-cancel-write" {
+                    direct_core_funcs.insert(key, cb.canon_future_cancel_write(sf_ty_idx, true))
+                } else if op_kind == "drop-readable" {
+                    direct_core_funcs.insert(key, cb.canon_future_drop_readable(sf_ty_idx))
+                } else if op_kind == "drop-writable" {
+                    direct_core_funcs.insert(key, cb.canon_future_drop_writable(sf_ty_idx))
+                } else if op_kind == "read" || op_kind == "async-read" {
+                    let is_async = op_kind == "async-read"
+                    if !has_payload {
+                        let opts_ref = if is_async { async_only_sf[..] } else { no_opts_sf[..] }
+                        direct_core_funcs.insert(key, cb.canon_future_read(sf_ty_idx, opts_ref))
+                    } else {
+                        let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                            fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                        }
+                        shim_slots.push(PendingShim {
+                            mod_name: "$$root",
+                            func_name: cimp.name.clone(),
+                            core_sig: csig,
+                            kind: ShimKind.FutureRead { ty_idx: sf_ty_idx, is_async, needs_realloc, needs_utf8 },
+                        })
+                    }
+                } else if op_kind == "write" || op_kind == "async-write" {
+                    let is_async = op_kind == "async-write"
+                    if !has_payload {
+                        let opts_ref = if is_async { async_only_sf[..] } else { no_opts_sf[..] }
+                        direct_core_funcs.insert(key, cb.canon_future_write(sf_ty_idx, opts_ref))
+                    } else {
+                        let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                            fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                        }
+                        shim_slots.push(PendingShim {
+                            mod_name: "$$root",
+                            func_name: cimp.name.clone(),
+                            core_sig: csig,
+                            kind: ShimKind.FutureWrite { ty_idx: sf_ty_idx, is_async, needs_utf8 },
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Synthesize and instantiate `$shim` if any imported function or resource dtor needs fixup.
+    let shim_table_idx: u32 = 0u32
+    let shim_core_funcs: Map<str, u32> = Map.new()
+    let shim_slot_fidxs: Vec<u32> = []
+    if shim_slots.len() > 0u64 {
+        let shim_sigs: Vec<CoreFuncType> = [s.core_sig.clone() for s in shim_slots]
+        let shim_mod_idx = cb.add_core_module(synthesize_shim_module(shim_sigs[..])[..])
+        let shim_inst_idx = cb.instantiate_core(shim_mod_idx, no_args[..])
+        shim_table_idx = cb.alias_core_export(shim_inst_idx, CoreKind.Table, "$$imports")
+        for si in 0..shim_slots.len() {
+            let fidx = cb.alias_core_export(shim_inst_idx, CoreKind.Func, "${si}")
+            shim_slot_fidxs.push(fidx)
+            shim_core_funcs.insert("${shim_slots[si].mod_name}\n${shim_slots[si].func_name}", fidx)
+        }
+    }
+
+    // 5b. Define concrete component resource types for exported resources and wire `[export]<iface>`
+    //     `[resource-new]` / `[resource-rep]` / `[resource-drop]` core imports!
+    for er in pending_exp_res {
+        let dtor_fidx: Option<u32> = match er.dtor_shim_slot {
+            Option.Some(si) => Option.Some(shim_slot_fidxs[si])
+            Option.None => Option.None
+        }
+        let res_ty_idx = cb.define_resource_type(dtor_fidx)
+        outer_comp_types.insert(er.tid, res_ty_idx)
+        let exp_mod = "[export]${er.ekey}"
+        if core_imp_by_mod.get_cloned(exp_mod) is Option.Some(cimps) {
+            for cimp in cimps {
+                let key = "${exp_mod}\n${cimp.name}"
+                if cimp.name == "[resource-new]${er.rname}" {
+                    direct_core_funcs.insert(key, cb.canon_resource_new(res_ty_idx))
+                } else if cimp.name == "[resource-rep]${er.rname}" {
+                    direct_core_funcs.insert(key, cb.canon_resource_rep(res_ty_idx))
+                } else if cimp.name == "[resource-drop]${er.rname}" {
+                    direct_core_funcs.insert(key, cb.canon_resource_drop(res_ty_idx))
+                }
+            }
+        }
+    }
+
+    // 6. Build one synthetic core instance per imported module, then instantiate main core module.
+    let main_inst_args: Vec<(str, u32)> = []
+    for mod_name in core_imp_mods {
+        let Option.Some(imps) = core_imp_by_mod.get_cloned(mod_name) else { continue }
+        let items: Vec<(str, CoreKind, u32)> = []
+        for imp in imps {
+            let key = "${mod_name}\n${imp.name}"
+            let fidx: u32 = match direct_core_funcs.get_cloned(key) {
+                Option.Some(v) => v
+                Option.None => match shim_core_funcs.get_cloned(key) {
+                    Option.Some(v) => v
+                    Option.None => fail ComponentError { message: "unresolved core import '${mod_name}#${imp.name}'" }
+                }
+            }
+            items.push((imp.name.clone(), CoreKind.Func, fidx))
+        }
+        main_inst_args.push((mod_name.clone(), cb.core_instance_from_exports(items[..])))
+    }
+    let main_inst_idx = cb.instantiate_core(main_mod_idx, main_inst_args[..])
+
+    // 7. Alias `memory` and `cabi_realloc` from the instantiated core module.
+    let mem_idx: Option<u32> = if core_info.has_export("memory", CoreExternKind.Memory) {
+        Option.Some(cb.alias_core_export(main_inst_idx, CoreKind.Memory, "memory"))
+    } else { Option.None }
+    let realloc_idx: Option<u32> = if core_info.has_export("cabi_realloc", CoreExternKind.Func) {
+        Option.Some(cb.alias_core_export(main_inst_idx, CoreKind.Func, "cabi_realloc"))
+    } else { Option.None }
+
+    // 8. If `$shim` was used, emit real lowers/dtors (with memory/realloc/utf8) and run `$fixup`.
+    if shim_slots.len() > 0u64 {
+        let needs_mem_in_shim = for s in shim_slots {
+            if !(s.kind is ShimKind.ExportDtor { .. }) { break true }
+        } else { false }
+        if needs_mem_in_shim && mem_idx is Option.None {
+            fail ComponentError { message: "component imports require linear memory but core module does not export 'memory'" }
+        }
+        let mid: u32 = mem_idx ?? 0u32
+        let fixup_items: Vec<(str, CoreKind, u32)> = [("$$imports", CoreKind.Table, shim_table_idx)]
+        for si in 0..shim_slots.len() {
+            let fidx: u32 = match shim_slots[si].kind {
+                ShimKind.Lower { comp_func_idx, is_async, needs_realloc } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Utf8, CanonOpt.Memory { idx: mid }]
+                    if needs_realloc {
+                        let Option.Some(rid) = realloc_idx else {
+                            fail ComponentError { message: "component import requires cabi_realloc but core module does not export it" }
+                        }
+                        opts.push(CanonOpt.Realloc { idx: rid })
+                    }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_lower(comp_func_idx, opts[..])
+                }
+                ShimKind.TaskReturn { resultlist, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    cb.canon_task_return(resultlist[..], opts[..])
+                }
+                ShimKind.WaitableSetWait => cb.canon_waitable_set_wait(mid)
+                ShimKind.WaitableSetPoll => cb.canon_waitable_set_poll(mid)
+                ShimKind.ErrorContextNew => cb.canon_error_context_new([CanonOpt.Utf8, CanonOpt.Memory { idx: mid }][..])
+                ShimKind.ErrorContextDebugMessage => {
+                    let Option.Some(rid) = realloc_idx else {
+                        fail ComponentError { message: "error-context.debug-message requires cabi_realloc" }
+                    }
+                    cb.canon_error_context_debug_message([CanonOpt.Utf8, CanonOpt.Memory { idx: mid }, CanonOpt.Realloc { idx: rid }][..])
+                }
+                ShimKind.ExportDtor { export_name } => {
+                    cb.alias_core_export(main_inst_idx, CoreKind.Func, export_name)
+                }
+                ShimKind.StreamRead { ty_idx, is_async, needs_realloc, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_realloc {
+                        let Option.Some(rid) = realloc_idx else {
+                            fail ComponentError { message: "stream.read requires cabi_realloc but core module does not export it" }
+                        }
+                        opts.push(CanonOpt.Realloc { idx: rid })
+                    }
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_stream_read(ty_idx, opts[..])
+                }
+                ShimKind.StreamWrite { ty_idx, is_async, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_stream_write(ty_idx, opts[..])
+                }
+                ShimKind.FutureRead { ty_idx, is_async, needs_realloc, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_realloc {
+                        let Option.Some(rid) = realloc_idx else {
+                            fail ComponentError { message: "future.read requires cabi_realloc but core module does not export it" }
+                        }
+                        opts.push(CanonOpt.Realloc { idx: rid })
+                    }
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_future_read(ty_idx, opts[..])
+                }
+                ShimKind.FutureWrite { ty_idx, is_async, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_future_write(ty_idx, opts[..])
+                }
+            }
+            fixup_items.push(("${si}", CoreKind.Func, fidx))
+        }
+        let shim_sigs: Vec<CoreFuncType> = [s.core_sig.clone() for s in shim_slots]
+        let fixup_mod_idx = cb.add_core_module(synthesize_fixup_module(shim_sigs[..])[..])
+        let fargs_inst = cb.core_instance_from_exports(fixup_items[..])
+        let _ = cb.instantiate_core(fixup_mod_idx, [("", fargs_inst)][..])
+    }
+
+    // 9. Lift and export every world export (freestanding funcs and interfaces).
+    let top_scope = TypeScope { count: cb.next_comp_type, type_map: outer_comp_types.clone() }
+    for (ekey, entry) in world.exports {
+        match entry {
+            blood.wit.ResolvedWorldEntry.Func { func } => {
+                let cfn = lift_exported_func(mut cb, core_info, res, mut top_scope, main_inst_idx, mem_idx, realloc_idx, func, "")?
+                cb.export_item(ekey, CompSort.Func, cfn)
+            }
+            blood.wit.ResolvedWorldEntry.Interface { id: iid } => {
+                let iface = res.interfaces[iid.to_u64()]
+                let iface_needs_shim = for (_, tid) in iface.types.entries() {
+                    let td = res.types[tid.to_u64()]
+                    if (td.iface == Option.Some(iid) && td.kind is blood.wit.ResolvedTypeDefKind.Resource)
+                        || td.iface != Option.Some(iid)
+                        || td.kind is blood.wit.ResolvedTypeDefKind.Alias { .. }
+                    {
+                        break true
+                    }
+                } else { false }
+                if iface_needs_shim {
+                    let ci_idx = encode_exported_resource_interface(mut cb, core_info, res, mut top_scope, main_inst_idx, mem_idx, realloc_idx, iid, ekey)?
+                    cb.export_item(ekey, CompSort.Instance, ci_idx)
+                } else {
+                    let inst_exports: Vec<(str, CompSort, u32)> = []
+                    for (tname, tid) in iface.types.entries() {
+                        let td = res.types[tid.to_u64()]
+                        let eff_tid: u32 = match td.kind {
+                            blood.wit.ResolvedTypeDefKind.Alias { target } => {
+                                match res.dealias(target) {
+                                    blood.wit.ResolvedType.Id { id: dtid } => dtid
+                                    _ => continue
+                                }
+                            }
+                            _ => tid
+                        }
+                        let before = top_scope.entries.len()
+                        let ty_idx = encode_wit_typedef(res, mut top_scope, eff_tid, false)?
+                        if top_scope.entries.len() > before {
+                            cb.add_types_batch(top_scope.entries[before..top_scope.entries.len()])
+                        }
+                        inst_exports.push((tname.clone(), CompSort.Type, ty_idx))
+                    }
+                    for f in iface.funcs {
+                        let core_name = blood.wit.cabi_core_func_name(res, f)
+                        let cfn = lift_exported_func(mut cb, core_info, res, mut top_scope, main_inst_idx, mem_idx, realloc_idx, f, ekey)?
+                        inst_exports.push((core_name, CompSort.Func, cfn))
+                    }
+                    let ci_idx = cb.instance_from_exports(inst_exports[..])
+                    cb.export_item(ekey, CompSort.Instance, ci_idx)
+                }
+            }
+            blood.wit.ResolvedWorldEntry.Type { .. } => ()
+        }
+    }
+
+    cb.finish()
+}
+
+priv fn collect_nominal_types_postorder(res: blood.wit.WitResolve, ty: blood.wit.ResolvedType, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let blood.wit.ResolvedType.Id { id } = ty else { return () }
+    if !seen.insert(id) { return () }
+    let td = res.types[id.to_u64()]
+    match td.kind {
+        blood.wit.ResolvedTypeDefKind.Resource => ()
+        blood.wit.ResolvedTypeDefKind.Own { .. } | blood.wit.ResolvedTypeDefKind.Borrow { .. } => ()
+        blood.wit.ResolvedTypeDefKind.Alias { target } => collect_nominal_types_postorder(res, target, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.List { elem } | blood.wit.ResolvedTypeDefKind.Option { elem } => collect_nominal_types_postorder(res, elem, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.Future { elem } | blood.wit.ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(et) { collect_nominal_types_postorder(res, et, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(ot) { collect_nominal_types_postorder(res, ot, mut out, mut seen) }
+            if err is Option.Some(et) { collect_nominal_types_postorder(res, et, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_nominal_types_postorder(res, e, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Record { fields } => {
+            for fl in fields { collect_nominal_types_postorder(res, fl.ty, mut out, mut seen) }
+            out.push(id)
+        }
+        blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_nominal_types_postorder(res, ct, mut out, mut seen) }
+            }
+            out.push(id)
+        }
+        blood.wit.ResolvedTypeDefKind.Enum { .. } | blood.wit.ResolvedTypeDefKind.Flags { .. } => {
+            out.push(id)
+        }
+        blood.wit.ResolvedTypeDefKind.FixedList { elem, .. } => collect_nominal_types_postorder(res, elem, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.Map { key, value } => {
+            collect_nominal_types_postorder(res, key, mut out, mut seen)
+            collect_nominal_types_postorder(res, value, mut out, mut seen)
+        }
+    }
+}
+
+priv fn collect_referenced_resources(res: blood.wit.WitResolve, ty: blood.wit.ResolvedType, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let blood.wit.ResolvedType.Id { id } = ty else { return () }
+    if !seen.insert(id) { return () }
+    let td = res.types[id.to_u64()]
+    match td.kind {
+        blood.wit.ResolvedTypeDefKind.Resource => out.push(id)
+        blood.wit.ResolvedTypeDefKind.Own { resource } | blood.wit.ResolvedTypeDefKind.Borrow { resource } => {
+            if seen.insert(resource) { out.push(resource) }
+        }
+        blood.wit.ResolvedTypeDefKind.Alias { target } => collect_referenced_resources(res, target, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.List { elem } | blood.wit.ResolvedTypeDefKind.Option { elem } => collect_referenced_resources(res, elem, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.Future { elem } | blood.wit.ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(et) { collect_referenced_resources(res, et, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(ot) { collect_referenced_resources(res, ot, mut out, mut seen) }
+            if err is Option.Some(et) { collect_referenced_resources(res, et, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_referenced_resources(res, e, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Record { fields } => {
+            for fl in fields { collect_referenced_resources(res, fl.ty, mut out, mut seen) }
+        }
+        blood.wit.ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_referenced_resources(res, ct, mut out, mut seen) }
+            }
+        }
+        blood.wit.ResolvedTypeDefKind.FixedList { elem, .. } => collect_referenced_resources(res, elem, mut out, mut seen)
+        blood.wit.ResolvedTypeDefKind.Map { key, value } => {
+            collect_referenced_resources(res, key, mut out, mut seen)
+            collect_referenced_resources(res, value, mut out, mut seen)
+        }
+        _ => ()
+    }
+}
+
+priv fn typedef_references_any(res: blood.wit.WitResolve, tid: u32, target_set: Set<u32>) -> bool {
+    let refs: Vec<u32> = []
+    let seen = Set.new<u32>()
+    collect_referenced_resources(res, blood.wit.ResolvedType.Id { id: tid }, mut refs, mut seen)
+    for r in refs {
+        if target_set.contains(r) { return true }
+    }
+    false
+}
+
+/// Encode an exported interface that defines one or more guest resources using a nested shim
+/// component so every resource type receives its canonical exported name in the Component Model
+/// type system (`export $r_exp "<name>" (type $r_imp)`) before `[constructor]`/`[method]`/`[static]`
+/// exports reference it.
+priv fn encode_exported_resource_interface(
+    mut cb: ComponentBuilder,
+    core_info: CoreModuleInfo,
+    res: blood.wit.WitResolve,
+    mut top_scope: TypeScope,
+    main_inst_idx: u32,
+    mem_idx: Option<u32>,
+    realloc_idx: Option<u32>,
+    iid: u32,
+    ekey: str,
+) -> u32 fails { ComponentError } {
+    let iface = res.interfaces[iid.to_u64()]
+    // 1. Lift all functions in the outer component scope first (referencing outer concrete resource types).
+    let lifted_fns: Vec<(str, u32)> = []
+    for f in iface.funcs {
+        let core_name = blood.wit.cabi_core_func_name(res, f)
+        let cfn = lift_exported_func(mut cb, core_info, res, mut top_scope, main_inst_idx, mem_idx, realloc_idx, f, ekey)?
+        lifted_fns.push((core_name, cfn))
+    }
+
+    // 2. Build nested shim component `$exp_comp`.
+    let sub = ComponentBuilder.new()
+    let sub_imp_scope = TypeScope {}
+    let sub_args: Vec<(str, CompSort, u32)> = []
+
+    // Import local resources, collect non-resource local types, and collect `use`-aliased types.
+    let local_res: Vec<(str, u32, u32)> = [] // (tname, wit_tid, sub_imp_ty_idx)
+    let local_res_set = Set.new<u32>()
+    let local_non_res: Vec<(str, u32)> = [] // (tname, wit_tid)
+    let aliased_types: Vec<(str, u32)> = [] // (tname, eff_wit_tid)
+    for (tname, tid) in iface.types.entries() {
+        let td = res.types[tid.to_u64()]
+        if td.iface != Option.Some(iid) || td.kind is blood.wit.ResolvedTypeDefKind.Alias { .. } {
+            let eff_tid: u32 = match td.kind {
+                blood.wit.ResolvedTypeDefKind.Alias { target } => match res.dealias(target) {
+                    blood.wit.ResolvedType.Id { id: dtid } => dtid
+                    _ => continue
+                }
+                _ => tid
+            }
+            aliased_types.push((tname.clone(), eff_tid))
+            continue
+        }
+        if td.kind is blood.wit.ResolvedTypeDefKind.Resource {
+            let Option.Some(outer_rty) = top_scope.type_map.get_cloned(tid) else {
+                fail ComponentError { message: "missing defined resource type for '${tname}' in '${ekey}'" }
+            }
+            let imp_name = "import-type-${tname}"
+            let sub_rty = sub.import_sub_resource_type(imp_name)
+            sub_imp_scope.count = sub.next_comp_type
+            sub_imp_scope.type_map.insert(tid, sub_rty)
+            sub_args.push((imp_name, CompSort.Type, outer_rty))
+            local_res.push((tname.clone(), tid, sub_rty))
+            local_res_set.insert(tid)
+        } else {
+            local_non_res.push((tname.clone(), tid))
+        }
+    }
+
+    // Also import any foreign (imported) resources referenced by this interface's types or funcs.
+    let ref_resources: Vec<u32> = []
+    let ref_seen = Set.new<u32>()
+    for (_, tid) in iface.types.entries() {
+        collect_referenced_resources(res, blood.wit.ResolvedType.Id { id: tid }, mut ref_resources, mut ref_seen)
+    }
+    for f in iface.funcs {
+        for p in f.params { collect_referenced_resources(res, p.ty, mut ref_resources, mut ref_seen) }
+        if f.result is Option.Some(rt) { collect_referenced_resources(res, rt, mut ref_resources, mut ref_seen) }
+    }
+    let foreign_res_map: Vec<(u32, u32)> = [] // (wit_tid, sub_imp_ty_idx)
+    for rtid in ref_resources {
+        if local_res_set.contains(rtid) { continue }
+        if top_scope.type_map.get_cloned(rtid) is Option.Some(outer_rty) {
+            let imp_name = "import-foreign-res-${rtid}"
+            let sub_rty = sub.import_sub_resource_type(imp_name)
+            sub_imp_scope.count = sub.next_comp_type
+            sub_imp_scope.type_map.insert(rtid, sub_rty)
+            sub_args.push((imp_name, CompSort.Type, outer_rty))
+            foreign_res_map.push((rtid, sub_rty))
+        }
+    }
+
+    // Collect all nominal non-resource types (local & foreign) referenced by this interface in post-order
+    // (dependencies before dependents), ensure each exists in `top_scope`, define structurally in `sub`,
+    // and import via `(import "import-type-<tid>" (type (eq <def>)))` so every nominal type used in an
+    // imported function signature of `sub` is a valid named type!
+    let nominal_tids: Vec<u32> = []
+    let nom_seen = Set.new<u32>()
+    for (_, tid) in local_non_res {
+        collect_nominal_types_postorder(res, blood.wit.ResolvedType.Id { id: tid }, mut nominal_tids, mut nom_seen)
+    }
+    for (_, eff_tid) in aliased_types {
+        collect_nominal_types_postorder(res, blood.wit.ResolvedType.Id { id: eff_tid }, mut nominal_tids, mut nom_seen)
+    }
+    for f in iface.funcs {
+        for p in f.params { collect_nominal_types_postorder(res, p.ty, mut nominal_tids, mut nom_seen) }
+        if f.result is Option.Some(rt) { collect_nominal_types_postorder(res, rt, mut nominal_tids, mut nom_seen) }
+    }
+    let local_non_res_set = Set.new<u32>()
+    for (_, tid) in local_non_res { local_non_res_set.insert(tid) }
+
+    let foreign_nom_map: Vec<(u32, u32)> = [] // (wit_tid, sub_imp_ty_idx)
+    for tid in nominal_tids {
+        // Ensure outer type exists in `top_scope`.
+        let before_top = top_scope.entries.len()
+        let outer_ty = encode_wit_typedef(res, mut top_scope, tid, false)?
+        if top_scope.entries.len() > before_top {
+            cb.add_types_batch(top_scope.entries[before_top..top_scope.entries.len()])
+        }
+        // Define structural type in `sub`, then import it with `(type (eq <def_ty>))` so it is named!
+        let before_sub = sub_imp_scope.entries.len()
+        let def_ty = encode_wit_typedef(res, mut sub_imp_scope, tid, false)?
+        if sub_imp_scope.entries.len() > before_sub {
+            sub.add_types_batch(sub_imp_scope.entries[before_sub..sub_imp_scope.entries.len()])
+        }
+        let imp_name = "import-type-${tid}"
+        let sub_imp_ty = sub.import_eq_type(imp_name, def_ty)
+        sub_imp_scope.count = sub.next_comp_type
+        sub_imp_scope.type_map.insert(tid, sub_imp_ty)
+        sub_args.push((imp_name, CompSort.Type, outer_ty))
+        if !local_non_res_set.contains(tid) {
+            foreign_nom_map.push((tid, sub_imp_ty))
+        }
+    }
+
+    // Import each lifted function into `sub` using `sub_imp_scope`.
+    let sub_imp_fns: Vec<(str, u32)> = []
+    for fi in 0..iface.funcs.len() {
+        let f = iface.funcs[fi]
+        let (core_name, outer_cfn) = lifted_fns[fi]
+        let before = sub_imp_scope.entries.len()
+        let fty_idx = encode_func_type(res, mut sub_imp_scope, f, false)?
+        if sub_imp_scope.entries.len() > before {
+            sub.add_types_batch(sub_imp_scope.entries[before..sub_imp_scope.entries.len()])
+        }
+        let imp_fn_name = "import-func-${fi}"
+        let sub_fn_idx = sub.import_func(imp_fn_name, fty_idx)
+        sub_args.push((imp_fn_name, CompSort.Func, outer_cfn))
+        sub_imp_fns.push((core_name.clone(), sub_fn_idx))
+    }
+
+    // Export resources first (producing their named exported type indices!), then non-resource types,
+    // then functions ascribed with fresh function types referencing the exported resource type indices!
+    // Use a fresh `type_map` seeded with foreign resources & foreign nominal types so anonymous `Own`/`Borrow`
+    // wrappers and any record/variant containing a local resource are re-emitted against `exp_rty`.
+    let sub_exp_scope = TypeScope { count: sub.next_comp_type, type_map: Map.new() }
+    for (rtid, sub_frty) in foreign_res_map {
+        sub_exp_scope.type_map.insert(rtid, sub_frty)
+    }
+    for (ntid, sub_fnty) in foreign_nom_map {
+        sub_exp_scope.type_map.insert(ntid, sub_fnty)
+    }
+    // Re-export `use`-aliased types via `export_type_alias` so Component Model WIT decoders recover
+    // `use other.{t};` cleanly without duplicate nominal type definitions.
+    for (tname, eff_tid) in aliased_types {
+        if sub_imp_scope.type_map.get_cloned(eff_tid) is Option.Some(imp_ty) {
+            let exp_ty = sub.export_type_alias(tname, imp_ty)
+            sub_exp_scope.count = sub.next_comp_type
+            sub_exp_scope.type_map.insert(eff_tid, exp_ty)
+        }
+    }
+    for (tname, tid, sub_imp_rty) in local_res {
+        let exp_rty = sub.export_type_alias(tname, sub_imp_rty)
+        sub_exp_scope.count = sub.next_comp_type
+        sub_exp_scope.type_map.insert(tid, exp_rty)
+    }
+    let local_non_res_names: Map<u32, str> = Map.new()
+    for (tname, tid) in local_non_res {
+        local_non_res_names.insert(tid, tname.clone())
+    }
+    // Export local non-resource types in post-order (dependencies before dependents), re-encoding
+    // each against `sub_exp_scope` so fields reference exported `use`-aliases, resources, and
+    // earlier local types rather than pre-export `import-type-*` indices.
+    for tid in nominal_tids {
+        if local_non_res_names.get_cloned(tid) is Option.Some(tname) {
+            let before = sub_exp_scope.entries.len()
+            let re_ty = encode_wit_typedef(res, mut sub_exp_scope, tid, false)?
+            if sub_exp_scope.entries.len() > before {
+                sub.add_types_batch(sub_exp_scope.entries[before..sub_exp_scope.entries.len()])
+            }
+            let exp_ty = sub.export_type_alias(tname, re_ty)
+            sub_exp_scope.count = sub.next_comp_type
+            sub_exp_scope.type_map.insert(tid, exp_ty)
+        }
+    }
+    for fi in 0..iface.funcs.len() {
+        let f = iface.funcs[fi]
+        let (core_name, sub_fn_idx) = sub_imp_fns[fi]
+        let before = sub_exp_scope.entries.len()
+        let exp_fty = encode_func_type(res, mut sub_exp_scope, f, false)?
+        if sub_exp_scope.entries.len() > before {
+            sub.add_types_batch(sub_exp_scope.entries[before..sub_exp_scope.entries.len()])
+        }
+        sub.export_func_ascribed(core_name, sub_fn_idx, exp_fty)
+    }
+
+    let sub_comp_idx = cb.add_component(sub.finish()[..])
+    cb.instantiate_component(sub_comp_idx, sub_args[..])
+}
+
+priv fn lift_exported_func(
+    mut cb: ComponentBuilder,
+    core_info: CoreModuleInfo,
+    res: blood.wit.WitResolve,
+    mut scope: TypeScope,
+    main_inst_idx: u32,
+    mem_idx: Option<u32>,
+    realloc_idx: Option<u32>,
+    func: blood.wit.ResolvedFunc,
+    iface_full: str,
+) -> u32 fails { ComponentError } {
+    let core_name = blood.wit.cabi_core_func_name(res, func)
+    let exp_name = blood.wit.cabi_export_name(iface_full, core_name)
+    let async_exp_name = blood.wit.cabi_async_export_name(iface_full, core_name)
+    let async_cb_name = blood.wit.cabi_async_callback_name(iface_full, core_name)
+    let is_async_lift = func.is_async && core_info.has_export(async_exp_name, CoreExternKind.Func)
+    let target_export = if is_async_lift { async_exp_name } else { exp_name }
+    if !core_info.has_export(target_export, CoreExternKind.Func) {
+        fail ComponentError { message: "core module does not export required function '${target_export}'" }
+    }
+    let before = scope.entries.len()
+    let ft_idx = encode_func_type(res, mut scope, func, false)?
+    if scope.entries.len() > before {
+        cb.add_types_batch(scope.entries[before..scope.entries.len()])
+    }
+    let cf_idx = cb.alias_core_export(main_inst_idx, CoreKind.Func, target_export)
+
+    let opts: Vec<CanonOpt> = []
+    if is_async_lift {
+        opts.push(CanonOpt.Async)
+        if core_info.has_export(async_cb_name, CoreExternKind.Func) {
+            let cb_idx = cb.alias_core_export(main_inst_idx, CoreKind.Func, async_cb_name)
+            opts.push(CanonOpt.Callback { idx: cb_idx })
+        }
+        if func_needs_memory(res, func, blood.wit.AbiDirection.GuestExport) {
+            opts.push(CanonOpt.Utf8)
+            if mem_idx is Option.Some(mid) { opts.push(CanonOpt.Memory { idx: mid }) }
+            if realloc_idx is Option.Some(rid) { opts.push(CanonOpt.Realloc { idx: rid }) }
+        }
+    } else {
+        let post_name = blood.wit.cabi_post_name(exp_name)
+        let post_idx: Option<u32> = if core_info.has_export(post_name, CoreExternKind.Func) {
+            Option.Some(cb.alias_core_export(main_inst_idx, CoreKind.Func, post_name))
+        } else { Option.None }
+        if func_needs_memory(res, func, blood.wit.AbiDirection.GuestExport) {
+            opts.push(CanonOpt.Utf8)
+            if mem_idx is Option.Some(mid) { opts.push(CanonOpt.Memory { idx: mid }) }
+            if realloc_idx is Option.Some(rid) { opts.push(CanonOpt.Realloc { idx: rid }) }
+        }
+        if post_idx is Option.Some(pid) { opts.push(CanonOpt.PostReturn { idx: pid }) }
+    }
+    cb.canon_lift(cf_idx, opts[..], ft_idx)
+}

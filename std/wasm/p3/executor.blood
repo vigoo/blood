@@ -1,0 +1,448 @@
+/// WASI Preview 3 (`wasm32-wasip3`) cooperative stackless fiber executor (`TaskGroup`) and
+/// Component Model Async callback-mode coroutine trampoline.
+///
+/// Each inbound Component Model Async export owns one `TaskState` (indexed by a 1-based slot ID
+/// stored in the Component Model per-task `context.get(0)` / `context.set(0)` slot) that drives
+/// Blood's stackless LLVM coroutine frames across `CALLBACK_WAIT` / `[callback][async-lift]`
+/// re-entries, multi-waitable joins (`wait_all_waitables`), and `EVENT_TASK_CANCELLED` cleanup.
+namespace std.wasm.p3;
+
+/// Maximum consecutive fast-path polls before yielding cooperatively (`CALLBACK_YIELD`) so
+/// sibling async exports and host tasks are never starved.
+pub const MAX_FAST_POLLS: u32 = 64u32
+
+/// Suspension leaf recognized by `compiler/bir/suspends.blood` (`SUSPEND_LEAF_SYMS`) and
+/// `compiler/bir/coro/llvm_coro.blood`. Calling this function marks the enclosing call chain
+/// as `may_suspend` and emits a stackless coroutine suspend point on `wasm32-wasip3`.
+@inline(never)
+pub fn suspend_current() {
+    ()
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CoroRt {
+    fn coro_resume(hdl: u32) = "__blood_p3_coro_resume";
+    fn coro_destroy(hdl: u32) = "__blood_p3_coro_destroy";
+    fn coro_done_is_set(done_ptr: u32) -> i32 = "__blood_p3_coro_done_is_set";
+    fn coro_done_free(done_ptr: u32) = "__blood_p3_coro_done_free";
+    fn pend_count() -> i32 = "__blood_p3_pend_count";
+    fn pend_hdl(idx: i32) -> u32 = "__blood_p3_pend_hdl";
+    fn pend_done(idx: i32) -> u32 = "__blood_p3_pend_done";
+    fn pend_clear() = "__blood_p3_pend_clear";
+}
+
+/// One suspended coroutine frame `(coro_handle, done_flag_ptr, owns_done_flag)` on a fiber stack.
+@derive(std.Eq, Copy)
+priv struct CoroFrameEntry {
+    priv hdl: u32,
+    priv done_ptr: u32,
+    priv owns_done: bool,
+}
+
+/// Per-inbound-task runtime state stored in `std.wasm.ResourceTable.global<P3TaskState>(P3_TASK_TABLE_ID)`.
+priv struct P3TaskState {
+    priv ws_handle: u32,
+    priv stack: Vec<CoroFrameEntry> = [],
+    priv active_waitables: Vec<u32> = [],
+    priv last_event_code: u32 = 0u32,
+    priv last_event_waitable: u32 = 0u32,
+    priv last_event_payload: u32 = 0u32,
+    priv cancelled: bool = false,
+}
+
+priv const P3_TASK_TABLE_ID: u32 = 250u32
+
+priv fn p3_task_table() -> std.wasm.ResourceTable<P3TaskState> {
+    std.wasm.ResourceTable.global<P3TaskState>(P3_TASK_TABLE_ID)
+}
+
+priv fn p3_drain_pending_into(mut st: P3TaskState, root_owns_last: bool) {
+    if std.os.wasm_env() is .WasiP3 {
+        let n = provide { WasiP3CoroRt } { WasiP3CoroRt.pend_count() }
+        if n <= 0i32 { return () }
+        // Pending entries were pushed innermost-first during unwind: push in reverse order so
+        // `st.stack` always keeps the outermost frame at index 0 and the innermost frame at the top!
+        let i = n - 1i32
+        while i >= 0i32 {
+            let hdl = provide { WasiP3CoroRt } { WasiP3CoroRt.pend_hdl(i) }
+            let dp = provide { WasiP3CoroRt } { WasiP3CoroRt.pend_done(i) }
+            let owns = root_owns_last && i == (n - 1i32)
+            st.stack.push(CoroFrameEntry { hdl, done_ptr: dp, owns_done: owns })
+            i = i - 1i32
+        }
+        provide { WasiP3CoroRt } { WasiP3CoroRt.pend_clear() }
+    }
+}
+
+/// Enter a new WASI P3 callback-mode task context for an inbound `[async-lift]` export.
+/// Allocates a `WaitableSet` and stores the per-task slot ID in `context.set(0)`.
+pub fn task_group_enter() {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3CoroRt } { WasiP3CoroRt.pend_clear() }
+        let ws = WaitableSet.new()
+        let ws_h = ws.raw()
+        let WaitableSet { .. } = move ws
+        let tid = p3_task_table().insert(P3TaskState { ws_handle: ws_h })
+        context_set(tid)
+    }
+}
+
+/// Suspend the current Blood coroutine until `waitable` delivers an event on the active task's
+/// `WaitableSet`, returning the delivered Component Model event payload (`event2`).
+pub fn suspend_wait(waitable: u32) -> u32 {
+    if std.os.wasm_env() is .WasiP3 {
+        let tid = context_get()
+        if tid != 0u32 {
+            let tbl = p3_task_table()
+            let st = tbl.take_slot(tid)
+            let ws_h = st.ws_handle
+            st.active_waitables.push(waitable)
+            tbl.restore_slot(tid, move st)
+            waitable_join_raw(waitable, ws_h)
+
+            // Suspend the entire coroutine stack back to Wasmtime's callback loop!
+            suspend_current()
+
+            // Resumed after Wasmtime delivered an event on `ws_h`!
+            waitable_detach(waitable)
+            let st2 = tbl.take_slot(tid)
+            let next_w: Vec<u32> = []
+            for w in st2.active_waitables {
+                if w != waitable { next_w.push(w) }
+            }
+            st2.active_waitables = next_w
+            let payload = st2.last_event_payload
+            tbl.restore_slot(tid, move st2)
+            return payload
+        }
+    }
+    0u32
+}
+
+/// Suspend the current Blood coroutine concurrently on ALL `handles` in a single Component Model
+/// `WaitableSet`, returning the final completion payload for each handle in the original order!
+/// For `[async-lower]` subtasks, continues waiting until `SUBTASK_RETURNED` / `SUBTASK_RETURNED_CANCELLED`
+/// arrives for every handle.
+pub fn wait_all_waitables(handles: [u32], is_subtask: bool = false) -> Vec<u32> {
+    let n = handles.len()
+    let hs: Vec<u32> = Vec.with_capacity(n)
+    for h in handles { hs.push(h) }
+    let payloads: Vec<u32> = [0u32 for _ in 0..n]
+    if n == 0u64 { return payloads }
+    if std.os.wasm_env() is .WasiP3 {
+        let tid = context_get()
+        if tid != 0u32 {
+            let tbl = p3_task_table()
+            let st = tbl.take_slot(tid)
+            let ws_h = st.ws_handle
+            for h in hs {
+                if h != 0u32 {
+                    st.active_waitables.push(h)
+                }
+            }
+            tbl.restore_slot(tid, move st)
+            let done: Vec<bool> = []
+            let remaining: u64 = 0u64
+            for h in hs {
+                if h == 0u32 {
+                    done.push(true)
+                } else {
+                    waitable_join_raw(h, ws_h)
+                    done.push(false)
+                    remaining = remaining + 1u64
+                }
+            }
+            while remaining > 0u64 {
+                suspend_current()
+                let st2 = tbl.take_slot(tid)
+                let ev_w = st2.last_event_waitable
+                let ev_p = st2.last_event_payload
+                tbl.restore_slot(tid, move st2)
+                for i in 0..n {
+                    if !done[i] && hs[i] == ev_w {
+                        let finished = !is_subtask || ev_p == SUBTASK_RETURNED || ev_p == SUBTASK_RETURNED_CANCELLED
+                        if finished {
+                            waitable_detach(ev_w)
+                            done[i] = true
+                            payloads[i] = ev_p
+                            remaining = remaining - 1u64
+                        }
+                        break
+                    }
+                }
+            }
+            let st3 = tbl.take_slot(tid)
+            let next_w: Vec<u32> = []
+            for aw in st3.active_waitables {
+                let matched = for h in hs { if h == aw { break true } } else { false }
+                if !matched { next_w.push(aw) }
+            }
+            st3.active_waitables = next_w
+            tbl.restore_slot(tid, move st3)
+            return payloads
+        }
+    }
+    payloads
+}
+
+/// Complete or park an inbound `[async-lift]` export after its root coroutine has run its first step.
+/// Returns `CALLBACK_EXIT` (0) if the coroutine completed synchronously, or `callback_wait_code(ws)`
+/// if it suspended on a waitable.
+pub fn task_group_exit_or_wait() -> i32 {
+    if std.os.wasm_env() is .WasiP3 {
+        let tid = context_get()
+        if tid == 0u32 { return CALLBACK_EXIT }
+        let tbl = p3_task_table()
+        let st = tbl.take_slot(tid)
+        p3_drain_pending_into(mut st, true)
+        if st.stack.len() == 0u64 {
+            let ws_h = st.ws_handle
+            tbl.restore_slot(tid, move st)
+            let _ = tbl.take_remove(tid)
+            context_set(0u32)
+            waitable_set_drop_raw(ws_h)
+            return CALLBACK_EXIT
+        }
+        let ws_h = st.ws_handle
+        tbl.restore_slot(tid, move st)
+        return callback_wait_code(ws_h)
+    }
+    CALLBACK_EXIT
+}
+
+/// Component Model Async `[callback][async-lift]` re-entry point shared by every `@wit(async)` export.
+/// Delivers `(ev_code, ev_waitable, ev_payload)` to the task's suspended coroutine stack, handles
+/// `EVENT_TASK_CANCELLED` via LIFO `llvm.coro.destroy`, and returns `CALLBACK_EXIT` or `callback_wait_code(ws)`.
+pub fn task_group_on_callback(ev_code: u32, ev_waitable: u32, ev_payload: u32) -> i32 {
+    if std.os.wasm_env() is .WasiP3 {
+        let tid = context_get()
+        if tid == 0u32 { return CALLBACK_EXIT }
+        let tbl = p3_task_table()
+        let st = tbl.take_slot(tid)
+
+        if ev_code == EVENT_TASK_CANCELLED {
+            st.cancelled = true
+            // Destroy every suspended coroutine frame in LIFO (innermost-first) order so every
+            // live owned Blood slot runs its DropSlot cleanup and every frame is freed cleanly!
+            while st.stack.len() > 0u64 {
+                let top = (try st.stack.pop()).ok() ?? CoroFrameEntry { hdl: 0u32, done_ptr: 0u32, owns_done: false }
+                let is_done = provide { WasiP3CoroRt } { WasiP3CoroRt.coro_done_is_set(top.done_ptr) }
+                if is_done == 0i32 && top.hdl != 0u32 {
+                    provide { WasiP3CoroRt } { WasiP3CoroRt.coro_destroy(top.hdl) }
+                }
+                if top.owns_done && top.done_ptr != 0u32 {
+                    provide { WasiP3CoroRt } { WasiP3CoroRt.coro_done_free(top.done_ptr) }
+                }
+            }
+            for w in st.active_waitables {
+                if w != 0u32 { waitable_detach(w) }
+            }
+            let ws_h = st.ws_handle
+            tbl.restore_slot(tid, move st)
+            let _ = tbl.take_remove(tid)
+            context_set(0u32)
+            waitable_set_drop_raw(ws_h)
+            task_cancel()
+            return CALLBACK_EXIT
+        }
+
+        st.last_event_code = ev_code
+        st.last_event_waitable = ev_waitable
+        st.last_event_payload = ev_payload
+
+        // Resume the innermost suspended coroutine frame; if it completes (`*done_ptr != 0`),
+        // pop it and immediately continue resuming its parent frame until either the root completes
+        // or a frame re-suspends on a waitable!
+        while st.stack.len() > 0u64 {
+            let top = (try st.stack.pop()).ok() ?? CoroFrameEntry { hdl: 0u32, done_ptr: 0u32, owns_done: false }
+            let ws_h_cur = st.ws_handle
+            tbl.restore_slot(tid, move st)
+
+            provide { WasiP3CoroRt } { WasiP3CoroRt.pend_clear() }
+            provide { WasiP3CoroRt } { WasiP3CoroRt.coro_resume(top.hdl) }
+            let is_done = provide { WasiP3CoroRt } { WasiP3CoroRt.coro_done_is_set(top.done_ptr) }
+
+            st = tbl.take_slot(tid)
+            if is_done != 0i32 {
+                // Frame finished and freed itself; free its heap `done_flag` if root-owned and unwind to parent!
+                if top.owns_done && top.done_ptr != 0u32 {
+                    provide { WasiP3CoroRt } { WasiP3CoroRt.coro_done_free(top.done_ptr) }
+                }
+                continue
+            }
+            // Frame re-suspended (either directly or after calling a new suspending child):
+            // push `top` back first, then append any newly-suspended deeper children in reverse unwind order!
+            st.stack.push(top)
+            p3_drain_pending_into(mut st, false)
+            tbl.restore_slot(tid, move st)
+            return callback_wait_code(ws_h_cur)
+        }
+
+        // Root coroutine finished (and already called `[task-return]`): clean up TaskState & exit!
+        let ws_h = st.ws_handle
+        tbl.restore_slot(tid, move st)
+        let _ = tbl.take_remove(tid)
+        context_set(0u32)
+        waitable_set_drop_raw(ws_h)
+        return CALLBACK_EXIT
+    }
+    CALLBACK_EXIT
+}
+
+// ---------------------------------------------------------------------------
+// Structured TaskGroup API (used by executor unit tests & multi-fiber orchestration)
+// ---------------------------------------------------------------------------
+
+/// One fiber slot managed by a [[TaskGroup]].
+@derive(std.Eq, Copy)
+pub struct FiberSlot {
+    pub live: bool = false,
+    pub parked: bool = false,
+    pub cancelled: bool = false,
+    pub done: bool = false,
+    pub waitable: u32 = 0u32,
+}
+
+/// Per-export cooperative executor owning a Component Model `waitable-set`, ready queue,
+/// waitable-to-fiber wakeup map, background stream drain list, and cancellation state.
+pub linear struct TaskGroup {
+    priv waitable_set: WaitableSet,
+    pub fibers: Vec<FiberSlot> = [],
+    pub ready_queue: Vec<u32> = [],
+    pub waiters: Map<u32, u32> = Map.new(),
+    pub bg_drains: Vec<u32> = [],
+    pub fast_polls: u32 = 0u32,
+    pub returned: bool = false,
+    pub cancelled: bool = false,
+}
+
+/// Create a fresh [[TaskGroup]] backed by a new Component Model `waitable-set`.
+pub fn TaskGroup.new() -> TaskGroup {
+    TaskGroup { waitable_set: WaitableSet.new() }
+}
+
+/// Raw handle of this group's `waitable-set`.
+pub fn TaskGroup.waitable_set_raw(g: TaskGroup) -> u32 {
+    g.waitable_set.raw()
+}
+
+/// Spawn a new fiber slot in `g`, enqueue it as ready, and return its `FiberId`.
+pub fn TaskGroup.spawn_fiber(mut g: TaskGroup) -> u32 {
+    let fid = g.fibers.len().to_u32()
+    g.fibers.push(FiberSlot { live: true })
+    g.ready_queue.push(fid)
+    fid
+}
+
+/// Pop the next runnable `FiberId` from the FIFO ready queue, if any.
+pub fn TaskGroup.pop_ready(mut g: TaskGroup) -> Option<u32> {
+    if g.ready_queue.len() == 0u64 { return Option.None }
+    let fid = g.ready_queue[0u64]
+    let next: Vec<u32> = []
+    for i in 1u64..g.ready_queue.len() { next.push(g.ready_queue[i]) }
+    g.ready_queue = next
+    Option.Some(fid)
+}
+
+/// Park fiber `fid` on `waitable`, joining `waitable` to `g.waitable_set`.
+pub fn TaskGroup.park_on_waitable(mut g: TaskGroup, fid: u32, waitable: u32) {
+    let idx = fid.to_u64()
+    if idx < g.fibers.len() {
+        g.fibers[idx].parked = true
+        g.fibers[idx].waitable = waitable
+    }
+    g.waiters.insert(waitable, fid)
+    g.waitable_set.join(waitable)
+}
+
+/// Mark fiber `fid` as completed.
+pub fn TaskGroup.finish_fiber(mut g: TaskGroup, fid: u32) {
+    let idx = fid.to_u64()
+    if idx < g.fibers.len() {
+        g.fibers[idx].live = false
+        g.fibers[idx].parked = false
+        g.fibers[idx].done = true
+    }
+}
+
+/// Register a background stream handle that continues draining after early `task.return`.
+pub fn TaskGroup.register_bg_drain(mut g: TaskGroup, stream_h: u32) {
+    g.bg_drains.push(stream_h)
+    g.waitable_set.join(stream_h)
+}
+
+/// Remove a completed background stream handle from `g.bg_drains`.
+pub fn TaskGroup.finish_bg_drain(mut g: TaskGroup, stream_h: u32) {
+    waitable_detach(stream_h)
+    let next: Vec<u32> = []
+    for h in g.bg_drains {
+        if h != stream_h { next.push(h) }
+    }
+    g.bg_drains = next
+}
+
+/// Record that `[task-return]` has been delivered for this async export.
+pub fn TaskGroup.mark_returned(mut g: TaskGroup) {
+    g.returned = true
+}
+
+/// Deliver one Component Model Async callback event `(code, waitable, payload)` into `g`.
+/// Returns the woken `FiberId` (if any); propagates `EVENT_TASK_CANCELLED` to all live fibers.
+pub fn TaskGroup.deliver_event(mut g: TaskGroup, ev: WaitEvent) -> Option<u32> {
+    if ev.code == EVENT_TASK_CANCELLED {
+        g.cancelled = true
+        for i in 0u64..g.fibers.len() {
+            if g.fibers[i].live {
+                g.fibers[i].cancelled = true
+                if g.fibers[i].parked {
+                    g.fibers[i].parked = false
+                    waitable_detach(g.fibers[i].waitable)
+                    g.ready_queue.push(i.to_u32())
+                }
+            }
+        }
+        g.waiters = Map.new()
+        if !g.returned {
+            task_cancel()
+        }
+        return Option.None
+    }
+    if ev.code == EVENT_NONE { return Option.None }
+    match g.waiters.get_cloned(ev.waitable) {
+        Option.Some(fid) => {
+            let _ = g.waiters.remove(ev.waitable)
+            waitable_detach(ev.waitable)
+            let idx = fid.to_u64()
+            if idx < g.fibers.len() {
+                g.fibers[idx].parked = false
+                g.fibers[idx].waitable = 0u32
+            }
+            g.ready_queue.push(fid)
+            Option.Some(fid)
+        }
+        Option.None => Option.None
+    }
+}
+
+/// Compute the next Component Model callback return code (`CALLBACK_EXIT`, `CALLBACK_YIELD`, or
+/// `callback_wait_code(waitable_set)`), enforcing cooperative fairness via [[MAX_FAST_POLLS]].
+pub fn TaskGroup.next_callback_code(mut g: TaskGroup) -> i32 {
+    if g.ready_queue.len() > 0u64 {
+        g.fast_polls += 1u32
+        if g.fast_polls >= MAX_FAST_POLLS {
+            g.fast_polls = 0u32
+        }
+        return CALLBACK_YIELD
+    }
+    if g.waiters.len() > 0u64 || g.bg_drains.len() > 0u64 {
+        g.fast_polls = 0u32
+        return callback_wait_code(g.waitable_set.raw())
+    }
+    CALLBACK_EXIT
+}
+
+/// Consume `g` and drop its `waitable-set`.
+pub fn TaskGroup.close(move g: TaskGroup) {
+    let TaskGroup { waitable_set, .. } = move g
+    waitable_set.close()
+}

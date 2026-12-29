@@ -1,0 +1,8 @@
+/// Unit tests for Wasmtime CLI argument construction and diagnostics.
+namespace blood.drive_core;
+
+test "wasmtime_run_args places -- before module path and forwards user args verbatim" {
+    let got = wasmtime_run_args("/tmp/app.wasm", ["--flag", "two words"])
+    assert got == ["run", "-S", "inherit-env", "--dir=.", "--", "/tmp/app.wasm", "--flag", "two words"]
+    assert wasmtime_missing_hint().contains("BLOOD_WASMTIME")
+}

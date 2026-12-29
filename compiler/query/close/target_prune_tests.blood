@@ -41,7 +41,10 @@ test "target prune: masks, recorder retry reset, and frontier follow_calls filte
     assert close_target_mask(CloseTarget { triple: "x86_64-unknown-linux-gnu" }) == 1u8
     assert close_target_mask(CloseTarget { triple: "aarch64-apple-darwin" }) == 2u8
     assert close_target_mask(CloseTarget { triple: "x86_64-pc-windows-msvc" }) == 4u8
-    assert close_target_mask(CloseTarget { triple: "wasm32-wasip2" }) == 8u8
+    assert close_target_mask(CloseTarget { triple: "wasm32-unknown-unknown" }) == 8u8
+    assert close_target_mask(CloseTarget { triple: "wasm32-wasip1" }) == 16u8
+    assert close_target_mask(CloseTarget { triple: "wasm32-wasip2" }) == 32u8
+    assert close_target_mask(CloseTarget { triple: "wasm32-wasip3" }) == 64u8
     assert close_target_mask(CloseTarget { triple: "" }) == 255u8
     assert close_target_mask(CloseTarget { triple: "unknown-vendor-os" }) == 255u8
     assert call_live_on(4u8, 4u8) && !call_live_on(4u8, 1u8)
@@ -457,7 +460,7 @@ test "gate_promoted" { assert helper(1) == 7 && win() == 7 }
                 if c.key.id == hook_id { hook_mask = c.target_mask }
                 if c.key.id == non_posix_id { np_mask = c.target_mask }
             }
-            assert np_mask == 12u8 && hook_mask == 255u8
+            assert np_mask == (4u8 | blood.TARGET_WASM_ALL_MASK) && hook_mask == 255u8
             let ready_main = cs.selected_link(p_main)?
             assert prune_has_live(ready_main, hook_id) && prune_has_live(ready_main, leaf_id)
             let prog_main = cs.closed(p_main)?

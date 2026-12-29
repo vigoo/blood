@@ -137,6 +137,7 @@ priv fn lint_fix_load_file(
     mut unreadable: Vec<str>,
     mut denied: Vec<LintPathDenied>,
 ) -> LintFileLoad needs { std.os.Libc, std.sys.Fs } {
+    if lint_is_virtual_wit_path(path) { return .Skip }
     let skip = stale.contains(path)
         || unreadable.contains(path)
         || lint_denied_contains(denied.view_of(), path)

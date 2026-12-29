@@ -1,0 +1,95 @@
+/// WASI readiness-poll facade (`std/sys/pal/wasi/poll.blood`).
+///
+/// Centralizes `std.os.wasm_env()` dispatch for `std.sys.Poll.Live` so `std/sys/poll.blood`
+/// dispatches once on `std.os.target() is .Wasm`.
+namespace std.sys;
+
+priv fn wasi_poll_open() -> std.sys.Poller fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 | .WasiP2 | .WasiP3 => poller_of(0i32)
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_poll_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
+            if fd < 0i32 { fail std.sys.io_of(std.os.EBADF, "") }
+            if !interest.contains(.Readable) && !interest.contains(.Writable) {
+                fail std.sys.io_of(std.os.EINVAL, "")
+            }
+            for r in p.regs {
+                if r.fd == fd { fail std.sys.io_of(std.os.EEXIST, "") }
+            }
+            p.regs.push(std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() })
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_poll_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
+            if fd < 0i32 { fail std.sys.io_of(std.os.EBADF, "") }
+            if !interest.contains(.Readable) && !interest.contains(.Writable) {
+                fail std.sys.io_of(std.os.EINVAL, "")
+            }
+            for i in 0..p.regs.len() {
+                if p.regs[i].fd == fd {
+                    p.regs[i] = std.sys.PollReg { fd, token, interest, ready: std.sys.ReadySet.empty() }
+                    return
+                }
+            }
+            fail std.sys.io_of(std.os.ENOENT, "")
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_poll_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
+            for i in 0..p.regs.len() {
+                if p.regs[i].fd == fd {
+                    try {
+                        let _ = p.regs.remove(i)?
+                        return
+                    } catch {
+                        std.NotFound { .. } => fail std.sys.io_of(std.os.ENOENT, ""),
+                    }
+                }
+            }
+            fail std.sys.io_of(std.os.ENOENT, "")
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_poll_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_poll_regs(p.regs.view_of(), mut out, timeout_ns)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        .WasiP2 => {
+            if p.regs.len() > 0u64 {
+                fail std.sys.io_of(std.os.ENOSYS, "")
+            }
+            if timeout_ns is std.Option.Some { value: ns } && ns > 0u64 {
+                std.rt.wasi_p2_sleep_ns(ns)
+            }
+            0u64
+        }
+        .WasiP3 => {
+            if p.regs.len() > 0u64 {
+                fail std.sys.io_of(std.os.ENOSYS, "")
+            }
+            if timeout_ns is std.Option.Some { value: ns } && ns > 0u64 {
+                std.rt.wasi_p3_sleep_ns(ns)
+            }
+            0u64
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}

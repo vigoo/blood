@@ -142,6 +142,7 @@ priv fn sg_target_matches(op_mask: u8, target_os_mask: u8) -> bool {
 
 priv fn sg_foreign_host_cap(origin: blood.NominalOrigin, symbol: Option<str>, op_target_mask: u8, target_os_mask: u8) -> u32 {
     if origin == STD_MEM_ARENA_ORIGIN || !sg_target_matches(op_target_mask, target_os_mask) { return 0u32 }
+    if symbol is Option.Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.WasmImport { return 0u32 }
     let cap = blood.service_cap(origin, true)
     if symbol is Option.Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.Indirect { cap | blood.Cap.Unsafe.bit() } else { cap }
 }
@@ -167,6 +168,7 @@ pub fn foreign_service_host_cap(origin: blood.NominalOrigin, ops: Vec<blood.SigO
     let active = false
     for op in ops {
         if !sg_target_matches(op.target_mask, target_os_mask) { continue }
+        if op.symbol is Option.Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.WasmImport { continue }
         active = true
         if op.symbol is Option.Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.Indirect { return cap | blood.Cap.Unsafe.bit() }
     }

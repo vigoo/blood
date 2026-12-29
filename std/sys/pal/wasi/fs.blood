@@ -1,0 +1,532 @@
+/// WASI filesystem facade (`std/sys/pal/wasi/fs.blood`).
+///
+/// Centralizes `std.os.wasm_env()` dispatch and `Errno -> IoError` translation for `std.sys.SystemFs`
+/// so `std/sys/fs.blood` stays a single-line `.Wasm` branch and future WASI Preview 2/3 backends
+/// plug in here without touching `std/sys/fs.blood`.
+namespace std;
+
+priv fn wasi_os_path_str(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    try {
+        std.text.from_utf8_slice(path.view_of())?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, path.display_safe()),
+    }
+}
+
+priv fn wasi_fs_read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    wasi_fs_read_into(path, mut b)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wasi_fs_read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_read_file(path, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_read_file(path, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_read_file(path, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    wasi_fs_read_into(path, mut b)?
+    std.bytes.Bytes.into_str(move b)?
+}
+
+priv fn wasi_fs_write(path: str, bytes: [u8]) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_write_file(path, bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_write_file(path, bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_write_file(path, bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+    let out = match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_list(dir)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, dir),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_list(dir)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, dir),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_list(dir)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, dir),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, dir),
+    }
+    out.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    out
+}
+
+priv fn wasi_fs_list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+    std.os.DirListing { entries: wasi_fs_list(dir)?, invalid: std.Vec.new() }
+}
+
+priv fn wasi_fs_stat(path: str, follow: bool) -> std.sys.Stat fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_stat(path, follow)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_stat(path, follow)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_stat(path, follow)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_fstat(fd.borrow().raw_fd())? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_read_prealloc_fd(fd: std.os.Fd) -> u64 {
+    try {
+        let st = wasi_fs_stat_fd(fd)?
+        if st.kind is std.sys.FileKind.File { st.len } else { 0u64 }
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn wasi_fs_remove(path: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_remove_any(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_remove_any(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_remove_any(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_rename(from: str, to: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_rename(from, to)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_rename(from, to)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_rename(from, to)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, from),
+    }
+}
+
+priv fn wasi_fs_mkdir(path: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_mkdir(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_mkdir(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_mkdir(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_read_link(path: str) -> str fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_readlink(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_readlink(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_readlink(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_resolve(path: str) -> str fails { std.sys.IoError } {
+    let _ = wasi_fs_stat(path, true)?
+    wasi_p1_norm_mount(path)
+}
+
+priv fn wasi_fs_exists(path: str) -> bool fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_exists(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_exists(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_exists(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_make_dir_all(path: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_mkdir_all(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_mkdir_all(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_mkdir_all(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_remove_tree(path: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_remove_tree(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_remove_tree(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_remove_tree(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try {
+                std.os.from_raw(std.rt.wasi_p1_open(path, std.sys.open_flags(how))?)
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, path),
+    }
+}
+
+priv fn wasi_fs_read_some(fd: std.os.Fd, want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_read_into_bytes(fd.borrow().raw_fd(), want, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_fd_write_all(fd.borrow().raw_fd(), bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try {
+                match how {
+                    std.os.SyncMode.Ordered => std.rt.wasi_p1_fd_datasync(fd.borrow().raw_fd())?
+                    std.os.SyncMode.Stable => std.rt.wasi_p1_fd_sync(fd.borrow().raw_fd())?
+                }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+    wasi_fs_stat_fd(fd)?.len
+}
+
+priv fn wasi_fs_read_at(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_read_at_into(raw, at, len, mut into)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_fs_write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try {
+                let raw = fd.borrow().raw_fd()
+                let total: u64 = 0u64
+                while total < bytes.len() {
+                    let n = std.rt.wasi_p1_fd_pwrite(raw, bytes[total..bytes.len()], at + total)?
+                    if n == 0u64 { break }
+                    total += n
+                }
+                total
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_truncate(raw: i32, len: u64) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_fd_truncate(raw, len)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_copy_file(from: str, to: str) -> u64 fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try {
+                let src = std.rt.wasi_p1_open(from, std.os.O_RDONLY)?
+                defer { let _ = try std.rt.wasi_p1_fd_close(src) }
+                let dst_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+                let dst = std.rt.wasi_p1_open(to, dst_flags)?
+                defer { let _ = try std.rt.wasi_p1_fd_close(dst) }
+                let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+                let total: u64 = 0u64
+                loop {
+                    let n = std.rt.wasi_p1_fd_read(src, mut buf[..])?
+                    if n == 0u64 { break }
+                    std.rt.wasi_p1_fd_write_all(dst, buf[0..n])?
+                    total += n
+                }
+                total
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        .WasiP2 => {
+            try {
+                let data = std.bytes.Bytes.new()
+                std.rt.wasi_p2_read_file(from, mut data)?
+                let n = data.len()
+                std.rt.wasi_p2_write_file(to, data.view_of())?
+                n
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        .WasiP3 => {
+            try {
+                let data = std.bytes.Bytes.new()
+                std.rt.wasi_p3_read_file(from, mut data)?
+                let n = data.len()
+                std.rt.wasi_p3_write_file(to, data.view_of())?
+                n
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, from),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, from),
+    }
+}
+
+priv fn wasi_fs_close(move fd: std.os.Fd) fails { std.sys.IoError } {
+    let raw = std.os.into_raw(move fd)
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_fd_close(raw)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, ""),
+    }
+}
+
+priv fn wasi_fs_symlink(target: str, link: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_symlink(target, link)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, link),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_symlink(target, link)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, link),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_symlink(target, link)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, link),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, link),
+    }
+}
+
+priv fn wasi_fs_link(from: str, to: str) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            try { std.rt.wasi_p1_link(from, to)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, to),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, to),
+    }
+}
+
+priv fn wasi_fs_set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime, follow: bool) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_set_times(path, atime, mtime, follow)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_fs_set_times_fd(raw: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_fd_set_times(raw, atime, mtime)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_fs_open_os(path: std.path.OsPath, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+    wasi_fs_open(wasi_os_path_str(path)?, how)?
+}
+
+priv fn wasi_fs_read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+    wasi_fs_read_into(wasi_os_path_str(path)?, mut into)?
+}
+
+priv fn wasi_fs_write_os(path: std.path.OsPath, bytes: [u8]) fails { std.sys.IoError } {
+    wasi_fs_write(wasi_os_path_str(path)?, bytes)?
+}
+
+priv fn wasi_fs_stat_os(path: std.path.OsPath, follow: bool) -> std.sys.Stat fails { std.sys.IoError } {
+    wasi_fs_stat(wasi_os_path_str(path)?, follow)?
+}
+
+priv fn wasi_fs_exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+    wasi_fs_exists(wasi_os_path_str(path)?)?
+}
+
+priv fn wasi_fs_remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+    wasi_fs_remove(wasi_os_path_str(path)?)?
+}
+
+priv fn wasi_fs_rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+    wasi_fs_rename(wasi_os_path_str(from)?, wasi_os_path_str(to)?)?
+}
+
+priv fn wasi_fs_link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+    wasi_fs_link(wasi_os_path_str(from)?, wasi_os_path_str(to)?)?
+}
+
+priv fn wasi_fs_mkdir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+    wasi_fs_mkdir(wasi_os_path_str(path)?)?
+}
+
+priv fn wasi_fs_sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => ()
+        _ => fail std.sys.io_of(std.os.ENOSYS, dir.display_safe()),
+    }
+}

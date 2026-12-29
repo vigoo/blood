@@ -507,6 +507,9 @@ pub layer std.sys.SystemProcess: std.sys.Process {
     }
 
     fn self_path() -> str fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            fail std.sys.io_of(std.os.ENOSYS, "")
+        }
         try {
             provide { std.os.Libc } { std.os.self_path()? }
         } catch {

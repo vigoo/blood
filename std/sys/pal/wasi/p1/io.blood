@@ -1,0 +1,123 @@
+/// WASI Preview 1 descriptor I/O PAL (`fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`,
+/// `fd_close`, `fd_sync`, `fd_datasync`, `fd_filestat_set_size`, `fd_fdstat_get`).
+namespace std;
+
+priv fn wasi_u8_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Read once from WASI descriptor `fd` into `buf`. Returns bytes read (`0` at EOF).
+pub fn std.rt.wasi_p1_fd_read(fd: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if buf.len() == 0u64 { return 0u64 }
+    let cap: u32 = if buf.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { buf.len().to_u32() }
+    let ptr: u32 = wasi_u8_ptr(buf).to_u32()
+    let iovs: [WasiIovec; 1] = [WasiIovec { buf: ptr, buf_len: cap }]
+    let nread: u32 = 0u32
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_read(fd.to_u32(), iovs[..], mut nread) }
+    wasi_p1_check(err)?
+    nread.to_u64()
+}
+
+/// Write once to WASI descriptor `fd` from `buf`. Returns bytes written.
+pub fn std.rt.wasi_p1_fd_write(fd: i32, buf: [u8]) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if buf.len() == 0u64 { return 0u64 }
+    let cap: u32 = if buf.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { buf.len().to_u32() }
+    let ptr: u32 = wasi_u8_ptr(buf).to_u32()
+    let iovs: [WasiIovec; 1] = [WasiIovec { buf: ptr, buf_len: cap }]
+    let nwritten: u32 = 0u32
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_write(fd.to_u32(), iovs[..], mut nwritten) }
+    wasi_p1_check(err)?
+    nwritten.to_u64()
+}
+
+/// Write all of `buf` to WASI descriptor `fd`, looping over short writes.
+pub fn std.rt.wasi_p1_fd_write_all(fd: i32, buf: [u8]) fails { std.os.Errno } {
+    let off: u64 = 0u64
+    while off < buf.len() {
+        let n = std.rt.wasi_p1_fd_write(fd, buf[off..buf.len()])?
+        if n == 0u64 { fail std.os.Errno { code: std.os.EIO } }
+        off += n
+    }
+}
+
+/// Positional read from WASI descriptor `fd` at `offset` without changing the cursor.
+pub fn std.rt.wasi_p1_fd_pread(fd: i32, mut buf: [u8], offset: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if buf.len() == 0u64 { return 0u64 }
+    let cap: u32 = if buf.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { buf.len().to_u32() }
+    let ptr: u32 = wasi_u8_ptr(buf).to_u32()
+    let iovs: [WasiIovec; 1] = [WasiIovec { buf: ptr, buf_len: cap }]
+    let nread: u32 = 0u32
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_pread(fd.to_u32(), iovs[..], offset, mut nread) }
+    wasi_p1_check(err)?
+    nread.to_u64()
+}
+
+/// Positional write to WASI descriptor `fd` at `offset` without changing the cursor.
+pub fn std.rt.wasi_p1_fd_pwrite(fd: i32, buf: [u8], offset: u64) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if buf.len() == 0u64 { return 0u64 }
+    let cap: u32 = if buf.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { buf.len().to_u32() }
+    let ptr: u32 = wasi_u8_ptr(buf).to_u32()
+    let iovs: [WasiIovec; 1] = [WasiIovec { buf: ptr, buf_len: cap }]
+    let nwritten: u32 = 0u32
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_pwrite(fd.to_u32(), iovs[..], offset, mut nwritten) }
+    wasi_p1_check(err)?
+    nwritten.to_u64()
+}
+
+/// Seek WASI descriptor `fd` by `offset` relative to `whence` (`0`=SET, `1`=CUR, `2`=END).
+pub fn std.rt.wasi_p1_fd_seek(fd: i32, offset: i64, whence: u8) -> u64 fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let pos: u64 = 0u64
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_seek(fd.to_u32(), offset, whence, mut pos) }
+    wasi_p1_check(err)?
+    pos
+}
+
+/// Close WASI descriptor `fd`.
+pub fn std.rt.wasi_p1_fd_close(fd: i32) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_close(fd.to_u32()) }
+    wasi_p1_check(err)?
+}
+
+/// Flush data and metadata of WASI descriptor `fd` (`fd_sync`).
+pub fn std.rt.wasi_p1_fd_sync(fd: i32) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_sync(fd.to_u32()) }
+    wasi_p1_check(err)?
+}
+
+/// Flush data of WASI descriptor `fd` (`fd_datasync`).
+pub fn std.rt.wasi_p1_fd_datasync(fd: i32) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_datasync(fd.to_u32()) }
+    wasi_p1_check(err)?
+}
+
+/// Resize WASI descriptor `fd` (`fd_filestat_set_size`).
+pub fn std.rt.wasi_p1_fd_truncate(fd: i32, size: u64) fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP1) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_filestat_set_size(fd.to_u32(), size) }
+    wasi_p1_check(err)?
+}
+
+/// Whether WASI descriptor `fd` is a character device without seek/tell rights (standard WASI `isatty`).
+pub fn std.rt.wasi_p1_fd_is_tty(fd: i32) -> bool {
+    if !(std.os.wasm_env() is .WasiP1) || fd < 0i32 { return false }
+    let st = wasi_empty_fdstat()
+    let err = provide { WasiP1Sys } { WasiP1Sys.fd_fdstat_get(fd.to_u32(), mut st) }
+    if err != 0u32 { return false }
+    let seek_tell: u64 = (1u64 << 2) | (1u64 << 5)
+    st.filetype == WASI_FILETYPE_CHARACTER_DEVICE && (st.rights_base & seek_tell) == 0u64
+}

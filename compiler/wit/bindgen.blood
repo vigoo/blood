@@ -1,0 +1,725 @@
+/// Full Canonical ABI Blood binding generator from resolved WIT 0.2 / 0.3 (`WitResolve`).
+///
+/// Emits idiomatic, zero-`std.Unsafe` Blood bindings for both imports and exports:
+/// - `record` -> `pub struct`, `variant` -> `pub enum`, `enum` -> `@derive(std.Eq, Copy) pub enum`
+/// - `flags` -> `@derive(std.Eq, Copy) pub struct` with bit constants & bitwise helpers
+/// - `resource` -> `pub linear struct` with typed constructor/method/static/close methods
+/// - Imported interfaces -> private raw `@wasm_import` `extern service` + typed Blood `service`
+///   and `Live` layer (with automatic Canonical ABI lowering/lifting via `std.wasm.cabi`)
+/// - Exported interfaces / world functions -> `@wasm_export` + `cabi_post_*` adapters that lift
+///   arguments, call typed Blood functions, and lower results automatically.
+namespace blood.wit;
+
+/// Options controlling Blood WIT binding generation.
+pub struct BindgenOptions {
+    /// Blood namespace declared at the top of the generated file.
+    pub namespace_name: str = "wit_bindings",
+    /// Target OS attribute for `@target(os: ...)` (`"wasip2"` or `"wasip3"`).
+    pub target_os: str = "wasip2",
+    /// Emit `priv` visibility on generated raw services and helpers (used inside `std`).
+    pub priv_raw: bool = true,
+    /// Emit `@wasm_export` + `cabi_post_*` adapters for world exports.
+    pub emit_exports: bool = true,
+    /// When true, exported interfaces emit `@component_export("...") pub service <Name>` traits
+    /// for `@component_export layer` implementation instead of free-function adapters.
+    pub export_layer_services: bool = false,
+}
+
+/// How a WIT resource type lowers/lifts its u32 handle in Canonical ABI glue.
+@derive(std.Eq)
+priv enum ResBridgeMode {
+    /// Generated WIT-First `linear struct` with `.raw_handle` / `.into_raw_handle` / `.from_raw_handle`.
+    WitFirst,
+    /// Code-First imported `linear struct` with a direct u32 handle field (`handle_field`).
+    CodeFirstImport { handle_field: str, into_raw_fn: str },
+    /// Code-First / WIT-First guest-exported stateful `struct` backed by a `ResourceTable` + `[export]` canon builtins.
+    ExportedGuest { table_fn: str, raw_svc: str, res_ident: str, take_own_fn: str },
+}
+
+/// Internal generator state (name disambiguation & fresh temp counter).
+priv struct GenCtx {
+    pub res: WitResolve,
+    pub opts: BindgenOptions,
+    /// Maps `TypeId` -> rendered Blood type name (handles cross-interface collisions in a world).
+    pub type_names: Map<u32, str>,
+    /// Maps `InterfaceId` -> disambiguated PascalCase service name.
+    pub iface_svc_names: Map<u32, str>,
+    /// Maps `InterfaceId` -> disambiguated snake_case function prefix.
+    pub iface_fn_prefixes: Map<u32, str>,
+    /// Optional exact Blood field/variant names per `TypeId` (used for Code-First `@wit(name: ...)`).
+    pub member_names: Map<u32, Vec<str>> = Map.new(),
+    /// Optional exact Blood variant payload field name per `(TypeId, case_idx)` (`"0"` = tuple variant).
+    pub variant_fields: Map<u32, Vec<str>> = Map.new(),
+    /// Optional exact Blood field name for `@wit(flags)` structs (defaults to `"bits"`).
+    pub flags_fields: Map<u32, str> = Map.new(),
+    /// Optional resource handle lowering/lifting mode per resource `TypeId`.
+    pub res_modes: Map<u32, ResBridgeMode> = Map.new(),
+    /// Monotonic counter for fresh local variable names in generated Canonical ABI glue.
+    pub next_tmp: u32 = 0u32,
+    /// When true, named `Record`/`Variant` mem-load/store/free ops emit once-per-type `priv fn __cabi_*`
+    /// helpers instead of inlining recursively (prevents exponential blowup on large worlds like Golem).
+    pub use_type_helpers: bool = false,
+    pub helper_loaded: Set<u32> = Set.new(),
+    pub helper_stored_keep: Set<u32> = Set.new(),
+    pub helper_stored_tmp: Set<u32> = Set.new(),
+    pub helper_freed: Set<u32> = Set.new(),
+    pub helper_code: str = "",
+}
+
+priv fn gen_fresh(mut ctx: GenCtx, prefix: str) -> str {
+    let n = ctx.next_tmp
+    ctx.next_tmp = n + 1u32
+    "__${prefix}_${n}"
+}
+
+/// Convert kebab-case WIT identifier (`input-stream`) to snake_case Blood identifier (`input_stream`),
+/// escaping Blood keywords with `r#` when needed.
+priv fn wit_to_snake(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' { out.push("_") } else { out.push(name[i..(i + 1u64)]) }
+    }
+    if is_blood_kw(out) { "r#${out}" } else { out }
+}
+
+/// Same as [[wit_to_snake]] without `r#` prefix (for composing compound identifiers like `prefix_name`).
+priv fn wit_to_snake_raw(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' { out.push("_") } else { out.push(name[i..(i + 1u64)]) }
+    }
+    out
+}
+
+/// Convert kebab-case WIT identifier (`input-stream`) to PascalCase Blood type name (`InputStream`).
+priv fn wit_to_pascal(name: str) -> str {
+    let out: str = ""
+    let cap = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '_' || b == ':' || b == '/' || b == '.' || b == '@' {
+            cap = true
+        } else if cap && b >= 'a' && b <= 'z' {
+            let up = b - 32u8
+            let bs: [u8; 1] = [up]
+            out.push(std.text.from_utf8_lossy(bs[..]))
+            cap = false
+        } else {
+            out.push(name[i..(i + 1u64)])
+            cap = false
+        }
+    }
+    out
+}
+
+/// Convert kebab-case WIT flag name (`read-only`) to SCREAMING_SNAKE_CASE (`READ_ONLY`).
+priv fn wit_to_upper(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push("_")
+        } else if b >= 'a' && b <= 'z' {
+            let up = b - 32u8
+            let bs: [u8; 1] = [up]
+            out.push(std.text.from_utf8_lossy(bs[..]))
+        } else {
+            out.push(name[i..(i + 1u64)])
+        }
+    }
+    out
+}
+
+priv fn is_blood_kw(s: str) -> bool {
+    match s {
+        "fn" | "let" | "mut" | "move" | "pub" | "priv" | "struct" | "enum" | "trait" | "impl"
+        | "service" | "layer" | "provide" | "needs" | "fails" | "fail" | "try" | "catch" | "if"
+        | "else" | "match" | "for" | "while" | "loop" | "break" | "continue" | "return" | "in"
+        | "is" | "as" | "type" | "const" | "true" | "false" | "defer" | "linear" | "view"
+        | "extern" | "namespace" | "test" | "requires" | "ensures" | "from" | "self" | "Self"
+        | "where" | "use" | "shareable" => true
+        _ => false
+    }
+}
+
+priv fn wasm_val_blood_ty(wt: WasmValType) -> str {
+    match wt {
+        WasmValType.I32 => "i32"
+        WasmValType.I64 => "i64"
+        WasmValType.F32 => "f32"
+        WasmValType.F64 => "f64"
+    }
+}
+
+priv fn wasm_val_zero(wt: WasmValType) -> str {
+    match wt {
+        WasmValType.I32 => "0i32"
+        WasmValType.I64 => "0i64"
+        WasmValType.F32 => "0.0f32"
+        WasmValType.F64 => "0.0f64"
+    }
+}
+
+/// Returns `true` iff `ty` is an owned resource (`own<R>`) or transitively contains one,
+/// requiring `move` semantics in Blood.
+priv fn wit_is_linear(res: WitResolve, ty: ResolvedType) -> bool {
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.Resource
+                | ResolvedTypeDefKind.Own { .. }
+                | ResolvedTypeDefKind.Future { .. }
+                | ResolvedTypeDefKind.Stream { .. } => true
+                ResolvedTypeDefKind.Borrow { .. } => false
+                ResolvedTypeDefKind.Record { fields } => {
+                    for f in fields { if wit_is_linear(res, f.ty) { return true } }
+                    false
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    for e in elems { if wit_is_linear(res, e) { return true } }
+                    false
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    for c in cases {
+                        if c.ty is Option.Some(ct) && wit_is_linear(res, ct) { return true }
+                    }
+                    false
+                }
+                ResolvedTypeDefKind.Option { elem } => wit_is_linear(res, elem)
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    (ok is Option.Some(t) && wit_is_linear(res, t))
+                    || (err is Option.Some(t) && wit_is_linear(res, t))
+                }
+                ResolvedTypeDefKind.List { elem } | ResolvedTypeDefKind.FixedList { elem, .. } => {
+                    wit_is_linear(res, elem)
+                }
+                ResolvedTypeDefKind.Alias { target } => wit_is_linear(res, target)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Build the `TypeId -> BloodName` table for a set of interfaces, disambiguating collisions.
+priv fn build_type_name_map(res: WitResolve, iface_ids: [u32]) -> Map<u32, str> {
+    let counts: Map<str, u32> = Map.new()
+    let iface_set: Set<u32> = Set.new()
+    for iid in iface_ids { let _ = iface_set.insert(iid) }
+
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if td.iface is Option.Some(iid) && iface_set.contains(iid) {
+            if td.name is Option.Some(raw_name) && !(td.kind is ResolvedTypeDefKind.Alias { .. }) {
+                let p = wit_to_pascal(raw_name)
+                let cur = counts.get_cloned(p) ?? 0u32
+                counts.insert(p, cur + 1u32)
+            }
+        }
+    }
+
+    let names: Map<u32, str> = Map.new()
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if td.iface is Option.Some(iid) && iface_set.contains(iid) {
+            if td.name is Option.Some(raw_name) && !(td.kind is ResolvedTypeDefKind.Alias { .. }) {
+                let p = wit_to_pascal(raw_name)
+                let c = counts.get_cloned(p) ?? 0u32
+                if c > 1u32 {
+                    let iface = res.interfaces[iid.to_u64()]
+                    let prefix = match iface.pkg {
+                        Option.Some(pk) => "${wit_to_pascal(pk.name)}${wit_to_pascal(iface.name)}"
+                        Option.None => wit_to_pascal(iface.name)
+                    }
+                    names.insert(i.to_u32(), "${prefix}${p}")
+                } else {
+                    names.insert(i.to_u32(), p)
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Build disambiguated `(svc_names, fn_prefixes)` maps for `iface_ids`, avoiding collisions
+/// both between interfaces and with any type name in `type_names`.
+priv fn build_iface_name_maps(res: WitResolve, iface_ids: [u32], type_names: Map<u32, str>) -> (Map<u32, str>, Map<u32, str>) {
+    let taken_types = Set.new<str>()
+    for (_, tname) in type_names.entries() {
+        taken_types.insert(tname.clone())
+    }
+    let counts: Map<str, u32> = Map.new()
+    for iid in iface_ids {
+        let iface = res.interfaces[iid.to_u64()]
+        let p = wit_to_pascal(iface.name)
+        let cur = counts.get_cloned(p) ?? 0u32
+        counts.insert(p, cur + 1u32)
+    }
+    let svcs: Map<u32, str> = Map.new()
+    let pfxs: Map<u32, str> = Map.new()
+    let used_svcs = Set.new<str>()
+    for iid in iface_ids {
+        let iface = res.interfaces[iid.to_u64()]
+        let p = wit_to_pascal(iface.name)
+        let c = counts.get_cloned(p) ?? 0u32
+        let cand_svc: str = if c > 1u32 || taken_types.contains(p) {
+            let pkg_part = match iface.pkg {
+                Option.Some(pk) => "${wit_to_pascal(pk.name)}"
+                Option.None => ""
+            }
+            "${pkg_part}${p}"
+        } else {
+            p.clone()
+        }
+        if taken_types.contains(cand_svc) || used_svcs.contains(cand_svc) {
+            cand_svc = "${cand_svc}Service"
+        }
+        used_svcs.insert(cand_svc.clone())
+        svcs.insert(iid, cand_svc)
+        if c > 1u32 {
+            let pkg_snake = match iface.pkg {
+                Option.Some(pk) => "${wit_to_snake_raw(pk.name)}_"
+                Option.None => ""
+            }
+            pfxs.insert(iid, "${pkg_snake}${wit_to_snake_raw(iface.name)}")
+        } else {
+            pfxs.insert(iid, wit_to_snake_raw(iface.name))
+        }
+    }
+    (svcs, pfxs)
+}
+
+/// Render a resolved WIT type as a Blood type expression.
+priv fn ctx_blood_type(ctx: GenCtx, ty: ResolvedType) -> str {
+    let res = ctx.res
+    match ty {
+        ResolvedType.Bool => "bool"
+        ResolvedType.U8 => "u8"
+        ResolvedType.U16 => "u16"
+        ResolvedType.U32 => "u32"
+        ResolvedType.U64 => "u64"
+        ResolvedType.S8 => "i8"
+        ResolvedType.S16 => "i16"
+        ResolvedType.S32 => "i32"
+        ResolvedType.S64 => "i64"
+        ResolvedType.F32 => "f32"
+        ResolvedType.F64 => "f64"
+        ResolvedType.Char => "u32"
+        ResolvedType.String => "str"
+        ResolvedType.ErrorContext => "u32"
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            if td.kind is ResolvedTypeDefKind.Alias { target } {
+                return ctx_blood_type(ctx, target)
+            }
+            if ctx.type_names.get_cloned(id) is Option.Some(mapped) {
+                return mapped
+            }
+            if td.name is Option.Some(n) {
+                return wit_to_pascal(n)
+            }
+            match td.kind {
+                ResolvedTypeDefKind.List { elem } => "Vec<${ctx_blood_type(ctx, elem)}>"
+                ResolvedTypeDefKind.Option { elem } => "Option<${ctx_blood_type(ctx, elem)}>"
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ok_s = match ok { Option.Some(t) => ctx_blood_type(ctx, t), Option.None => "()" }
+                    let err_s = match err { Option.Some(t) => ctx_blood_type(ctx, t), Option.None => "()" }
+                    "Result<${ok_s}, ${err_s}>"
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let parts: Vec<str> = [ctx_blood_type(ctx, e) for e in elems]
+                    "(${std.text.join(parts, ", ")})"
+                }
+                ResolvedTypeDefKind.Own { resource } | ResolvedTypeDefKind.Borrow { resource } => {
+                    if ctx.type_names.get_cloned(resource) is Option.Some(mapped) {
+                        mapped
+                    } else {
+                        match res.types[resource.to_u64()].name {
+                            Option.Some(rn) => wit_to_pascal(rn)
+                            Option.None => "u32"
+                        }
+                    }
+                }
+                ResolvedTypeDefKind.Stream { elem } => match elem {
+                    Option.Some(et) => if res.dealias(et) is ResolvedType.U8 {
+                        "std.wasm.p3.ByteStreamReader"
+                    } else {
+                        "std.wasm.p3.StreamReader<${ctx_blood_type(ctx, et)}>"
+                    }
+                    Option.None => "std.wasm.p3.StreamReader<()>"
+                }
+                ResolvedTypeDefKind.Future { elem } => match elem {
+                    Option.Some(et) => "std.wasm.p3.FutureReader<${ctx_blood_type(ctx, et)}>"
+                    Option.None => "std.wasm.p3.FutureReader<()>"
+                }
+                ResolvedTypeDefKind.Alias { target } => ctx_blood_type(ctx, target)
+                _ => "u32"
+            }
+        }
+    }
+}
+
+priv fn flags_bits_type(n: u64) -> str {
+    if n <= 8u64 { "u8" }
+    else if n <= 16u64 { "u16" }
+    else if n <= 32u64 { "u32" }
+    else { "u64" }
+}
+
+priv fn resource_blood_name(ctx: GenCtx, rid: Option<u32>) -> str {
+    match rid {
+        Option.Some(id) => {
+            if ctx.type_names.get_cloned(id) is Option.Some(mapped) {
+                mapped
+            } else {
+                match ctx.res.types[id.to_u64()].name {
+                    Option.Some(n) => wit_to_pascal(n)
+                    Option.None => "Resource"
+                }
+            }
+        }
+        Option.None => "Resource"
+    }
+}
+
+priv fn resource_name_of_id(res: WitResolve, rid: Option<u32>) -> str {
+    match rid {
+        Option.Some(id) => match res.types[id.to_u64()].name {
+            Option.Some(n) => n.clone()
+            Option.None => "res"
+        }
+        Option.None => "res"
+    }
+}
+
+/// Emit all named type definitions (`record`, `variant`, `enum`, `flags`, `resource`) for `iface_id`.
+priv fn emit_interface_types(ctx: GenCtx, iface_id: u32, is_import: bool, raw_svc: str, mut out: str) {
+    let res = ctx.res
+    let env_variant = if ctx.opts.target_os == "wasip3" { ".WasiP3" } else { ".WasiP2" }
+    for i in 0..res.types.len() {
+        let td = res.types[i]
+        if !(td.iface == Option.Some(iface_id)) { continue }
+        let Option.Some(raw_name) = td.name else { continue }
+        let bname = ctx.type_names.get_cloned(i.to_u32()) ?? wit_to_pascal(raw_name)
+        match td.kind {
+            ResolvedTypeDefKind.Record { fields } => {
+                let lin = wit_is_linear(res, ResolvedType.Id { id: i.to_u32() })
+                let kw = if lin { "pub linear struct" } else { "pub struct" }
+                out.push("${kw} ${bname} {\n")
+                for f in fields {
+                    out.push("    pub ${wit_to_snake(f.name)}: ${ctx_blood_type(ctx, f.ty)},\n")
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Variant { cases } => {
+                out.push("pub enum ${bname} {\n")
+                for c in cases {
+                    let cname = wit_to_pascal(c.name)
+                    match c.ty {
+                        Option.Some(ct) => out.push("    ${cname} { value: ${ctx_blood_type(ctx, ct)} },\n")
+                        Option.None => out.push("    ${cname},\n")
+                    }
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Enum { cases } => {
+                out.push("@derive(std.Eq, Copy)\npub enum ${bname} {\n")
+                for c in cases {
+                    out.push("    ${wit_to_pascal(c)},\n")
+                }
+                out.push("}\n\n")
+            }
+            ResolvedTypeDefKind.Flags { flags } => {
+                let bits_ty = flags_bits_type(flags.len())
+                out.push("@derive(std.Eq, Copy)\npub struct ${bname} {\n    pub bits: ${bits_ty},\n}\n")
+                for fi in 0..flags.len() {
+                    if fi < 64u64 {
+                        let mask = 1u64 << fi
+                        out.push("pub const ${bname}.${wit_to_upper(flags[fi])}: ${bits_ty} = ${mask}${bits_ty}\n")
+                    }
+                }
+                out.push("\n")
+            }
+            ResolvedTypeDefKind.Resource => {
+                out.push("pub linear struct ${bname} {\n    priv handle: u32,\n}\n\n")
+                out.push("pub fn ${bname}.raw_handle(r: ${bname}) -> u32 { r.handle }\n")
+                out.push("pub fn ${bname}.from_raw_handle(handle: u32) -> ${bname} { ${bname} { handle } }\n")
+                out.push("pub fn ${bname}.into_raw_handle(move r: ${bname}) -> u32 {\n")
+                out.push("    let ${bname} { handle } = move r\n")
+                out.push("    handle\n")
+                out.push("}\n")
+                if is_import {
+                    let has_close_method = for f in res.interfaces[iface_id.to_u64()].funcs {
+                        if f.resource == Option.Some(i.to_u32()) && wit_to_snake(f.name) == "close" {
+                            break true
+                        }
+                    } else { false }
+                    let close_name = if has_close_method { "close_handle" } else { "close" }
+                    let drop_fn = "drop_${wit_to_snake_raw(raw_name)}"
+                    out.push("pub fn ${bname}.${close_name}(move r: ${bname}) {\n")
+                    out.push("    let ${bname} { handle } = move r\n")
+                    out.push("    if std.os.wasm_env() is ${env_variant} {\n")
+                    out.push("        provide { ${raw_svc} } { ${raw_svc}.${drop_fn}(handle) }\n")
+                    out.push("    }\n")
+                    out.push("}\n\n")
+                } else {
+                    out.push("\n")
+                }
+            }
+            ResolvedTypeDefKind.Alias { .. } => ()
+            _ => ()
+        }
+    }
+}
+
+/// Generate complete Blood bindings (types, raw `@wasm_import` service, and high-level typed
+/// wrappers + `service`/`Live` layer) for one resolved WIT interface.
+priv fn generate_interface_bindings(res: WitResolve, iface_id: u32, blood_ns: str) -> str {
+    let opts = BindgenOptions { namespace_name: blood_ns.clone(), target_os: "wasip2", priv_raw: true, emit_exports: false }
+    generate_interface_bindings_with(res, iface_id, opts)
+}
+
+/// Generate complete Blood bindings for one resolved WIT interface with custom [[BindgenOptions]].
+pub fn generate_interface_bindings_with(res: WitResolve, iface_id: u32, opts: BindgenOptions) -> str {
+    let all_ifaces: Vec<u32> = []
+    let seen_ifaces: Set<u32> = Set.new()
+    let seen_types: Set<u32> = Set.new()
+    collect_iface_deps_ordered(res, iface_id, mut seen_ifaces, mut seen_types, mut all_ifaces)
+    let type_names = build_type_name_map(res, all_ifaces[..])
+    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..], type_names)
+    let ctx = GenCtx {
+        res: res.clone(),
+        opts: opts.clone(),
+        type_names,
+        iface_svc_names: svc_names,
+        iface_fn_prefixes: fn_prefixes,
+        use_type_helpers: true,
+    }
+    let iface = res.interfaces[iface_id.to_u64()]
+    let full = iface.full_name()
+    let raw_svc = "Raw${wit_to_pascal(iface.name)}"
+    let out: str = "/// Generated WIT bindings for `${full}`.\nnamespace ${opts.namespace_name};\n\n"
+    for dep_iid in all_ifaces {
+        if dep_iid == iface_id {
+            emit_interface_types(ctx, dep_iid, true, raw_svc, mut out)
+        } else {
+            let dep_raw = "Raw${wit_to_pascal(res.interfaces[dep_iid.to_u64()].full_name())}"
+            emit_interface_types(ctx, dep_iid, false, dep_raw, mut out)
+        }
+    }
+    emit_imported_interface(mut ctx, iface_id, full, raw_svc, mut out)
+    if ctx.helper_code != "" {
+        out.push(ctx.helper_code)
+    }
+
+    out
+}
+
+priv fn collect_type_iface_deps(
+    res: WitResolve,
+    ty: ResolvedType,
+    mut seen_ifaces: Set<u32>,
+    mut seen_types: Set<u32>,
+    mut ordered: Vec<u32>,
+) {
+    let ResolvedType.Id { id } = ty else { return }
+    if seen_types.contains(id) { return }
+    let _ = seen_types.insert(id)
+    let td = res.types[id.to_u64()]
+    if td.iface is Option.Some(iid) {
+        collect_iface_deps_ordered(res, iid, mut seen_ifaces, mut seen_types, mut ordered)
+    }
+    match td.kind {
+        ResolvedTypeDefKind.Record { fields } => {
+            for f in fields { collect_type_iface_deps(res, f.ty, mut seen_ifaces, mut seen_types, mut ordered) }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_type_iface_deps(res, e, mut seen_ifaces, mut seen_types, mut ordered) }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_type_iface_deps(res, ct, mut seen_ifaces, mut seen_types, mut ordered) }
+            }
+        }
+        ResolvedTypeDefKind.List { elem }
+        | ResolvedTypeDefKind.FixedList { elem, .. }
+        | ResolvedTypeDefKind.Option { elem } => {
+            collect_type_iface_deps(res, elem, mut seen_ifaces, mut seen_types, mut ordered)
+        }
+        ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(ot) { collect_type_iface_deps(res, ot, mut seen_ifaces, mut seen_types, mut ordered) }
+            if err is Option.Some(et) { collect_type_iface_deps(res, et, mut seen_ifaces, mut seen_types, mut ordered) }
+        }
+        ResolvedTypeDefKind.Future { elem } | ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(et) { collect_type_iface_deps(res, et, mut seen_ifaces, mut seen_types, mut ordered) }
+        }
+        ResolvedTypeDefKind.Map { key, value } => {
+            collect_type_iface_deps(res, key, mut seen_ifaces, mut seen_types, mut ordered)
+            collect_type_iface_deps(res, value, mut seen_ifaces, mut seen_types, mut ordered)
+        }
+        ResolvedTypeDefKind.Own { resource } | ResolvedTypeDefKind.Borrow { resource } => {
+            collect_type_iface_deps(res, ResolvedType.Id { id: resource }, mut seen_ifaces, mut seen_types, mut ordered)
+        }
+        ResolvedTypeDefKind.Alias { target } => {
+            collect_type_iface_deps(res, target, mut seen_ifaces, mut seen_types, mut ordered)
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_iface_deps_ordered(
+    res: WitResolve,
+    iid: u32,
+    mut seen_ifaces: Set<u32>,
+    mut seen_types: Set<u32>,
+    mut ordered: Vec<u32>,
+) {
+    if seen_ifaces.contains(iid) { return }
+    let _ = seen_ifaces.insert(iid)
+    let iface = res.interfaces[iid.to_u64()]
+    for (_, tid) in iface.types.entries() {
+        collect_type_iface_deps(res, ResolvedType.Id { id: tid }, mut seen_ifaces, mut seen_types, mut ordered)
+    }
+    for f in iface.funcs {
+        for p in f.params { collect_type_iface_deps(res, p.ty, mut seen_ifaces, mut seen_types, mut ordered) }
+        if f.result is Option.Some(rt) { collect_type_iface_deps(res, rt, mut seen_ifaces, mut seen_types, mut ordered) }
+    }
+    ordered.push(iid)
+}
+
+/// Collect all interface IDs transitively referenced by `world` (imports + exports + `use` type deps)
+/// in dependency-first order.
+priv fn collect_world_interfaces(res: WitResolve, world: ResolvedWorld) -> Vec<u32> {
+    let seen_ifaces: Set<u32> = Set.new()
+    let seen_types: Set<u32> = Set.new()
+    let ordered: Vec<u32> = []
+    for (_, entry) in world.imports {
+        match entry {
+            ResolvedWorldEntry.Interface { id } => {
+                collect_iface_deps_ordered(res, id, mut seen_ifaces, mut seen_types, mut ordered)
+            }
+            ResolvedWorldEntry.Func { func } => {
+                for p in func.params { collect_type_iface_deps(res, p.ty, mut seen_ifaces, mut seen_types, mut ordered) }
+                if func.result is Option.Some(rt) { collect_type_iface_deps(res, rt, mut seen_ifaces, mut seen_types, mut ordered) }
+            }
+            ResolvedWorldEntry.Type { id } => {
+                collect_type_iface_deps(res, ResolvedType.Id { id }, mut seen_ifaces, mut seen_types, mut ordered)
+            }
+        }
+    }
+    for (_, entry) in world.exports {
+        match entry {
+            ResolvedWorldEntry.Interface { id } => {
+                collect_iface_deps_ordered(res, id, mut seen_ifaces, mut seen_types, mut ordered)
+            }
+            ResolvedWorldEntry.Func { func } => {
+                for p in func.params { collect_type_iface_deps(res, p.ty, mut seen_ifaces, mut seen_types, mut ordered) }
+                if func.result is Option.Some(rt) { collect_type_iface_deps(res, rt, mut seen_ifaces, mut seen_types, mut ordered) }
+            }
+            ResolvedWorldEntry.Type { id } => {
+                collect_type_iface_deps(res, ResolvedType.Id { id }, mut seen_ifaces, mut seen_types, mut ordered)
+            }
+        }
+    }
+    ordered
+}
+
+/// Generate complete Blood bindings for an entire resolved WIT world (`world_id`):
+/// - All imported interfaces (types, `linear struct` resources with `.close()`, high-level
+///   `service` + `Live` layer, and typed wrapper functions hiding raw `@wasm_import`s).
+/// - All world-level imported functions (`"$root"`).
+/// - All exported interfaces & world-level exported functions (`@wasm_export` + `cabi_post_*`
+///   adapters calling typed Blood implementation functions).
+priv fn generate_world_bindings(res: WitResolve, world_id: u32, blood_ns: str) -> str {
+    let opts = BindgenOptions { namespace_name: blood_ns.clone(), target_os: "wasip2", priv_raw: true, emit_exports: true }
+    generate_world_bindings_with(res, world_id, opts)
+}
+
+/// Generate complete Blood bindings for a resolved WIT world with custom [[BindgenOptions]].
+pub fn generate_world_bindings_with(res: WitResolve, world_id: u32, opts: BindgenOptions) -> str {
+    let world = res.worlds[world_id.to_u64()]
+    let all_ifaces = collect_world_interfaces(res, world)
+    let type_names = build_type_name_map(res, all_ifaces[..])
+    let (svc_names, fn_prefixes) = build_iface_name_maps(res, all_ifaces[..], type_names)
+    let ctx = GenCtx {
+        res: res.clone(),
+        opts: opts.clone(),
+        type_names,
+        iface_svc_names: svc_names,
+        iface_fn_prefixes: fn_prefixes,
+        use_type_helpers: true,
+    }
+    let wname = world.full_name()
+    let out: str = "/// Generated WIT world bindings for `${wname}`.\nnamespace ${opts.namespace_name};\n\n"
+
+    let imported_set: Set<u32> = Set.new()
+    let import_keys: Map<u32, str> = Map.new()
+    for (ikey, entry) in world.imports {
+        if entry is ResolvedWorldEntry.Interface { id: iid } {
+            let _ = imported_set.insert(iid)
+            import_keys.insert(iid, ikey.clone())
+        }
+    }
+
+    // 0. Emit types for all transitively-referenced interfaces in dependency-first order.
+    let emitted_types: Set<u32> = Set.new()
+    for iid in all_ifaces {
+        if !emitted_types.contains(iid) {
+            let _ = emitted_types.insert(iid)
+            let is_imp = imported_set.contains(iid)
+            let raw_svc = match import_keys.get_view(iid) {
+                Option.Some(k) => "Raw${wit_to_pascal(k)}"
+                Option.None => "Raw${wit_to_pascal(res.interfaces[iid.to_u64()].full_name())}"
+            }
+            emit_interface_types(ctx, iid, is_imp, raw_svc, mut out)
+        }
+    }
+
+    // 1. Imported interfaces.
+    for (ikey, entry) in world.imports {
+        if entry is ResolvedWorldEntry.Interface { id: iid } {
+            let raw_svc = "Raw${wit_to_pascal(ikey)}"
+            emit_imported_interface(mut ctx, iid, ikey, raw_svc, mut out)
+        }
+    }
+
+    // 2. World-level imported functions (`$root`).
+    let root_imp_funcs: Vec<ResolvedFunc> = []
+    for (_, entry) in world.imports {
+        if entry is ResolvedWorldEntry.Func { func } {
+            root_imp_funcs.push(func.clone())
+        }
+    }
+    if root_imp_funcs.len() > 0u64 {
+        emit_imported_root_funcs(mut ctx, root_imp_funcs[..], mut out)
+    }
+
+    // 3. Exported interfaces & world-level exported functions.
+    if opts.emit_exports {
+        for (ekey, entry) in world.exports {
+            match entry {
+                ResolvedWorldEntry.Interface { id: iid } => {
+                    if opts.export_layer_services {
+                        emit_exported_service_trait(ctx, iid, ekey, mut out)
+                    } else {
+                        emit_exported_interface(mut ctx, iid, ekey, mut out)
+                    }
+                }
+                ResolvedWorldEntry.Func { func } => {
+                    emit_exported_func(mut ctx, func, "", "", mut out)
+                }
+                ResolvedWorldEntry.Type { .. } => ()
+            }
+        }
+    }
+
+    if ctx.helper_code != "" {
+        out.push(ctx.helper_code)
+    }
+
+    out
+}

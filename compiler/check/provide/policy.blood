@@ -46,18 +46,25 @@ priv fn provide_export_allowed(env: Env) -> bool {
     env.pkg is Option.Some(pkg) && pkg.allow_ffi
 }
 
-/// Law S1 for `--cdylib`: an `@export("...")` function in a non-external workspace package with
-/// FFI authority (`pkg.allow_ffi`) is a native FFI root (there is no `main()` in a cdylib), so
-/// it may wire capabilities declared in its package's `caps` (never `test_caps`, never
-/// `Cap.Unsafe`, never external `.blood/pkgs/*` deps, never packages without `ffi`). An
-/// approved external callback is no such root: it holds only the `needs` it declares.
+/// Whether `env` is a top-level `@wasm_export` WebAssembly Component Model entry point.
+priv fn provide_is_wasm_export(env: Env) -> bool {
+    env.subject_kind is SubjectKind.TopFn
+        && env.own.node is blood.SigNode.Fn { export_name: Option.Some { value: cname }, .. }
+        && blood.wasm_export_strip(cname) is Option.Some
+}
+
+/// Law S1 for `--cdylib` and WebAssembly Components: a needs-free `@export("...")` function in a
+/// non-external workspace package with FFI authority (`pkg.allow_ffi`) — or a needs-free
+/// `@wasm_export("...")` component entry point — is a package root (there is no `main()` in a
+/// cdylib or component), so it may wire capabilities declared in its package's `caps` (never
+/// `test_caps`, never `Cap.Unsafe`, never external `.blood/pkgs/*` deps).
 /// Paired with `main_callee_guard`, which blocks non-root and cross-package Blood calls to `@export`.
 priv fn provide_is_cdylib_root(env: Env) -> bool {
     if !(env.subject_kind is SubjectKind.TopFn) { return false }
     if env.pkg is Option.Some(pkg) && pkg.is_external { return false }
     match env.own.node {
         blood.SigNode.Fn { needs, export_name: Option.Some { .. }, .. } =>
-            needs.len() == 0 && provide_export_allowed(env)
+            needs.len() == 0 && (provide_export_allowed(env) || provide_is_wasm_export(env))
         _ => false
     }
 }
@@ -271,6 +278,7 @@ pub fn provide_root_service_cost(origin: blood.NominalOrigin, cost: ServiceCost)
 priv fn provide_cost_sig(env: Env, sig: blood.Sig, path: blood.SlotPath, at: blood.Site) -> u32 fails { blood.Unsupported } {
     match sig.node {
         blood.SigNode.Service { origin, foreign, .. } => {
+            if foreign && provide_wasm_import_only_sig(sig) { return 0u32 }
             let indirect = provide_indirect(env, path, at)?
             let cost = if indirect { ServiceCost.Indirect } else if foreign { ServiceCost.Extern } else { ServiceCost.Blood }
             let root = provide_root_service_cost(origin, cost)
@@ -761,6 +769,18 @@ pub fn provide_indirect_sig(sig: blood.Sig) -> bool {
         blood.SigNode.Service { ops, foreign, .. } => foreign && for op in ops {
             if op.symbol is Option.Some(value) && blood.ffi_binding(value) is blood.FfiBinding.Indirect { break true }
         } else { false }
+        _ => false
+    }
+}
+
+/// Whether every op of a `foreign` service is a sandboxed `@wasm_import` (never native C FFI).
+pub fn provide_wasm_import_only_sig(sig: blood.Sig) -> bool {
+    match sig.node {
+        blood.SigNode.Service { ops, foreign, .. } => foreign && ops.len() > 0u64 && for op in ops {
+            if !(op.symbol is Option.Some(value) && blood.ffi_binding(value) is blood.FfiBinding.WasmImport) {
+                break false
+            }
+        } else { true }
         _ => false
     }
 }

@@ -1,0 +1,424 @@
+/// Canonical ABI v2 layout and flat core-Wasm signature calculator for `wasm32`.
+///
+/// Implements the WebAssembly Component Model Canonical ABI specification and matches
+/// Bytecode Alliance's `wit-parser` (`sizealign.rs` + `abi.rs`):
+/// - `MAX_FLAT_PARAMS = 16`, `MAX_FLAT_RESULTS = 1`
+/// - Exact wasm32 `(size, align)`, record field offsets, variant discriminant & payload offsets
+/// - Variant flat-slot join rules (`join(I32, F32) = I32`, `join(*, I64 | F64) = I64`)
+/// - Canonical core function names (`[constructor]`, `[method]`, `[static]`, `[resource-drop]`, `cabi_post_*`).
+namespace blood.wit;
+
+pub const MAX_FLAT_PARAMS: u64 = 16u64
+pub const MAX_FLAT_ASYNC_PARAMS: u64 = 4u64
+pub const MAX_FLAT_RESULTS: u64 = 1u64
+
+/// Core WebAssembly value type produced by Canonical ABI flattening.
+@derive(std.Eq, std.Show, Copy)
+pub enum WasmValType {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+/// Direction of a Canonical ABI call (`GuestImport` = calling host; `GuestExport` = called by host).
+@derive(std.Eq, Copy)
+pub enum AbiDirection {
+    GuestImport,
+    GuestExport,
+}
+
+/// Byte size and alignment on `wasm32` linear memory.
+@derive(std.Eq, std.Show, Copy)
+pub struct CabiLayout {
+    pub size: u32,
+    pub align: u32,
+}
+
+/// Core-Wasm flat signature of a WIT function under Canonical ABI v2.
+@derive(std.Eq)
+pub struct CabiSig {
+    pub params: Vec<WasmValType>,
+    pub results: Vec<WasmValType>,
+    pub indirect_params: bool,
+    pub retptr: bool,
+    pub params_area: CabiLayout,
+    pub result_area: CabiLayout,
+}
+
+/// Round `val` up to the next multiple of `align` (power of two, `>= 1`).
+pub fn align_to(val: u32, align: u32) -> u32 {
+    if align <= 1u32 { return val }
+    (val + align - 1u32) & ((align - 1u32) ^ 0xFFFFFFFFu32)
+}
+
+/// Discriminant byte width for `cases` variant/enum cases (`1` for <=256, `2` for <=65536, else `4`).
+pub fn discriminant_size(cases: u64) -> u32 {
+    if cases <= 256u64 { 1u32 }
+    else if cases <= 65536u64 { 2u32 }
+    else { 4u32 }
+}
+
+/// Byte layout of a `flags` type with `n` flags (`0` -> 0/1, `1..=8` -> 1/1, `9..=16` -> 2/2, `>16` -> 4*ceil(n/32)/4).
+pub fn flags_layout(n: u64) -> CabiLayout {
+    if n == 0u64 { CabiLayout { size: 0u32, align: 1u32 } }
+    else if n <= 8u64 { CabiLayout { size: 1u32, align: 1u32 } }
+    else if n <= 16u64 { CabiLayout { size: 2u32, align: 2u32 } }
+    else {
+        let words = ((n + 31u64) / 32u64).to_u32()
+        CabiLayout { size: words * 4u32, align: 4u32 }
+    }
+}
+
+/// Number of `i32` flat slots for a `flags` type with `n` flags.
+pub fn flags_flat_count(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n + 31u64) / 32u64 }
+}
+
+/// Canonical ABI `join(a, b)` for unifying variant case flat slots.
+pub fn join_wasm_type(a: WasmValType, b: WasmValType) -> WasmValType {
+    if a == b { return a }
+    match (a, b) {
+        (WasmValType.I32, WasmValType.F32) | (WasmValType.F32, WasmValType.I32) => WasmValType.I32
+        _ => WasmValType.I64
+    }
+}
+
+/// Compute sequential aligned field offsets and total `(size, align)` for a list of field types.
+pub fn cabi_record_layout(res: WitResolve, fields: [ResolvedType]) -> (CabiLayout, Vec<u32>) {
+    let offset: u32 = 0u32
+    let max_align: u32 = 1u32
+    let offsets: Vec<u32> = []
+    for f in fields {
+        let fl = cabi_layout(res, f)
+        if fl.align > max_align { max_align = fl.align }
+        offset = align_to(offset, fl.align)
+        offsets.push(offset)
+        offset += fl.size
+    }
+    let total = align_to(offset, max_align)
+    (CabiLayout { size: total, align: max_align }, offsets)
+}
+
+/// Compute `(total_layout, payload_offset)` for a variant/option/result with `cases` optional payloads.
+pub fn cabi_variant_layout(res: WitResolve, cases: [Option<ResolvedType>]) -> (CabiLayout, u32) {
+    let disc = discriminant_size(cases.len())
+    let max_payload_align: u32 = 1u32
+    let max_payload_size: u32 = 0u32
+    for c in cases {
+        if c is Option.Some(ty) {
+            let l = cabi_layout(res, ty)
+            if l.align > max_payload_align { max_payload_align = l.align }
+            if l.size > max_payload_size { max_payload_size = l.size }
+        }
+    }
+    let total_align = if disc > max_payload_align { disc } else { max_payload_align }
+    let payload_offset = align_to(disc, max_payload_align)
+    let total_size = align_to(payload_offset + max_payload_size, total_align)
+    (CabiLayout { size: total_size, align: total_align }, payload_offset)
+}
+
+/// Compute the wasm32 Canonical ABI v2 `(size, align)` of `ty`.
+pub fn cabi_layout(res: WitResolve, ty: ResolvedType) -> CabiLayout {
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.Bool | ResolvedType.U8 | ResolvedType.S8 => CabiLayout { size: 1u32, align: 1u32 }
+        ResolvedType.U16 | ResolvedType.S16 => CabiLayout { size: 2u32, align: 2u32 }
+        ResolvedType.U32 | ResolvedType.S32 | ResolvedType.F32 | ResolvedType.Char | ResolvedType.ErrorContext => CabiLayout { size: 4u32, align: 4u32 }
+        ResolvedType.U64 | ResolvedType.S64 | ResolvedType.F64 => CabiLayout { size: 8u32, align: 8u32 }
+        ResolvedType.String => CabiLayout { size: 8u32, align: 4u32 }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.Record { fields } => {
+                    let ftys: Vec<ResolvedType> = [f.ty for f in fields]
+                    let (lay, _) = cabi_record_layout(res, ftys[..])
+                    lay
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    let (lay, _) = cabi_record_layout(res, elems[..])
+                    lay
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let ctys: Vec<Option<ResolvedType>> = [c.ty for c in cases]
+                    let (lay, _) = cabi_variant_layout(res, ctys[..])
+                    lay
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let ctys: Vec<Option<ResolvedType>> = [Option.None, Option.Some(elem)]
+                    let (lay, _) = cabi_variant_layout(res, ctys[..])
+                    lay
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ctys: Vec<Option<ResolvedType>> = [ok, err]
+                    let (lay, _) = cabi_variant_layout(res, ctys[..])
+                    lay
+                }
+                ResolvedTypeDefKind.Enum { cases } => {
+                    let dsz = discriminant_size(cases.len())
+                    CabiLayout { size: dsz, align: dsz }
+                }
+                ResolvedTypeDefKind.Flags { flags } => flags_layout(flags.len())
+                ResolvedTypeDefKind.List { .. } | ResolvedTypeDefKind.Map { .. } => CabiLayout { size: 8u32, align: 4u32 }
+                ResolvedTypeDefKind.FixedList { elem, len } => {
+                    let el = cabi_layout(res, elem)
+                    CabiLayout { size: el.size * len, align: el.align }
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => CabiLayout { size: 4u32, align: 4u32 }
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } | ResolvedTypeDefKind.Borrow { .. } => {
+                    CabiLayout { size: 4u32, align: 4u32 }
+                }
+                ResolvedTypeDefKind.Alias { target } => cabi_layout(res, target)
+            }
+        }
+    }
+}
+
+/// Flatten `ty` into its core-Wasm scalar slots, appending to `out`.
+pub fn cabi_flatten_type(res: WitResolve, ty: ResolvedType, mut out: Vec<WasmValType>) {
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.Bool | ResolvedType.U8 | ResolvedType.S8
+        | ResolvedType.U16 | ResolvedType.S16
+        | ResolvedType.U32 | ResolvedType.S32 | ResolvedType.Char | ResolvedType.ErrorContext => out.push(WasmValType.I32)
+        ResolvedType.U64 | ResolvedType.S64 => out.push(WasmValType.I64)
+        ResolvedType.F32 => out.push(WasmValType.F32)
+        ResolvedType.F64 => out.push(WasmValType.F64)
+        ResolvedType.String => {
+            out.push(WasmValType.I32)
+            out.push(WasmValType.I32)
+        }
+        ResolvedType.Id { id } => {
+            let td = res.types[id.to_u64()]
+            match td.kind {
+                ResolvedTypeDefKind.Record { fields } => {
+                    for f in fields { cabi_flatten_type(res, f.ty, mut out) }
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    for e in elems { cabi_flatten_type(res, e, mut out) }
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    let ctys: Vec<Option<ResolvedType>> = [c.ty for c in cases]
+                    cabi_flatten_variant(res, ctys[..], mut out)
+                }
+                ResolvedTypeDefKind.Option { elem } => {
+                    let ctys: Vec<Option<ResolvedType>> = [Option.None, Option.Some(elem)]
+                    cabi_flatten_variant(res, ctys[..], mut out)
+                }
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    let ctys: Vec<Option<ResolvedType>> = [ok, err]
+                    cabi_flatten_variant(res, ctys[..], mut out)
+                }
+                ResolvedTypeDefKind.Enum { .. } => out.push(WasmValType.I32)
+                ResolvedTypeDefKind.Flags { flags } => {
+                    let n = flags_flat_count(flags.len())
+                    for _ in 0..n { out.push(WasmValType.I32) }
+                }
+                ResolvedTypeDefKind.List { .. } | ResolvedTypeDefKind.Map { .. } => {
+                    out.push(WasmValType.I32)
+                    out.push(WasmValType.I32)
+                }
+                ResolvedTypeDefKind.FixedList { elem, len } => {
+                    for _ in 0..len.to_u64() { cabi_flatten_type(res, elem, mut out) }
+                }
+                ResolvedTypeDefKind.Future { .. } | ResolvedTypeDefKind.Stream { .. } => out.push(WasmValType.I32)
+                ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } | ResolvedTypeDefKind.Borrow { .. } => {
+                    out.push(WasmValType.I32)
+                }
+                ResolvedTypeDefKind.Alias { target } => cabi_flatten_type(res, target, mut out)
+            }
+        }
+    }
+}
+
+priv fn cabi_flatten_variant(res: WitResolve, cases: [Option<ResolvedType>], mut out: Vec<WasmValType>) {
+    out.push(WasmValType.I32)
+    let joined: Vec<WasmValType> = []
+    for c in cases {
+        if c is Option.Some(ty) {
+            let flat: Vec<WasmValType> = []
+            cabi_flatten_type(res, ty, mut flat)
+            for i in 0..flat.len() {
+                if i < joined.len() {
+                    joined[i] = join_wasm_type(joined[i], flat[i])
+                } else {
+                    joined.push(flat[i])
+                }
+            }
+        }
+    }
+    for wt in joined { out.push(wt) }
+}
+
+/// Compute the core-Wasm flat signature of `func` for `dir` (`GuestImport` or `GuestExport`).
+pub fn cabi_wasm_sig(res: WitResolve, func: ResolvedFunc, dir: AbiDirection) -> CabiSig {
+    let flat_params: Vec<WasmValType> = []
+    for p in func.params {
+        cabi_flatten_type(res, p.ty, mut flat_params)
+    }
+    let param_tys: Vec<ResolvedType> = [p.ty for p in func.params]
+    let (params_area, _) = cabi_record_layout(res, param_tys[..])
+
+    let indirect_params = flat_params.len() > MAX_FLAT_PARAMS
+    let params: Vec<WasmValType> = if indirect_params { [WasmValType.I32] } else { flat_params }
+
+    let flat_results: Vec<WasmValType> = []
+    let result_area = match func.result {
+        Option.Some(rt) => {
+            cabi_flatten_type(res, rt, mut flat_results)
+            cabi_layout(res, rt)
+        }
+        Option.None => CabiLayout { size: 0u32, align: 1u32 }
+    }
+
+    let retptr = flat_results.len() > MAX_FLAT_RESULTS
+    let results: Vec<WasmValType> = if retptr {
+        match dir {
+            AbiDirection.GuestImport => {
+                params.push(WasmValType.I32)
+                []
+            }
+            AbiDirection.GuestExport => [WasmValType.I32]
+        }
+    } else {
+        flat_results
+    }
+
+    CabiSig { params, results, indirect_params, retptr, params_area, result_area }
+}
+
+/// Compute the core-Wasm signature of an `[async-lower]` import (`canon lower async`).
+///
+/// Component Model Async caps flat parameters at `MAX_FLAT_ASYNC_PARAMS = 4`, always passes any
+/// result via an appended `retptr: i32` parameter, and returns a single `i32` (packed status|subtask).
+pub fn cabi_async_lower_sig(res: WitResolve, func: ResolvedFunc) -> CabiSig {
+    let flat_params: Vec<WasmValType> = []
+    for p in func.params {
+        cabi_flatten_type(res, p.ty, mut flat_params)
+    }
+    let param_tys: Vec<ResolvedType> = [p.ty for p in func.params]
+    let (params_area, _) = cabi_record_layout(res, param_tys[..])
+
+    let indirect_params = flat_params.len() > MAX_FLAT_ASYNC_PARAMS
+    let params: Vec<WasmValType> = if indirect_params { [WasmValType.I32] } else { flat_params }
+
+    let retptr = func.result is Option.Some
+    let result_area = match func.result {
+        Option.Some(rt) => cabi_layout(res, rt)
+        Option.None => CabiLayout { size: 0u32, align: 1u32 }
+    }
+    if retptr {
+        params.push(WasmValType.I32)
+    }
+    CabiSig {
+        params,
+        results: [WasmValType.I32],
+        indirect_params,
+        retptr,
+        params_area,
+        result_area,
+    }
+}
+
+/// Whether values of `ty` own linear-memory allocations (strings or lists) requiring `cabi_post_*` cleanup.
+pub fn cabi_owns_memory(res: WitResolve, ty: ResolvedType) -> bool {
+    let d = res.dealias(ty)
+    match d {
+        ResolvedType.String => true
+        ResolvedType.Id { id } => {
+            match res.types[id.to_u64()].kind {
+                ResolvedTypeDefKind.List { .. } | ResolvedTypeDefKind.Map { .. } => true
+                ResolvedTypeDefKind.FixedList { elem, .. } => cabi_owns_memory(res, elem)
+                ResolvedTypeDefKind.Record { fields } => {
+                    for f in fields { if cabi_owns_memory(res, f.ty) { return true } }
+                    false
+                }
+                ResolvedTypeDefKind.Tuple { elems } => {
+                    for e in elems { if cabi_owns_memory(res, e) { return true } }
+                    false
+                }
+                ResolvedTypeDefKind.Variant { cases } => {
+                    for c in cases {
+                        if c.ty is Option.Some(ct) && cabi_owns_memory(res, ct) { return true }
+                    }
+                    false
+                }
+                ResolvedTypeDefKind.Option { elem } => cabi_owns_memory(res, elem)
+                ResolvedTypeDefKind.Result { ok, err } => {
+                    (ok is Option.Some(t) && cabi_owns_memory(res, t))
+                    || (err is Option.Some(t) && cabi_owns_memory(res, t))
+                }
+                ResolvedTypeDefKind.Alias { target } => cabi_owns_memory(res, target)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Canonical core-Wasm function name for a WIT function (freestanding, constructor, method, or static).
+pub fn cabi_core_func_name(res: WitResolve, func: ResolvedFunc) -> str {
+    match func.kind {
+        WitFuncKind.Freestanding => func.name.clone()
+        WitFuncKind.Constructor => {
+            let rname = resource_name_of(res, func.resource)
+            "[constructor]${rname}"
+        }
+        WitFuncKind.Method => {
+            let rname = resource_name_of(res, func.resource)
+            "[method]${rname}.${func.name}"
+        }
+        WitFuncKind.Static => {
+            let rname = resource_name_of(res, func.resource)
+            "[static]${rname}.${func.name}"
+        }
+        WitFuncKind.Getter => "[get]${func.name}"
+        WitFuncKind.Setter => "[set]${func.name}"
+        WitFuncKind.MethodGetter => {
+            let rname = resource_name_of(res, func.resource)
+            "[method-get]${rname}.${func.name}"
+        }
+        WitFuncKind.MethodSetter => {
+            let rname = resource_name_of(res, func.resource)
+            "[method-set]${rname}.${func.name}"
+        }
+        WitFuncKind.StaticGetter => {
+            let rname = resource_name_of(res, func.resource)
+            "[static-get]${rname}.${func.name}"
+        }
+        WitFuncKind.StaticSetter => {
+            let rname = resource_name_of(res, func.resource)
+            "[static-set]${rname}.${func.name}"
+        }
+    }
+}
+
+/// Canonical core-Wasm export name for a WIT interface export (`"<iface_full>#<core_name>"`).
+pub fn cabi_export_name(iface_full: str, core_name: str) -> str {
+    if iface_full.len() == 0u64 { core_name.clone() } else { "${iface_full}#${core_name}" }
+}
+
+/// Canonical `cabi_post_*` cleanup function name for an exported WIT function.
+pub fn cabi_post_name(export_name: str) -> str {
+    "cabi_post_${export_name}"
+}
+
+/// Canonical ABI v3 async-lift core export name (`[async-lift]<export_name>`).
+pub fn cabi_async_export_name(iface_full: str, core_name: str) -> str {
+    "[async-lift]${cabi_export_name(iface_full, core_name)}"
+}
+
+/// Canonical ABI v3 async callback core export name (`[callback][async-lift]<export_name>`).
+pub fn cabi_async_callback_name(iface_full: str, core_name: str) -> str {
+    "[callback][async-lift]${cabi_export_name(iface_full, core_name)}"
+}
+
+priv fn resource_name_of(res: WitResolve, rid: Option<u32>) -> str {
+    match rid {
+        Option.Some(id) => match res.types[id.to_u64()].name {
+            Option.Some(n) => n.clone()
+            Option.None => "resource"
+        }
+        Option.None => "resource"
+    }
+}

@@ -54,9 +54,9 @@ pub struct Quad {
 
 ## WebAssembly
 
-`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`; `cdylib` auto-passes `--export-memory` to `wasm-ld`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `-L<dir>` (`-pthread`, `-Wl,-rpath,<dir>` native-only); else `BLOOD_WASM_LD`.
+`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`; `cdylib` auto-passes `--export-memory` to `wasm-ld`). 1 thread (`Tasks.width() == 1`; `PoolTasks` inline). WASI Preview 1 (`wasm32-wasip1`): `Stdio`, `Env`, `Fs` (preopened dirs), `Clock`, `Random`, and `Poll` (`poll_oneoff`) work directly via `@wasm_import("wasi_snapshot_preview1", ...)` with zero `wasi-libc`; `Process`, `Signals`, `Tty`, `Net`, and `Unix` fail `ENOSYS`. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `--allow-undefined`, `--export-memory`, `-L<dir>` (`-pthread`, `-Wl,-rpath,<dir>` native-only); else `BLOOD_WASM_LD`.
 
-- Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` needs own pkg.
+- Imports: `extern service` + `@wasm_import("module", "name")` (matched in `ffi.symbols` as `"module#name"`) or plain C symbol; `common: Link { ld_flags: ["--allow-undefined"] }` needs own pkg.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
 - Host `bool`: pass `0`/`1` (`@export`/`@c_fn` & by-value unpadded 1-leaf record: bit 0; import/callback/`mut`: low byte != 0); narrow ints/enum tags cut to width.

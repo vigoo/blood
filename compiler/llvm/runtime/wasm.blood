@@ -68,3 +68,62 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str) {
     push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Direct)
     out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()\n  unreachable\n}\n\n")
 }
+
+/// Canonical ABI v2 `cabi_realloc` + weak libc/allocator fallbacks emitted into `wasm32-wasip2`
+/// `rt.ll`: zero `wasi_snapshot_preview1` imports, strong `"wasm-export-name"="cabi_realloc"`
+/// anchored in `@llvm.used`, supporting arbitrary power-of-two alignments and `new_size == 0`
+/// returning `align` as a non-null aligned sentinel pointer.
+pub fn push_wasi_p2_weak_libc_fallbacks(mut out: str) {
+    let pages = wasm_linear_memory_page_source()
+    ensure_freestanding_alloc_intrinsics(mut out, pages)
+    ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+    push_freestanding_alloc_globals(mut out, pages)
+    out.push("@environ = weak global ptr null, align 4\n")
+    out.push("@llvm.used = appending global [1 x ptr] [ptr @cabi_realloc], section \"llvm.metadata\"\n\n")
+    push_freestanding_alloc_core(mut out, pages)
+    push_freestanding_alloc_libc(mut out, "weak ")
+    push_freestanding_libc_primitives(mut out, "weak ")
+    push_freestanding_libc_stubs(mut out, "weak ", FreestandingWriteStubs.Omitted)
+    push_ir_fn(mut out, "define ptr @cabi_realloc(ptr %old_ptr, i32 %old_size, i32 %align, i32 %new_size) \"wasm-export-name\"=\"cabi_realloc\" #0", [
+        ("entry", ["%a_zero = icmp eq i32 %align, 0", "%am1 = sub i32 %align, 1", "%a_and = and i32 %align, %am1", "%a_bad = icmp ne i32 %a_and, 0", "%bad_a = or i1 %a_zero, %a_bad", "br i1 %bad_a, label %trap, label %chk_zero"]),
+        ("chk_zero", ["%is_z = icmp eq i32 %new_size, 0", "br i1 %is_z, label %ret_zero, label %do_alloc"]),
+        ("ret_zero", ["%has_old0 = icmp ne i32 %old_size, 0", "%nn0 = icmp ne ptr %old_ptr, null", "%free0 = and i1 %has_old0, %nn0", "br i1 %free0, label %free_old0, label %ret_align"]),
+        ("free_old0", ["call void @__blood_wasm_free(ptr %old_ptr)", "br label %ret_align"]),
+        ("ret_align", ["%ap = inttoptr i32 %align to ptr", "ret ptr %ap"]),
+        ("do_alloc", ["%np = call ptr @__blood_wasm_alloc(i32 %new_size, i32 %align)", "%oom = icmp eq ptr %np, null", "br i1 %oom, label %trap, label %chk_old"]),
+        ("chk_old", ["%has_old = icmp ne i32 %old_size, 0", "%nn = icmp ne ptr %old_ptr, null", "%do_copy = and i1 %has_old, %nn", "br i1 %do_copy, label %copy_old, label %done"]),
+        ("copy_old", ["%clen = call i32 @llvm.umin.i32(i32 %old_size, i32 %new_size)", "call void @llvm.memcpy.p0.p0.i32(ptr nonnull %np, ptr nonnull %old_ptr, i32 %clen, i1 false)", "call void @__blood_wasm_free(ptr %old_ptr)", "br label %done"]),
+        ("done", ["ret ptr %np"]),
+        ("trap", ["call void @llvm.trap()", "unreachable"]),
+    ])
+    out.push("define weak void @_exit(i32 %code) noreturn #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
+    push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Direct)
+    out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+}
+
+/// WASI Preview 3 (`wasm32-wasip3`) stackless coroutine runtime helpers emitted into `rt.ll`.
+///
+/// Backs `compiler/bir/coro/llvm_coro.blood` (`presplitcoroutine` frames allocated via
+/// `@__blood_wasm_alloc` / `@__blood_wasm_free`, resumed/destroyed via `@llvm.coro.resume` /
+/// `@llvm.coro.destroy`) and provides a zero-allocation unwind pending-frame buffer drained by
+/// `std.wasm.p3.task_group_exit_or_wait` / `task_group_on_callback`.
+pub fn push_wasi_p3_coro_runtime(mut out: str) {
+    ensure_rt_decl(mut out, "@llvm.coro.resume", "declare void @llvm.coro.resume(ptr)")
+    ensure_rt_decl(mut out, "@llvm.coro.destroy", "declare void @llvm.coro.destroy(ptr)")
+    out.push("@__blood_p3_pend_len = internal global i32 0, align 4\n")
+    out.push("@__blood_p3_pend_hdls = internal global [256 x i32] zeroinitializer, align 4\n")
+    out.push("@__blood_p3_pend_dones = internal global [256 x i32] zeroinitializer, align 4\n\n")
+    out.push("define ptr @__blood_p3_coro_alloc(i32 %sz) #0 {\nentry:\n  %z = icmp eq i32 %sz, 0\n  %eff = select i1 %z, i32 8, i32 %sz\n  %p = call ptr @__blood_wasm_alloc(i32 %eff, i32 16)\n  ret ptr %p\n}\n")
+    out.push("define void @__blood_p3_coro_free(ptr %p) #0 {\nentry:\n  %nn = icmp ne ptr %p, null\n  br i1 %nn, label %do_free, label %done\ndo_free:\n  call void @__blood_wasm_free(ptr %p)\n  br label %done\ndone:\n  ret void\n}\n")
+    out.push("define void @__blood_p3_coro_resume(i32 %hdl) #0 {\nentry:\n  %p = inttoptr i32 %hdl to ptr\n  call void @llvm.coro.resume(ptr %p)\n  ret void\n}\n")
+    out.push("define void @__blood_p3_coro_destroy(i32 %hdl) #0 {\nentry:\n  %p = inttoptr i32 %hdl to ptr\n  call void @llvm.coro.destroy(ptr %p)\n  ret void\n}\n")
+    out.push("define ptr @__blood_p3_coro_done_alloc() #0 {\nentry:\n  %p = call ptr @__blood_wasm_alloc(i32 4, i32 4)\n  store i8 0, ptr %p, align 1\n  ret ptr %p\n}\n")
+    out.push("define void @__blood_p3_coro_done_free(i32 %dp) #0 {\nentry:\n  %p = inttoptr i32 %dp to ptr\n  %nn = icmp ne ptr %p, null\n  br i1 %nn, label %do_free, label %done\ndo_free:\n  call void @__blood_wasm_free(ptr %p)\n  br label %done\ndone:\n  ret void\n}\n")
+    out.push("define i32 @__blood_p3_coro_done_is_set(i32 %dp) #0 {\nentry:\n  %p = inttoptr i32 %dp to ptr\n  %nn = icmp ne ptr %p, null\n  br i1 %nn, label %rd, label %ret1\nrd:\n  %b = load i8, ptr %p, align 1\n  %z = zext i8 %b to i32\n  ret i32 %z\nret1:\n  ret i32 1\n}\n")
+    out.push("define void @__blood_p3_fiber_push(ptr %hdl, ptr %done) #0 {\nentry:\n  %n = load i32, ptr @__blood_p3_pend_len, align 4\n  %ok = icmp ult i32 %n, 256\n  br i1 %ok, label %st, label %ovf\nst:\n  %hi = ptrtoint ptr %hdl to i32\n  %di = ptrtoint ptr %done to i32\n  %hp = getelementptr inbounds [256 x i32], ptr @__blood_p3_pend_hdls, i32 0, i32 %n\n  store i32 %hi, ptr %hp, align 4\n  %dp = getelementptr inbounds [256 x i32], ptr @__blood_p3_pend_dones, i32 0, i32 %n\n  store i32 %di, ptr %dp, align 4\n  %n1 = add i32 %n, 1\n  store i32 %n1, ptr @__blood_p3_pend_len, align 4\n  ret void\novf:\n  call void @llvm.trap()\n  unreachable\n}\n")
+    out.push("define i32 @__blood_p3_pend_count() #0 {\nentry:\n  %n = load i32, ptr @__blood_p3_pend_len, align 4\n  ret i32 %n\n}\n")
+    out.push("define i32 @__blood_p3_pend_hdl(i32 %idx) #0 {\nentry:\n  %hp = getelementptr inbounds [256 x i32], ptr @__blood_p3_pend_hdls, i32 0, i32 %idx\n  %v = load i32, ptr %hp, align 4\n  ret i32 %v\n}\n")
+    out.push("define i32 @__blood_p3_pend_done(i32 %idx) #0 {\nentry:\n  %dp = getelementptr inbounds [256 x i32], ptr @__blood_p3_pend_dones, i32 0, i32 %idx\n  %v = load i32, ptr %dp, align 4\n  ret i32 %v\n}\n")
+    out.push("define void @__blood_p3_pend_clear() #0 {\nentry:\n  store i32 0, ptr @__blood_p3_pend_len, align 4\n  ret void\n}\n")
+    out.push("define void @__blood_p3_coro_keep(ptr %p) noinline #0 {\nentry:\n  ret void\n}\n\n")
+}

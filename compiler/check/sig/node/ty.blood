@@ -181,6 +181,11 @@ pub fn sn_target_os_enum_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
     sn_unit_enum_holds(deps, node, blood.STD_OS_ORIGIN, ["Linux", "MacOs", "Windows", "Wasm"])
 }
 
+/// Whether `node` names canonical `std.os.WasmEnv` (unit variants in `wasm_env_tag` order).
+pub fn sn_target_wasm_env_enum_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
+    sn_unit_enum_holds(deps, node, blood.STD_WASM_ENV_ORIGIN, ["None", "Freestanding", "WasiP1", "WasiP2", "WasiP3"])
+}
+
 /// Whether `node` is an `i64` or a struct of one `i64` field (`std.time.Timestamp`).
 pub fn sn_nanos_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
     if node.eq(blood.TyNode.Int { signed: true, bits: 64 }) { return true }
@@ -276,6 +281,7 @@ pub fn sn_want_holds(want: blood.intrinsics.Want, deps: blood.Sigs, types: blood
         blood.intrinsics.Want.Inner => true
         blood.intrinsics.Want.Order => sn_order_holds(deps, node)
         blood.intrinsics.Want.TargetOsEnum => sn_target_os_enum_holds(deps, node)
+        blood.intrinsics.Want.TargetWasmEnvEnum => sn_target_wasm_env_enum_holds(deps, node)
         blood.intrinsics.Want.Placed => sn_placed(node)
         blood.intrinsics.Want.CellValue => match node { blood.TyNode.View { elem: e } => blood.Ordinal.index(e) < types.nodes.len() && sn_placed(types.nodes[blood.Ordinal.index(e)]), _ => sn_placed(node) }
         blood.intrinsics.Want.Nanos => sn_nanos_holds(deps, node)

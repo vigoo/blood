@@ -1,0 +1,539 @@
+/// WASI 0.2.6 (`wasm32-wasip2`) sockets & DNS backend (`wasi:sockets/*@0.2.6`).
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_p2` (`wit_p2.blood`),
+/// with zero raw `@wasm_import`s or manual socket-address byte-offset marshaling.
+namespace std;
+
+priv fn wasi_p2_sock_err_to_errno(code: std.wasi_p2.SocketsNetworkErrorCode) -> i32 {
+    match code {
+        .Unknown => std.os.EIO
+        .AccessDenied => std.os.EACCES
+        .NotSupported => std.os.ENOSYS
+        .InvalidArgument => std.os.EINVAL
+        .OutOfMemory => std.os.ENOMEM
+        .Timeout => std.os.ETIMEDOUT
+        .ConcurrencyConflict => std.os.EALREADY
+        .NotInProgress => std.os.EINVAL
+        .WouldBlock => std.os.EAGAIN
+        .InvalidState => std.os.EINVAL
+        .NewSocketLimit => std.os.EMFILE
+        .AddressNotBindable => std.os.EADDRNOTAVAIL
+        .AddressInUse => std.os.EADDRINUSE
+        .RemoteUnreachable => std.os.ENETUNREACH
+        .ConnectionRefused => std.os.ECONNREFUSED
+        .ConnectionReset => std.os.ECONNRESET
+        .ConnectionAborted => std.os.ECONNABORTED
+        .DatagramTooLarge => std.os.EMSGSIZE
+        .NameUnresolvable => std.os.ENOENT
+        .TemporaryResolverFailure => std.os.EAGAIN
+        .PermanentResolverFailure => std.os.ENOENT
+    }
+}
+
+priv fn to_wit_ip_family(family: std.sys.IpFamily) -> std.wasi_p2.IpAddressFamily {
+    match family {
+        .V4 => std.wasi_p2.IpAddressFamily.Ipv4
+        .V6 => std.wasi_p2.IpAddressFamily.Ipv6
+    }
+}
+
+priv fn to_wit_socket_addr(addr: std.sys.SocketAddr) -> std.wasi_p2.IpSocketAddress {
+    match addr {
+        .V4 { ip, port } => {
+            let bits = ip.addr
+            let a = ((bits >> 24u32) & 0xFFu32).to_u8()
+            let b = ((bits >> 16u32) & 0xFFu32).to_u8()
+            let c = ((bits >> 8u32) & 0xFFu32).to_u8()
+            let d = (bits & 0xFFu32).to_u8()
+            std.wasi_p2.IpSocketAddress.Ipv4 {
+                value: std.wasi_p2.Ipv4SocketAddress { port, address: (a, b, c, d) },
+            }
+        }
+        .V6 { ip, port, scope_id } => {
+            let s0 = ((ip.hi >> 48u64) & 0xFFFFu64).to_u16()
+            let s1 = ((ip.hi >> 32u64) & 0xFFFFu64).to_u16()
+            let s2 = ((ip.hi >> 16u64) & 0xFFFFu64).to_u16()
+            let s3 = (ip.hi & 0xFFFFu64).to_u16()
+            let s4 = ((ip.lo >> 48u64) & 0xFFFFu64).to_u16()
+            let s5 = ((ip.lo >> 32u64) & 0xFFFFu64).to_u16()
+            let s6 = ((ip.lo >> 16u64) & 0xFFFFu64).to_u16()
+            let s7 = (ip.lo & 0xFFFFu64).to_u16()
+            std.wasi_p2.IpSocketAddress.Ipv6 {
+                value: std.wasi_p2.Ipv6SocketAddress {
+                    port,
+                    flow_info: 0u32,
+                    address: (s0, s1, s2, s3, s4, s5, s6, s7),
+                    scope_id,
+                },
+            }
+        }
+    }
+}
+
+priv fn from_wit_socket_addr(addr: std.wasi_p2.IpSocketAddress) -> std.sys.SocketAddr {
+    match addr {
+        .Ipv4 { value } => {
+            let (a, b, c, d) = value.address
+            let bits = (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: bits }, port: value.port }
+        }
+        .Ipv6 { value } => {
+            let (s0, s1, s2, s3, s4, s5, s6, s7) = value.address
+            let hi = (s0.to_u64() << 48u64) | (s1.to_u64() << 32u64) | (s2.to_u64() << 16u64) | s3.to_u64()
+            let lo = (s4.to_u64() << 48u64) | (s5.to_u64() << 32u64) | (s6.to_u64() << 16u64) | s7.to_u64()
+            std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: value.port, scope_id: value.scope_id }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateless per-Fd 16-byte descriptor block (wasm32 linear-memory ptr stored in `std.os.Fd`)
+// Layout (16 bytes, align 4): kind@0, sock_h@4, in_h@8, out_h@12
+//   kind: 1 = TcpListener, 2 = TcpStream, 3 = UdpSocket (bit 8 = has_streams)
+// ---------------------------------------------------------------------------
+
+priv const WASI_SOCK_KIND_TCP_LISTENER: u32 = 1u32
+priv const WASI_SOCK_KIND_TCP_STREAM: u32 = 2u32
+priv const WASI_SOCK_KIND_UDP: u32 = 3u32
+priv const WASI_SOCK_HAS_STREAMS: u32 = 256u32
+
+@derive(Copy)
+priv struct WasiP2SockSlot {
+    kind: u32 = 0u32,
+    sock_h: u32 = 0u32,
+    in_h: u32 = 0u32,
+    out_h: u32 = 0u32,
+}
+
+priv fn wasi_p2_sock_alloc(slot: WasiP2SockSlot) -> std.os.Fd fails { std.os.Errno } {
+    let blk = std.wasm.cabi.Block.alloc_zeroed(16u64, 4u64)
+    let sl = blk.slice()
+    try {
+        sl.write_u32(0u64, slot.kind)?
+        sl.write_u32(4u64, slot.sock_h)?
+        sl.write_u32(8u64, slot.in_h)?
+        sl.write_u32(12u64, slot.out_h)?
+    } catch {
+        _ => { blk.free(); fail std.os.Errno { code: std.os.EIO } }
+    }
+    let (ptr, _) = blk.into_raw32()
+    std.os.from_raw(ptr.cast_signed())
+}
+
+priv fn wasi_p2_sock_read(raw: i32) -> WasiP2SockSlot fails { std.os.Errno } {
+    if raw <= 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let sl = std.wasm.cabi.Slice.from_raw32(raw.cast_unsigned(), 16u32)
+    try {
+        WasiP2SockSlot {
+            kind: sl.read_u32_le(0u64)?,
+            sock_h: sl.read_u32_le(4u64)?,
+            in_h: sl.read_u32_le(8u64)?,
+            out_h: sl.read_u32_le(12u64)?,
+        }
+    } catch {
+        _ => fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn wasi_p2_sock_write(raw: i32, slot: WasiP2SockSlot) fails { std.os.Errno } {
+    if raw <= 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let sl = std.wasm.cabi.Slice.from_raw32(raw.cast_unsigned(), 16u32)
+    try {
+        sl.write_u32(0u64, slot.kind)?
+        sl.write_u32(4u64, slot.sock_h)?
+        sl.write_u32(8u64, slot.in_h)?
+        sl.write_u32(12u64, slot.out_h)?
+    } catch {
+        _ => fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn wasi_p2_tcp_wait(sock: std.wasi_p2.TcpSocket) {
+    let p = std.wasi_p2.TcpSocket.subscribe(sock)
+    defer p.close()
+    std.wasi_p2.Pollable.block(p)
+}
+
+priv fn wasi_p2_udp_wait(sock: std.wasi_p2.UdpSocket) {
+    let p = std.wasi_p2.UdpSocket.subscribe(sock)
+    defer p.close()
+    std.wasi_p2.Pollable.block(p)
+}
+
+/// Create a fresh unbound TCP or UDP socket.
+priv fn wasi_p2_net_socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.os.Errno } {
+    let fam = to_wit_ip_family(family)
+    match kind {
+        .Stream => {
+            let sock = match std.wasi_p2.tcp_create_socket_create_tcp_socket(fam) {
+                Result.Ok(s) => move s
+                Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+            let h = std.wasi_p2.TcpSocket.into_raw_handle(move sock)
+            wasi_p2_sock_alloc(WasiP2SockSlot { kind: WASI_SOCK_KIND_TCP_LISTENER, sock_h: h })?
+        }
+        .Datagram => {
+            let sock = match std.wasi_p2.udp_create_socket_create_udp_socket(fam) {
+                Result.Ok(s) => move s
+                Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+            let h = std.wasi_p2.UdpSocket.into_raw_handle(move sock)
+            wasi_p2_sock_alloc(WasiP2SockSlot { kind: WASI_SOCK_KIND_UDP, sock_h: h })?
+        }
+    }
+}
+
+/// Listen on `addr` via `create-tcp-socket` + `start-bind`/`finish-bind` + `start-listen`/`finish-listen`.
+priv fn wasi_p2_net_listen(addr: std.sys.SocketAddr) -> std.os.Fd fails { std.os.Errno } {
+    let fam = match addr { .V4 { .. } => std.wasi_p2.IpAddressFamily.Ipv4, .V6 { .. } => std.wasi_p2.IpAddressFamily.Ipv6 }
+    let sock = match std.wasi_p2.tcp_create_socket_create_tcp_socket(fam) {
+        Result.Ok(s) => move s
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    let net = std.wasi_p2.instance_network_instance_network()
+    defer net.close()
+
+    if std.wasi_p2.TcpSocket.start_bind(sock, net, to_wit_socket_addr(addr)) is Result.Err(ec) {
+        sock.close()
+        fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    loop {
+        match std.wasi_p2.TcpSocket.finish_bind(sock) {
+            Result.Ok(_) => break
+            Result.Err(ec) => {
+                if ec is .WouldBlock { wasi_p2_tcp_wait(sock); continue }
+                sock.close()
+                fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+        }
+    }
+    if std.wasi_p2.TcpSocket.start_listen(sock) is Result.Err(ec) {
+        sock.close()
+        fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    loop {
+        match std.wasi_p2.TcpSocket.finish_listen(sock) {
+            Result.Ok(_) => break
+            Result.Err(ec) => {
+                if ec is .WouldBlock { wasi_p2_tcp_wait(sock); continue }
+                sock.close()
+                fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+        }
+    }
+    let sock_h = std.wasi_p2.TcpSocket.into_raw_handle(move sock)
+    wasi_p2_sock_alloc(WasiP2SockSlot { kind: WASI_SOCK_KIND_TCP_LISTENER, sock_h })?
+}
+
+/// Accept one incoming TCP connection on `listener`.
+priv fn wasi_p2_net_accept(listener: std.os.Fd, nonblocking: bool) -> std.os.Fd fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(listener.borrow().raw_fd())?
+    let sock = std.wasi_p2.TcpSocket.from_raw_handle(slot.sock_h)
+    let res: Result<std.os.Fd, i32> = loop {
+        match std.wasi_p2.TcpSocket.accept(sock) {
+            Result.Ok((csock, cin, cout)) => {
+                let fd_res: Result<std.os.Fd, i32> = try {
+                    Result.Ok(wasi_p2_sock_alloc(WasiP2SockSlot {
+                        kind: WASI_SOCK_KIND_TCP_STREAM | WASI_SOCK_HAS_STREAMS,
+                        sock_h: std.wasi_p2.TcpSocket.into_raw_handle(move csock),
+                        in_h: std.wasi_p2.InputStream.into_raw_handle(move cin),
+                        out_h: std.wasi_p2.OutputStream.into_raw_handle(move cout),
+                    })?)
+                } catch {
+                    std.os.Errno { code } => Result.Err(code)
+                }
+                break move fd_res
+            }
+            Result.Err(ec) => {
+                if ec is .WouldBlock && !nonblocking {
+                    wasi_p2_tcp_wait(sock)
+                    continue
+                }
+                break Result.Err(wasi_p2_sock_err_to_errno(ec))
+            }
+        }
+    }
+    let _ = std.wasi_p2.TcpSocket.into_raw_handle(move sock)
+    match move res {
+        Result.Ok(fd) => move fd
+        Result.Err(code) => fail std.os.Errno { code }
+    }
+}
+
+/// Connect to remote TCP `addr`.
+priv fn wasi_p2_net_connect(addr: std.sys.SocketAddr) -> std.os.Fd fails { std.os.Errno } {
+    let fam = match addr { .V4 { .. } => std.wasi_p2.IpAddressFamily.Ipv4, .V6 { .. } => std.wasi_p2.IpAddressFamily.Ipv6 }
+    let sock = match std.wasi_p2.tcp_create_socket_create_tcp_socket(fam) {
+        Result.Ok(s) => move s
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    let net = std.wasi_p2.instance_network_instance_network()
+    defer net.close()
+    if std.wasi_p2.TcpSocket.start_connect(sock, net, to_wit_socket_addr(addr)) is Result.Err(ec) {
+        sock.close()
+        fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    loop {
+        match std.wasi_p2.TcpSocket.finish_connect(sock) {
+            Result.Ok((cin, cout)) => {
+                let sock_h = std.wasi_p2.TcpSocket.into_raw_handle(move sock)
+                return wasi_p2_sock_alloc(WasiP2SockSlot {
+                    kind: WASI_SOCK_KIND_TCP_STREAM | WASI_SOCK_HAS_STREAMS,
+                    sock_h,
+                    in_h: std.wasi_p2.InputStream.into_raw_handle(move cin),
+                    out_h: std.wasi_p2.OutputStream.into_raw_handle(move cout),
+                })?
+            }
+            Result.Err(ec) => {
+                if ec is .WouldBlock { wasi_p2_tcp_wait(sock); continue }
+                sock.close()
+                fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+        }
+    }
+}
+
+/// Read the bound local port of a TCP or UDP socket.
+priv fn wasi_p2_net_local_port(fd: std.os.Fd) -> u16 fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    let k = slot.kind & 0xFFu32
+    let addr_res = if k == WASI_SOCK_KIND_TCP_LISTENER || k == WASI_SOCK_KIND_TCP_STREAM {
+        let s = std.wasi_p2.TcpSocket.from_raw_handle(slot.sock_h)
+        let r = std.wasi_p2.TcpSocket.local_address(s)
+        let _ = std.wasi_p2.TcpSocket.into_raw_handle(move s)
+        r
+    } else if k == WASI_SOCK_KIND_UDP {
+        let s = std.wasi_p2.UdpSocket.from_raw_handle(slot.sock_h)
+        let r = std.wasi_p2.UdpSocket.local_address(s)
+        let _ = std.wasi_p2.UdpSocket.into_raw_handle(move s)
+        r
+    } else {
+        fail std.os.Errno { code: std.os.EBADF }
+    }
+    match addr_res {
+        Result.Ok(a) => match from_wit_socket_addr(a) {
+            .V4 { port, .. } => port
+            .V6 { port, .. } => port
+        }
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+}
+
+/// Send all `bytes` on a connected TCP stream.
+priv fn wasi_p2_net_send(fd: std.os.Fd, bytes: [u8]) fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    if (slot.kind & 0xFFu32) != WASI_SOCK_KIND_TCP_STREAM || (slot.kind & WASI_SOCK_HAS_STREAMS) == 0u32 {
+        fail std.os.Errno { code: std.os.ENOTCONN }
+    }
+    let ost = std.wasi_p2.OutputStream.from_raw_handle(slot.out_h)
+    let written: u64 = 0u64
+    let r: Result<(), i32> = try { wasi_p2_output_stream_write_all(ost, bytes, mut written)?; Result.Ok(()) } catch {
+        std.os.Errno { code } => Result.Err(code)
+    }
+    let _ = std.wasi_p2.OutputStream.into_raw_handle(move ost)
+    if r is Result.Err(code) { fail std.os.Errno { code } }
+}
+
+/// Receive up to `max_bytes` from a connected TCP stream into `into`.
+priv fn wasi_p2_net_recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    if (slot.kind & 0xFFu32) != WASI_SOCK_KIND_TCP_STREAM || (slot.kind & WASI_SOCK_HAS_STREAMS) == 0u32 {
+        fail std.os.Errno { code: std.os.ENOTCONN }
+    }
+    let ist = std.wasi_p2.InputStream.from_raw_handle(slot.in_h)
+    let r: Result<u64, i32> = try { Result.Ok(wasi_p2_input_stream_read(ist, max_bytes, mut into)?) } catch {
+        std.os.Errno { code } => Result.Err(code)
+    }
+    let _ = std.wasi_p2.InputStream.into_raw_handle(move ist)
+    match r {
+        Result.Ok(n) => n
+        Result.Err(code) => fail std.os.Errno { code }
+    }
+}
+
+/// Half-close the write side of a TCP stream (`shutdown(send)`).
+priv fn wasi_p2_net_shutdown_write(fd: std.os.Fd) fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    let s = std.wasi_p2.TcpSocket.from_raw_handle(slot.sock_h)
+    let r = std.wasi_p2.TcpSocket.shutdown(s, std.wasi_p2.ShutdownType.Send)
+    let _ = std.wasi_p2.TcpSocket.into_raw_handle(move s)
+    if r is Result.Err(ec) { fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) } }
+}
+
+/// Bind a UDP socket to `addr` and open its datagram streams.
+priv fn wasi_p2_net_bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let slot = wasi_p2_sock_read(raw)?
+    if (slot.kind & 0xFFu32) != WASI_SOCK_KIND_UDP {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let net = std.wasi_p2.instance_network_instance_network()
+    defer net.close()
+    let sock = std.wasi_p2.UdpSocket.from_raw_handle(slot.sock_h)
+    if std.wasi_p2.UdpSocket.start_bind(sock, net, to_wit_socket_addr(addr)) is Result.Err(ec) {
+        let _ = std.wasi_p2.UdpSocket.into_raw_handle(move sock)
+        fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    loop {
+        match std.wasi_p2.UdpSocket.finish_bind(sock) {
+            Result.Ok(_) => break
+            Result.Err(ec) => {
+                if ec is .WouldBlock { wasi_p2_udp_wait(sock); continue }
+                let _ = std.wasi_p2.UdpSocket.into_raw_handle(move sock)
+                fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+            }
+        }
+    }
+    let stream_res = std.wasi_p2.UdpSocket.stream(sock, Option.None)
+    let _ = std.wasi_p2.UdpSocket.into_raw_handle(move sock)
+    let (in_h, out_h) = match move stream_res {
+        Result.Ok((cin, cout)) => (
+            std.wasi_p2.IncomingDatagramStream.into_raw_handle(move cin),
+            std.wasi_p2.OutgoingDatagramStream.into_raw_handle(move cout),
+        )
+        Result.Err(ec) => fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    wasi_p2_sock_write(raw, WasiP2SockSlot {
+        kind: WASI_SOCK_KIND_UDP | WASI_SOCK_HAS_STREAMS,
+        sock_h: slot.sock_h,
+        in_h,
+        out_h,
+    })?
+}
+
+/// Send one UDP datagram to `addr`.
+priv fn wasi_p2_net_send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    if (slot.kind & 0xFFu32) != WASI_SOCK_KIND_UDP || (slot.kind & WASI_SOCK_HAS_STREAMS) == 0u32 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let outs = std.wasi_p2.OutgoingDatagramStream.from_raw_handle(slot.out_h)
+    let err_opt: Option<i32> = loop {
+        match std.wasi_p2.OutgoingDatagramStream.check_send(outs) {
+            Result.Ok(budget) => {
+                if budget > 0u64 { break Option.None }
+                let p = std.wasi_p2.OutgoingDatagramStream.subscribe(outs)
+                std.wasi_p2.Pollable.block(p)
+                p.close()
+            }
+            Result.Err(ec) => break Option.Some(wasi_p2_sock_err_to_errno(ec))
+        }
+    }
+    if err_opt is Option.Some(code) {
+        let _ = std.wasi_p2.OutgoingDatagramStream.into_raw_handle(move outs)
+        fail std.os.Errno { code }
+    }
+    let data: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { data.push(b) }
+    let dgram = std.wasi_p2.OutgoingDatagram {
+        data,
+        remote_address: Option.Some(to_wit_socket_addr(addr)),
+    }
+    let send_res = std.wasi_p2.OutgoingDatagramStream.send(outs, [dgram])
+    let _ = std.wasi_p2.OutgoingDatagramStream.into_raw_handle(move outs)
+    if send_res is Result.Err(ec) { fail std.os.Errno { code: wasi_p2_sock_err_to_errno(ec) } }
+    bytes.len()
+}
+
+/// Receive one UDP datagram into `into`.
+priv fn wasi_p2_net_recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.os.Errno } {
+    let slot = wasi_p2_sock_read(fd.borrow().raw_fd())?
+    if (slot.kind & 0xFFu32) != WASI_SOCK_KIND_UDP || (slot.kind & WASI_SOCK_HAS_STREAMS) == 0u32 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let ins = std.wasi_p2.IncomingDatagramStream.from_raw_handle(slot.in_h)
+    let res: Result<std.sys.DatagramInfo, i32> = loop {
+        match std.wasi_p2.IncomingDatagramStream.receive(ins, 1u64) {
+            Result.Ok(dgrams) => {
+                if dgrams.len() == 0u64 {
+                    let p = std.wasi_p2.IncomingDatagramStream.subscribe(ins)
+                    std.wasi_p2.Pollable.block(p)
+                    p.close()
+                    continue
+                }
+                let dg = dgrams[0u64]
+                let raddr = from_wit_socket_addr(dg.remote_address)
+                let copy_n = if dg.data.len() > max { max } else { dg.data.len() }
+                if copy_n > 0u64 { into.push_bytes(dg.data[0..copy_n]) }
+                break Result.Ok(std.sys.DatagramInfo { addr: raddr, len: copy_n })
+            }
+            Result.Err(ec) => break Result.Err(wasi_p2_sock_err_to_errno(ec))
+        }
+    }
+    let _ = std.wasi_p2.IncomingDatagramStream.into_raw_handle(move ins)
+    match res {
+        Result.Ok(info) => info
+        Result.Err(code) => fail std.os.Errno { code }
+    }
+}
+
+/// Close a WASI 0.2 socket and drop its associated stream and socket resource handles.
+priv fn wasi_p2_net_close(move fd: std.os.Fd) fails { std.os.Errno } {
+    let raw = std.os.into_raw(move fd)
+    let slot = wasi_p2_sock_read(raw)?
+    std.wasm.cabi.free_raw32(raw.cast_unsigned(), 16u32)
+    let k = slot.kind & 0xFFu32
+    let has_s = (slot.kind & WASI_SOCK_HAS_STREAMS) != 0u32
+    if k == WASI_SOCK_KIND_TCP_LISTENER || k == WASI_SOCK_KIND_TCP_STREAM {
+        if has_s {
+            let ins = std.wasi_p2.InputStream.from_raw_handle(slot.in_h); ins.close()
+            let outs = std.wasi_p2.OutputStream.from_raw_handle(slot.out_h); outs.close()
+        }
+        let s = std.wasi_p2.TcpSocket.from_raw_handle(slot.sock_h); s.close()
+    } else if k == WASI_SOCK_KIND_UDP {
+        if has_s {
+            let ins = std.wasi_p2.IncomingDatagramStream.from_raw_handle(slot.in_h); ins.close()
+            let outs = std.wasi_p2.OutgoingDatagramStream.from_raw_handle(slot.out_h); outs.close()
+        }
+        let s = std.wasi_p2.UdpSocket.from_raw_handle(slot.sock_h); s.close()
+    }
+}
+
+/// Resolve `host` to canonical IPv4/IPv6 strings via `wasi:sockets/ip-name-lookup@0.2.6`.
+pub fn std.rt.wasi_p2_dns_resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+    if !(std.os.wasm_env() is .WasiP2) {
+        fail std.sys.DnsError.Platform { host: host.clone(), code: std.os.ENOSYS }
+    }
+    let net = std.wasi_p2.instance_network_instance_network()
+    defer net.close()
+    let stream = match std.wasi_p2.ip_name_lookup_resolve_addresses(net, host) {
+        Result.Ok(s) => move s
+        Result.Err(ec) => fail std.sys.DnsError.Platform { host: host.clone(), code: wasi_p2_sock_err_to_errno(ec) }
+    }
+    defer stream.close()
+
+    let out: Vec<str> = []
+    loop {
+        match std.wasi_p2.ResolveAddressStream.resolve_next_address(stream) {
+            Result.Ok(Option.None) => break
+            Result.Ok(Option.Some(ip)) => match ip {
+                .Ipv4 { value: (a, b, c, d) } => {
+                    let ip4: [u8; 4] = [a, b, c, d]
+                    out.push(std.sys.format_ipv4(ip4))
+                }
+                .Ipv6 { value: (s0, s1, s2, s3, s4, s5, s6, s7) } => {
+                    let segs: [u16; 8] = [s0, s1, s2, s3, s4, s5, s6, s7]
+                    let ip6: [u8; 16] = [0u8; 16]
+                    for i in 0..8u64 {
+                        ip6[i * 2u64] = ((segs[i] >> 8u16) & 0xFFu16).to_u8()
+                        ip6[i * 2u64 + 1u64] = (segs[i] & 0xFFu16).to_u8()
+                    }
+                    out.push(std.sys.format_ipv6(ip6))
+                }
+            }
+            Result.Err(ec) => {
+                if ec is .WouldBlock {
+                    let p = std.wasi_p2.ResolveAddressStream.subscribe(stream)
+                    std.wasi_p2.Pollable.block(p)
+                    p.close()
+                    continue
+                }
+                fail std.sys.DnsError.Platform { host: host.clone(), code: wasi_p2_sock_err_to_errno(ec) }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+    out
+}

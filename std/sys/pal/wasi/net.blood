@@ -1,0 +1,109 @@
+/// WASI networking and DNS facade (`std/sys/pal/wasi/net.blood`).
+///
+/// Centralizes `std.os.wasm_env()` dispatch for `std.sys.Net.Live` and `std.sys.Dns.Live` so
+/// `std/sys/net.blood` and `std/sys/dns.blood` dispatch once on `std.os.target() is .Wasm`.
+namespace std;
+
+priv fn wasi_dns_resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+    match std.os.wasm_env() {
+        .WasiP2 => std.rt.wasi_p2_dns_resolve(host)?
+        .WasiP3 => std.rt.wasi_p3_dns_resolve(host)?
+        _ => fail std.sys.DnsError.Platform { host: host.clone(), code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_socket(family, kind)?
+        .WasiP3 => wasi_p3_net_socket(family, kind)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_listen(addr: std.sys.SocketAddr) -> std.os.Fd fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_listen(addr)?
+        .WasiP3 => wasi_p3_net_listen(addr)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_accept(listener: std.os.Fd, nonblocking: bool) -> std.os.Fd fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_accept(listener, nonblocking)?
+        .WasiP3 => wasi_p3_net_accept(listener, nonblocking)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_connect(addr: std.sys.SocketAddr) -> std.os.Fd fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_connect(addr)?
+        .WasiP3 => wasi_p3_net_connect(addr)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_local_port(fd: std.os.Fd) -> u16 fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_local_port(fd)?
+        .WasiP3 => wasi_p3_net_local_port(fd)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_send(fd: std.os.Fd, bytes: [u8]) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_send(fd, bytes)?
+        .WasiP3 => wasi_p3_net_send(fd, bytes)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_recv_upto(fd, mut into, max_bytes)?
+        .WasiP3 => wasi_p3_net_recv_upto(fd, mut into, max_bytes)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_shutdown_write(fd: std.os.Fd) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_shutdown_write(fd)?
+        .WasiP3 => wasi_p3_net_shutdown_write(fd)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_bind(fd, addr)?
+        .WasiP3 => wasi_p3_net_bind(fd, addr)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_send_to(fd, addr, bytes)?
+        .WasiP3 => wasi_p3_net_send_to(fd, addr, bytes)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_recv_from(fd, mut into, max)?
+        .WasiP3 => wasi_p3_net_recv_from(fd, mut into, max)?
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+}
+
+priv fn wasi_net_close(move fd: std.os.Fd) fails { std.os.Errno } {
+    match std.os.wasm_env() {
+        .WasiP2 => wasi_p2_net_close(move fd)?
+        .WasiP3 => wasi_p3_net_close(move fd)?
+        _ => { let _ = std.os.into_raw(move fd); fail std.os.Errno { code: std.os.ENOSYS } }
+    }
+}

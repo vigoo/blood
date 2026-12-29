@@ -1,0 +1,87 @@
+/// Pure cross-platform unit tests for `std/sys/pal/wasi/p1/` converters, preopen matching,
+/// argv/environ NUL-buffer parsing, and `fd_readdir` record decoding.
+namespace std;
+
+test "wasi_p1_errno_to_blood maps standard Preview 1 errnos and unknown fallback" {
+    assert wasi_p1_errno_to_blood(0u32) == 0i32
+    assert wasi_p1_errno_to_blood(2u32) == std.os.EACCES
+    assert wasi_p1_errno_to_blood(8u32) == std.os.EBADF
+    assert wasi_p1_errno_to_blood(20u32) == std.os.EEXIST
+    assert wasi_p1_errno_to_blood(28u32) == std.os.EINVAL
+    assert wasi_p1_errno_to_blood(31u32) == std.os.EISDIR
+    assert wasi_p1_errno_to_blood(44u32) == std.os.ENOENT
+    assert wasi_p1_errno_to_blood(52u32) == std.os.ENOSYS
+    assert wasi_p1_errno_to_blood(54u32) == std.os.ENOTDIR
+    assert wasi_p1_errno_to_blood(55u32) == std.os.ENOTEMPTY
+    assert wasi_p1_errno_to_blood(73u32) == std.os.ETIMEDOUT
+    assert wasi_p1_errno_to_blood(76u32) == std.os.EACCES
+    assert wasi_p1_errno_to_blood(999u32) == std.os.EIO
+}
+
+test "wasi_p1_match_preopen picks longest matching mount and preserves relative subpaths" {
+    let mounts: Vec<str> = ["/", "/sandbox", "/sandbox/sub/", "."]
+    assert wasi_p1_match_preopen(mounts.view_of(), "/sandbox/sub/file.txt") == Option.Some((2u64, "file.txt"))
+    assert wasi_p1_match_preopen(mounts.view_of(), "/sandbox/a.txt") == Option.Some((1u64, "a.txt"))
+    assert wasi_p1_match_preopen(mounts.view_of(), "/sandbox") == Option.Some((1u64, "."))
+    assert wasi_p1_match_preopen(mounts.view_of(), "/other/x") == Option.Some((0u64, "other/x"))
+    assert wasi_p1_match_preopen(mounts.view_of(), "rel/path.txt") == Option.Some((3u64, "rel/path.txt"))
+    assert wasi_p1_match_preopen(mounts.view_of(), "") is Option.None
+    // Prefix boundary check: `/sandbox2` must NOT match `/sandbox`
+    assert wasi_p1_match_preopen(["/sandbox"], "/sandbox2/a") is Option.None
+    // Leading `./` normalization on both mounts and paths
+    assert wasi_p1_norm_mount("./sub/") == "sub"
+    assert wasi_p1_norm_mount("./") == "."
+    assert wasi_p1_match_preopen(["./sub"], "./sub/a.txt") == Option.Some((0u64, "a.txt"))
+    assert wasi_p1_match_preopen(["."], "./a.txt") == Option.Some((0u64, "a.txt"))
+    // Path escape detection
+    assert wasi_p1_rel_escapes("../secret")
+    assert wasi_p1_rel_escapes("a/../../secret")
+    assert !wasi_p1_rel_escapes("a/../b")
+    assert !wasi_p1_rel_escapes(".")
+}
+
+test "wasi_p1 rights masks keep read-only opens free of write/create bits" {
+    assert (WASI_RIGHTS_READ & (1u64 << 6)) == 0u64 // no FD_WRITE
+    assert (WASI_RIGHTS_READ & (1u64 << 10)) == 0u64 // no PATH_CREATE_FILE
+    assert (WASI_RIGHTS_READ & (1u64 << 1)) != 0u64 // FD_READ
+    assert (WASI_RIGHTS_READ & (1u64 << 14)) != 0u64 // FD_READDIR
+    assert (WASI_RIGHTS_WRITE & (1u64 << 6)) != 0u64 // FD_WRITE
+}
+
+test "wasi_p1_parse_nul_strings and wasi_p1_parse_env_entries decode argv and environ buffers" {
+    let args = wasi_p1_parse_nul_strings(b"prog\0arg1\0two words\0", 3u64)
+    assert args.len() == 3u64
+    assert args[0].view_of() == b"prog"
+    assert args[1].view_of() == b"arg1"
+    assert args[2].view_of() == b"two words"
+
+    let raw_env = wasi_p1_parse_nul_strings(b"K=V\0EMPTY=\0EQ=a=b\0NOEQ\0=BAD\0", 5u64)
+    let env = wasi_p1_parse_env_entries(raw_env.view_of())
+    assert env.len() == 3u64
+    assert env[0].key.view_of() == b"K" && env[0].value.view_of() == b"V"
+    assert env[1].key.view_of() == b"EMPTY" && env[1].value.view_of() == b""
+    assert env[2].key.view_of() == b"EQ" && env[2].value.view_of() == b"a=b"
+}
+
+test "wasi_p1_decode_dirents parses records, skips dot entries, and handles truncated tail" {
+    let b = std.bytes.Bytes.new()
+    // Entry 1: "." (dir, cookie 1)
+    b.push_u64_le(1u64); b.push_u64_le(10u64); b.push_u32_le(1u32); b.push_byte(WASI_FILETYPE_DIRECTORY); b.push_bytes([0u8, 0u8, 0u8]); b.push_str(".")
+    // Entry 2: "hello.txt" (regular file, cookie 2)
+    b.push_u64_le(2u64); b.push_u64_le(11u64); b.push_u32_le(9u32); b.push_byte(WASI_FILETYPE_REGULAR_FILE); b.push_bytes([0u8, 0u8, 0u8]); b.push_str("hello.txt")
+    // Entry 3: truncated header (only 10 bytes)
+    b.push_bytes([0u8; 10])
+    let out: Vec<std.sys.DirEntry> = []
+    let next = wasi_p1_decode_dirents(b.view_of(), mut out)
+    assert next == Option.Some(2u64)
+    assert out.len() == 1u64 && out[0].name == "hello.txt" && out[0].kind is std.sys.FileKind.File
+}
+
+test "wasi_p1 ABI struct sizes match WASI Preview 1 spec" {
+    assert std.mem.size_of<WasiIovec>() == 8u64
+    assert std.mem.size_of<WasiFdstat>() == 24u64
+    assert std.mem.size_of<WasiFilestat>() == 64u64
+    assert std.mem.size_of<WasiPrestat>() == 8u64
+    assert std.mem.size_of<WasiSubscription>() == 48u64
+    assert std.mem.size_of<WasiEvent>() == 32u64
+}

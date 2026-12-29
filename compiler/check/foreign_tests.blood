@@ -759,6 +759,20 @@ test "@objc, @objc_super and @objc_class parse cleanly on extern service ops and
 
 test "@indirect binds an extern op to its own name with no C symbol and rejects malformed forms" {
     let good = blood.parse("extern service Llvm { @indirect fn get_version(fp: u64, major: u64) -> i32 }")?
+    let good_wi = blood.parse("extern service Wasi { @wasm_import(\"wasi_snapshot_preview1\", \"fd_write\") fn fd_write(fd: u32) -> u32 }")?
+    assert good_wi.members[0].extern_binding is Option.Some(sb) && blood.wasm_import_parts(sb.name) == Option.Some(("wasi_snapshot_preview1", "fd_write"))
+    for bad_wi in [
+        "extern service S { @wasm_import() fn f() }",
+        "extern service S { @wasm_import(\"only_mod\") fn f() }",
+        "extern service S { @wasm_import(\"a\", \"b\", \"c\") fn f() }",
+        "extern service S { @wasm_import(\"\", \"f\") fn f() }",
+        "extern service S { @wasm_import(\"m\", \"\") fn f() }",
+        "extern service S { @wasm_import(\"m\", \"f\") fn f() = \"f\" }",
+        "extern service S { @wasm_import(\"m\", \"f\") @indirect fn f(fp: u64) }",
+        "extern service S { fn f() = \"wasm_import:m\\nf\" }",
+    ] {
+        assert try { let _ = blood.parse(bad_wi)?; false } catch { blood.Rejected { .. } => true }
+    }
     let blood.SurfaceItemKind.Service { members } = good.items[0].kind else { assert false; return }
     let m0 = good.members[members[0].index()]
     assert m0.extern_binding is Option.Some(b) && b.name == "indirect:get_version" && m0.attrs.len() == 0

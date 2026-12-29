@@ -1,0 +1,206 @@
+/// General-purpose typed Core WebAssembly module builder (mirrors `wasm-encoder::Module`).
+///
+/// Used to synthesize `$shim` and `$fixup` adapter modules as well as test core modules without
+/// hand-encoding raw section headers or counts.
+namespace blood.wasm;
+
+/// Core WebAssembly export/import kind byte.
+@derive(std.Eq, Copy)
+pub enum CoreKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+priv fn core_kind_byte(k: CoreKind) -> u8 {
+    match k {
+        CoreKind.Func => 0x00u8
+        CoreKind.Table => 0x01u8
+        CoreKind.Memory => 0x02u8
+        CoreKind.Global => 0x03u8
+    }
+}
+
+priv fn core_valtype_byte(vt: CoreValType) -> u8 {
+    match vt {
+        CoreValType.I32 => 0x7Fu8
+        CoreValType.I64 => 0x7Eu8
+        CoreValType.F32 => 0x7Du8
+        CoreValType.F64 => 0x7Cu8
+        CoreValType.V128 => 0x7Bu8
+        CoreValType.FuncRef => 0x70u8
+        CoreValType.ExternRef => 0x6Fu8
+    }
+}
+
+/// Builder for a standard Core WebAssembly 1.0 binary module (`\0asm\x01\x00\x00\x00`).
+pub struct CoreModuleBuilder {
+    priv types: Vec<CoreFuncType> = [],
+    priv imports: Vec<Vec<u8>> = [],
+    priv imported_funcs: u32 = 0u32,
+    priv funcs: Vec<u32> = [],
+    priv tables: Vec<Vec<u8>> = [],
+    priv memories: Vec<Vec<u8>> = [],
+    priv exports: Vec<Vec<u8>> = [],
+    priv elems: Vec<Vec<u8>> = [],
+    priv codes: Vec<Vec<u8>> = [],
+    priv datas: Vec<Vec<u8>> = [],
+}
+
+/// Create a new empty [[CoreModuleBuilder]].
+pub fn CoreModuleBuilder.new() -> CoreModuleBuilder {
+    CoreModuleBuilder {}
+}
+
+/// Add a function type `(params) -> (results)` and return its type index.
+pub fn CoreModuleBuilder.add_type(mut m: CoreModuleBuilder, sig: CoreFuncType) -> u32 {
+    let idx = m.types.len().to_u32()
+    m.types.push(sig.clone())
+    idx
+}
+
+/// Import a core function `(module, name)` with type index `ty_idx` and return its function index.
+pub fn CoreModuleBuilder.import_func(mut m: CoreModuleBuilder, module: str, name: str, ty_idx: u32) -> u32 {
+    let e: Vec<u8> = []
+    push_wasm_str(mut e, module)
+    push_wasm_str(mut e, name)
+    e.push(core_kind_byte(CoreKind.Func))
+    push_u32_leb(mut e, ty_idx)
+    m.imports.push(e)
+    let idx = m.imported_funcs
+    m.imported_funcs += 1u32
+    idx
+}
+
+/// Import a `funcref` table `(module, name)` with `min`..=`max` limits.
+pub fn CoreModuleBuilder.import_funcref_table(mut m: CoreModuleBuilder, module: str, name: str, min: u32, max: u32) {
+    let e: Vec<u8> = []
+    push_wasm_str(mut e, module)
+    push_wasm_str(mut e, name)
+    e.push(core_kind_byte(CoreKind.Table))
+    e.push(0x70u8) // funcref
+    e.push(0x01u8) // has max
+    push_u32_leb(mut e, min)
+    push_u32_leb(mut e, max)
+    m.imports.push(e)
+}
+
+/// Define a `funcref` table with `min`..=`max` limits and return its table index.
+pub fn CoreModuleBuilder.add_funcref_table(mut m: CoreModuleBuilder, min: u32, max: u32) -> u32 {
+    let idx = m.tables.len().to_u32()
+    let e: Vec<u8> = [0x70u8, 0x01u8]
+    push_u32_leb(mut e, min)
+    push_u32_leb(mut e, max)
+    m.tables.push(e)
+    idx
+}
+
+/// Define a linear memory with `min_pages` initial pages and return its memory index.
+priv fn core_module_add_memory(mut m: CoreModuleBuilder, min_pages: u32) -> u32 {
+    let idx = m.memories.len().to_u32()
+    let e: Vec<u8> = [0x00u8]
+    push_u32_leb(mut e, min_pages)
+    m.memories.push(e)
+    idx
+}
+
+/// Define a function of type `ty_idx` with raw body `body` (locals + instructions + `0x0B`),
+/// returning its core function index (accounting for imported functions).
+pub fn CoreModuleBuilder.add_func(mut m: CoreModuleBuilder, ty_idx: u32, body: [u8]) -> u32 {
+    let idx = m.imported_funcs + m.funcs.len().to_u32()
+    m.funcs.push(ty_idx)
+    let copy: Vec<u8> = []
+    for b in body { copy.push(b) }
+    m.codes.push(copy)
+    idx
+}
+
+/// Export `(name, kind, idx)`.
+pub fn CoreModuleBuilder.add_export(mut m: CoreModuleBuilder, name: str, kind: CoreKind, idx: u32) {
+    let e: Vec<u8> = []
+    push_wasm_str(mut e, name)
+    e.push(core_kind_byte(kind))
+    push_u32_leb(mut e, idx)
+    m.exports.push(e)
+}
+
+/// Add an active `elem` segment initializing table 0 at `offset` with `func_indices`.
+pub fn CoreModuleBuilder.add_active_elem(mut m: CoreModuleBuilder, offset: i32, func_indices: [u32]) {
+    let e: Vec<u8> = [0x00u8, 0x41u8] // table 0, i32.const
+    push_i32_sleb(mut e, offset)
+    e.push(0x0Bu8) // end offset expr
+    push_u32_leb(mut e, func_indices.len().to_u32())
+    for fi in func_indices { push_u32_leb(mut e, fi) }
+    m.elems.push(e)
+}
+
+/// Add an active `data` segment initializing memory 0 at `offset` with `bytes`.
+pub fn CoreModuleBuilder.add_active_data(mut m: CoreModuleBuilder, offset: i32, bytes: [u8]) {
+    let e: Vec<u8> = [0x00u8, 0x41u8] // memory 0, i32.const
+    push_i32_sleb(mut e, offset)
+    e.push(0x0Bu8)
+    push_u32_leb(mut e, bytes.len().to_u32())
+    for b in bytes { e.push(b) }
+    m.datas.push(e)
+}
+
+/// Encode the complete Core WebAssembly binary module.
+pub fn CoreModuleBuilder.finish(m: CoreModuleBuilder) -> Vec<u8> {
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    if m.types.len() > 0u64 {
+        let body: Vec<u8> = []
+        for sig in m.types {
+            body.push(0x60u8)
+            push_u32_leb(mut body, sig.params.len().to_u32())
+            for p in sig.params { body.push(core_valtype_byte(p)) }
+            push_u32_leb(mut body, sig.results.len().to_u32())
+            for r in sig.results { body.push(core_valtype_byte(r)) }
+        }
+        push_vec_section(mut out, 1u8, m.types.len().to_u32(), body[..])
+    }
+    if m.imports.len() > 0u64 {
+        let body: Vec<u8> = []
+        for e in m.imports { for b in e { body.push(b) } }
+        push_vec_section(mut out, 2u8, m.imports.len().to_u32(), body[..])
+    }
+    if m.funcs.len() > 0u64 {
+        let body: Vec<u8> = []
+        for ti in m.funcs { push_u32_leb(mut body, ti) }
+        push_vec_section(mut out, 3u8, m.funcs.len().to_u32(), body[..])
+    }
+    if m.tables.len() > 0u64 {
+        let body: Vec<u8> = []
+        for e in m.tables { for b in e { body.push(b) } }
+        push_vec_section(mut out, 4u8, m.tables.len().to_u32(), body[..])
+    }
+    if m.memories.len() > 0u64 {
+        let body: Vec<u8> = []
+        for e in m.memories { for b in e { body.push(b) } }
+        push_vec_section(mut out, 5u8, m.memories.len().to_u32(), body[..])
+    }
+    if m.exports.len() > 0u64 {
+        let body: Vec<u8> = []
+        for e in m.exports { for b in e { body.push(b) } }
+        push_vec_section(mut out, 7u8, m.exports.len().to_u32(), body[..])
+    }
+    if m.elems.len() > 0u64 {
+        let body: Vec<u8> = []
+        for e in m.elems { for b in e { body.push(b) } }
+        push_vec_section(mut out, 9u8, m.elems.len().to_u32(), body[..])
+    }
+    if m.codes.len() > 0u64 {
+        let body: Vec<u8> = []
+        for c in m.codes {
+            push_u32_leb(mut body, c.len().to_u32())
+            for b in c { body.push(b) }
+        }
+        push_vec_section(mut out, 10u8, m.codes.len().to_u32(), body[..])
+    }
+    if m.datas.len() > 0u64 {
+        let body: Vec<u8> = []
+        for d in m.datas { for b in d { body.push(b) } }
+        push_vec_section(mut out, 11u8, m.datas.len().to_u32(), body[..])
+    }
+    out
+}

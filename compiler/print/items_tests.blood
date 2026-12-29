@@ -499,6 +499,8 @@ test "bundles in needs round-trip and malformed bundles refuse cleanly" {
 test "extern service and @derive impl abi.C marker round-trip cleanly" {
     let (e1, e2) = reprint_with("namespace app; shareable extern service Native { @c_symbol(\"native_init\") fn init(cap: u64) -> i32; fn log(fmt: str, ...arg: u64) -> i32 = \"native_log\"; }", [])?
     assert e2 == e1 && e1.contains("shareable extern service Native") && e1.contains("@c_symbol(\"native_init\")") && e1.contains("...v2: u64") && e1.contains("= \"native_log\";")
+    let (w1, w2) = reprint_with("namespace app; @target(os: \"wasip1\") shareable extern service Wasi { @wasm_import(\"wasi_snapshot_preview1\", \"fd_write\") fn fd_write(fd: u32) -> u32; }", [])?
+    assert w2 == w1 && w1.contains("@target(os: \"wasip1\")") && w1.contains("@wasm_import(\"wasi_snapshot_preview1\", \"fd_write\")")
     let (d1, d2) = reprint_with(
         r#"namespace app; extern service S { @c_symbol("stat$$INODE64") fn stat_p() -> u64; }"#,
         [],
@@ -606,7 +608,7 @@ test "printer prints and round-trips @target on extern services and foreign ops"
     assert m1.contains("@target(os: \"macos\", os: \"windows\") @c_symbol(\"alt\") fn alt(")
     assert blood.codec.encode(mf2.draft.def)? == blood.codec.encode(mf.draft.def)?
 
-    for bad_mask in [0u8, 16u8] {
+    for bad_mask in [0u8, blood.TARGET_OS_MASK + 1u8] {
         let bad = target_mask_service_def(bad_mask)
         assert try { let _ = print(bad, blood.Presentation { name: "app.Bad", docs: "", locals: [], slots: [] })?; false } catch { err => ht_is_malformed(err) }
     }
@@ -616,13 +618,11 @@ test "printer prints and round-trips @target on extern services and foreign ops"
 /// order and round-trips through parse and resolve; `255` prints no attribute, and any other
 /// written mask is refused as malformed.
 test "printer prints every @target mask from TARGET_OS_WORDS in order and round-trips it" {
-    let words: [str; 4] = ["linux", "macos", "windows", "wasm"]
-    let bits: [u8; 4] = [1u8, 2u8, 4u8, 8u8]
     for n in 0..256u64 {
         let mask = n.to_u8()
         let d = target_mask_service_def(mask)
         let p = blood.Presentation { name: "app.S", docs: "", locals: [], slots: [] }
-        if mask == 0 || (mask > 15 && mask != 255) {
+        if mask == 0 || (mask > blood.TARGET_OS_MASK && mask != 255) {
             assert try { let _ = print(d, p)?; false } catch { err => ht_is_malformed(err) }
         } else if mask == 255u8 {
             assert !std.text.contains(print(d, p)?.text, "@target")
@@ -630,10 +630,39 @@ test "printer prints every @target mask from TARGET_OS_WORDS in order and round-
             let text = print(d, p)?.text
             let expected: str = "@target("
             let first = true
-            for i in 0..4 {
-                if (mask & bits[i]) != 0u8 {
+            let base_words: [str; 3] = ["linux", "macos", "windows"]
+            let base_bits: [u8; 3] = [1u8, 2u8, 4u8]
+            for i in 0..3 {
+                if (mask & base_bits[i]) != 0u8 {
                     if !first { expected.push(", ") }
-                    expected.push("os: \"${words[i]}\"")
+                    expected.push("os: \"${base_words[i]}\"")
+                    first = false
+                }
+            }
+            let wb = mask & blood.TARGET_WASM_ALL_MASK
+            if wb == blood.TARGET_WASM_ALL_MASK {
+                if !first { expected.push(", ") }
+                expected.push("os: \"wasm\"")
+                first = false
+            } else {
+                if (wb & blood.TARGET_WASM_FREESTANDING_BIT) != 0u8 {
+                    if !first { expected.push(", ") }
+                    expected.push("os: \"wasm-freestanding\"")
+                    first = false
+                }
+                if (wb & blood.TARGET_WASIP1_BIT) != 0u8 {
+                    if !first { expected.push(", ") }
+                    expected.push("os: \"wasip1\"")
+                    first = false
+                }
+                if (wb & blood.TARGET_WASIP2_BIT) != 0u8 {
+                    if !first { expected.push(", ") }
+                    expected.push("os: \"wasip2\"")
+                    first = false
+                }
+                if (wb & blood.TARGET_WASIP3_BIT) != 0u8 {
+                    if !first { expected.push(", ") }
+                    expected.push("os: \"wasip3\"")
                     first = false
                 }
             }

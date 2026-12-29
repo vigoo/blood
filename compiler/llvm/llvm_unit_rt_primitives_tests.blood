@@ -499,6 +499,59 @@ test "prune_target_blocks folds enum TargetOs for match, is (Temp join), and == 
     }
 }
 
+test "prune_target_blocks folds TargetWasmEnv and enforces @target(os = wasip1) vs freestanding" {
+    let m = empty_module()
+    m.refs = [tcallee(0xC20), tlayout(0xC21)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), BirTypeNode.Enum { def: 1 }]
+    m.enums = [BirEnumDef {
+        def: 1,
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            BirVariantDef { name: "Freestanding", fields: [], field_ranges: [] },
+            BirVariantDef { name: "WasiP1", fields: [], field_ranges: [] },
+        ],
+        group: [],
+    }]
+    let c_p1 = CSignature { symbol: "wasip1_only_fn", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [], target_mask: blood.TARGET_WASIP1_BIT }
+    let c_free = CSignature { symbol: "wasm_free_only_fn", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [], target_mask: blood.TARGET_WASM_FREESTANDING_BIT }
+    let c_native = CSignature { symbol: "native_only_fn", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 1u8 }
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.TargetWasmEnv { dst: 0 }), ir_probe_inst(BirOp.ExtractEnumTag { dst: 1, enum_hash: 1, src: 0 })], term: BirTerminator.Switch { discr: 1, discr_ty: BirScalar.U8, cases: [BirSwitchCase { case: 0, block: 1 }, BirSwitchCase { case: 1, block: 2 }, BirSwitchCase { case: 2, block: 3 }], default_bb: 1 }, loop_origin: Option.None },
+        BirBlock { id: 1, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: c_native, args: [] }), ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 })], term: BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 2, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: c_free, args: [] }), ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], term: BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 3, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: c_p1.clone(), args: [] }), ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 })], term: BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let reg_types: Vec<u32> = [3, 2, 0, 1]
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 1, slots: [], reg_types: reg_types.clone(),
+        blocks: blocks.clone(), uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: Option<str>.None,
+        counted: Option.Some { value: FnOwnership { regs: [no_rc for _ in 0..reg_types.len()], slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }) } for b in blocks] } },
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    for (triple, tgt, want_sym, bad_sym) in [
+        ("x86_64-unknown-linux-gnu", LlvmTarget.X86_64Linux, "@native_only_fn", "@wasip1_only_fn"),
+        ("wasm32-unknown-unknown", LlvmTarget.Wasm32Unknown, "@wasm_free_only_fn", "@wasip1_only_fn"),
+        ("wasm32-wasip1", LlvmTarget.Wasm32Wasi, "@wasip1_only_fn", "@wasm_free_only_fn"),
+    ] {
+        let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+        let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        assert ir.contains(want_sym) && !ir.contains(bad_sym)
+    }
+    // Unguarded wasip1 call must fail on freestanding wasm32-unknown-unknown
+    let unguarded = BirFunction {
+        blocks: [BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: c_p1, args: [] }), ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 })], term: BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None }],
+        counted: Option.None,
+        ..f
+    }
+    let ug_free = unguarded.clone()
+    let rejected = try { prune_target_blocks(mut ug_free, m.types, LlvmTarget.Wasm32Unknown, "wasm32-unknown-unknown")?; false } catch { BodyGap { reason } => reason.contains("wasip1") }
+    assert rejected
+    let ug_p1 = unguarded.clone()
+    prune_target_blocks(mut ug_p1, m.types, LlvmTarget.Wasm32Wasi, "wasm32-wasip1")?
+}
+
 priv fn rtp_free_ir(op: BirOp, bind_rt: bool) -> str fails { BodyGap } {
     let m = empty_module()
     m.refs = [tlayout(1), tcallee(2)]

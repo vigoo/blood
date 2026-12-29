@@ -19,6 +19,7 @@ namespace std.rt;
 /// Invalid UTF-8 bytes decode lossily with `U+FFFD`.
 @overflow(trap)
 pub fn std.rt.arg_at(index: u64) -> Option<str> {
+    if std.os.target() is .Wasm { return std.rt.wasi_arg_at(index) }
     if std.os.target_os() == 2u8 && rt_use_win_cmdline() {
         return rt_win_arg_at(index)
     }
@@ -34,6 +35,7 @@ pub fn std.rt.arg_at(index: u64) -> Option<str> {
 /// refuse it instead of seeing `U+FFFD`.
 @overflow(trap)
 pub fn std.rt.arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
+    if std.os.target() is .Wasm { return std.rt.wasi_arg_bytes_at(index) }
     if std.os.target_os() == 2u8 && rt_use_win_cmdline() {
         if index == std.u64.MAX { return .None }
         return rt_win_token_bytes_at(index + 1u64)
@@ -50,6 +52,7 @@ pub fn std.rt.arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
 /// Never `ENVIRON["_"]`, which names `env` there.
 @overflow(trap)
 pub fn std.rt.arg0_bytes() -> Option<std.bytes.Bytes> {
+    if std.os.target() is .Wasm { return std.rt.wasi_arg0_bytes() }
     if std.os.target_os() == 2u8 && rt_use_win_cmdline() {
         return rt_win_token_bytes_at(0u64)
     }
@@ -133,6 +136,7 @@ priv fn rt_env_name_valid(name: str) -> bool {
 @overflow(trap)
 pub fn std.rt.env_snapshot_var(name: str) -> Option<str> {
     if !rt_env_name_valid(name) { return .None }
+    if std.os.target() is .Wasm { return std.rt.wasi_env_var(name) }
     let fold_ascii: bool = std.os.target_os() == 2u8
     rt_env_snapshot_lookup(rt_env_snapshot_get(), name, fold_ascii)
 }
@@ -143,6 +147,7 @@ pub fn std.rt.env_snapshot_var(name: str) -> Option<str> {
 @overflow(trap)
 pub fn std.rt.env_snapshot_var_bytes(name: str) -> Option<std.bytes.Bytes> {
     if !rt_env_name_valid(name) { return .None }
+    if std.os.target() is .Wasm { return std.rt.wasi_env_var_bytes(name) }
     let fold_ascii: bool = std.os.target_os() == 2u8
     rt_env_snapshot_lookup_bytes(rt_env_snapshot_get(), name, fold_ascii)
 }
@@ -152,6 +157,7 @@ pub fn std.rt.env_snapshot_var_bytes(name: str) -> Option<std.bytes.Bytes> {
 /// hidden per-drive entries `=C:=...`) are skipped.
 @overflow(trap)
 pub fn std.rt.env_snapshot_entries_bytes() -> Vec<std.sys.EnvEntryBytes> {
+    if std.os.target() is .Wasm { return std.rt.wasi_env_vars_bytes() }
     rt_env_snapshot_entries(rt_env_snapshot_get())
 }
 
@@ -161,6 +167,7 @@ pub fn std.rt.env_snapshot_entries_bytes() -> Vec<std.sys.EnvEntryBytes> {
 @overflow(trap)
 pub fn std.rt.env_live_var_bytes(name: str) -> Option<std.bytes.Bytes> {
     if !rt_env_name_valid(name) { return .None }
+    if std.os.target() is .Wasm { return std.rt.wasi_env_var_bytes(name) }
     let fold_ascii: bool = std.os.target_os() == 2u8
     let snap: u64 = rt_env_snapshot_build()
     defer rt_free(snap)
@@ -173,6 +180,7 @@ pub fn std.rt.env_live_var_bytes(name: str) -> Option<std.bytes.Bytes> {
 /// Windows. Entries without `=` or with an empty name (such as `=C:=...`) are skipped.
 @overflow(trap)
 pub fn std.rt.env_live_entries_bytes() -> Vec<std.sys.EnvEntryBytes> {
+    if std.os.target() is .Wasm { return std.rt.wasi_env_vars_bytes() }
     let snap: u64 = rt_env_snapshot_build()
     defer rt_free(snap)
     rt_env_snapshot_entries(snap)

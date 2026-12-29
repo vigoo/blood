@@ -1,0 +1,47 @@
+/// `$shim` and `$fixup` adapter core-module synthesis (mirrors `wit-component`'s cycle breaker).
+///
+/// Breaks the cyclic dependency where imported host functions require the main module's `memory`
+/// and `cabi_realloc`, while the main module requires those imported functions at instantiation time.
+namespace blood.wasm;
+
+/// Synthesize the `$shim` core module: a `funcref` table (`$imports`) plus `0..N-1` indirect-call
+/// trampolines with signatures `sigs`.
+pub fn synthesize_shim_module(sigs: [CoreFuncType]) -> Vec<u8> {
+    let m = CoreModuleBuilder.new()
+    let n = sigs.len().to_u32()
+    let tbl_idx = m.add_funcref_table(n, n)
+    m.add_export("$$imports", CoreKind.Table, tbl_idx)
+    for i in 0..sigs.len() {
+        let ty_idx = m.add_type(sigs[i])
+        let body: Vec<u8> = [0x00u8] // 0 local decls
+        for pi in 0..sigs[i].params.len() {
+            body.push(0x20u8) // local.get
+            push_u32_leb(mut body, pi.to_u32())
+        }
+        body.push(0x41u8) // i32.const i
+        push_i32_sleb(mut body, i.to_i32())
+        body.push(0x11u8) // call_indirect type i table 0
+        push_u32_leb(mut body, ty_idx)
+        push_u32_leb(mut body, 0u32)
+        body.push(0x0Bu8) // end
+        let fidx = m.add_func(ty_idx, body[..])
+        m.add_export("${i}", CoreKind.Func, fidx)
+    }
+    m.finish()
+}
+
+/// Synthesize the `$fixup` core module: imports the `$imports` table and `0..N-1` real lowered
+/// functions, and populates table slots `0..N-1` via an active `elem` segment at offset 0.
+pub fn synthesize_fixup_module(sigs: [CoreFuncType]) -> Vec<u8> {
+    let m = CoreModuleBuilder.new()
+    let n = sigs.len().to_u32()
+    m.import_funcref_table("", "$$imports", n, n)
+    let func_indices: Vec<u32> = []
+    for i in 0..sigs.len() {
+        let ty_idx = m.add_type(sigs[i])
+        let fidx = m.import_func("", "${i}", ty_idx)
+        func_indices.push(fidx)
+    }
+    m.add_active_elem(0i32, func_indices[..])
+    m.finish()
+}

@@ -1,0 +1,144 @@
+/// Tests for WASI Preview 2 (`wasm32-wasip2`) `@wasm_export`, `cabi_realloc` runtime IR,
+/// and `wasi:cli/run@0.2.6#run` entry IR (including real `clang` validation).
+namespace compiler;
+
+test "wasm_export_name_ok, spell/strip, and collision-free LLVM symbol encoding" {
+    assert blood.wasm_export_name_ok("wasi:cli/run@0.2.6#run")
+    assert blood.wasm_export_name_ok("cabi_post_wasi:http/incoming-handler@0.2.6#handle")
+    assert blood.wasm_export_name_ok("[resource-drop]my-res")
+    assert !blood.wasm_export_name_ok("")
+    assert !blood.wasm_export_name_ok("bad\nname")
+    assert !blood.wasm_export_name_ok("bad\rname")
+
+    let spelled = blood.wasm_export_spell("wasi:cli/run@0.2.6#run")
+    assert !blood.export_name_ok(spelled)
+    assert blood.fn_export_name_ok(spelled)
+    assert blood.wasm_export_strip(spelled) == Option.Some("wasi:cli/run@0.2.6#run")
+    assert blood.wasm_export_strip("plain_c_fn") is Option.None
+
+    // Distinct Component Model names with punctuation map to distinct, valid LLVM symbols.
+    let s1 = wasm_export_llvm_sym("a:b")
+    let s2 = wasm_export_llvm_sym("a_b")
+    let s3 = wasm_export_llvm_sym("wasi:cli/run@0.2.6#run")
+    let s4 = wasm_export_llvm_sym("[resource-drop]my-res")
+    assert s1 != s2 && s3 != s4
+    assert s1.starts_with("__bwe_") && s3.starts_with("__bwe_")
+    assert wasm_export_llvm_sym_for(spelled) == s3
+    assert wasm_export_attr_name(spelled) == "wasi:cli/run@0.2.6#run"
+    assert wasm_export_llvm_sym_for("plain_c_fn") == "plain_c_fn"
+}
+
+test "wasm_export resolves, round-trips through codec and printer, and enforces wasm target" {
+    let cases: Vec<str> = [
+        "wasi:cli/run@0.2.6#run",
+        "cabi_post_demo:calc/ops@0.1.0#add",
+        "[resource-drop]counter",
+    ]
+    for wname in cases {
+        let src = "namespace app;\n@wasm_export(\"${wname}\")\npub fn entry() -> i32 { 0i32 }\n"
+        let sf = blood.resolve.resolve_presented(blood.parse(src)?, 0, blood.resolve.spec_names([]))?
+        assert match sf.draft.def.kind {
+            blood.DefKind.Fn { func } =>
+                func.export_name == Option.Some(blood.wasm_export_spell(wname))
+                && func.target_mask == blood.TARGET_WASM_ALL_MASK
+            _ => false
+        }
+        let bytes = blood.codec.encode(sf.draft.def)?
+        assert blood.codec.encode(blood.codec.decode(bytes.view_of())?)? == bytes
+        let printed = blood.print.print(sf.draft.def, blood.Presentation { name: "app.entry", ..sf.presentation })?.text
+        assert printed.contains("@wasm_export(\"${wname}\")")
+        let sf2 = blood.resolve.resolve_presented(blood.parse(printed)?, 0, blood.resolve.spec_names([]))?
+        assert blood.print.print(sf2.draft.def, blood.Presentation { name: "app.entry", ..sf2.presentation })?.text == printed
+    }
+
+    // Explicit `@target(os = "wasip2")` narrows target_mask to TARGET_WASIP2_BIT.
+    let p2_src = "namespace app;\n@target(os = \"wasip2\")\n@wasm_export(\"demo:x/y#f\")\npub fn f() -> i32 { 1i32 }\n"
+    let p2 = blood.resolve.resolve_presented(blood.parse(p2_src)?, 0, blood.resolve.spec_names([]))?
+    assert match p2.draft.def.kind {
+        blood.DefKind.Fn { func } => func.target_mask == blood.TARGET_WASIP2_BIT
+        _ => false
+    }
+
+    // Non-WASM `@target` or empty `@wasm_export` or duplicate export attribute are refused.
+    for bad in [
+        "namespace app;\n@target(os = \"linux\")\n@wasm_export(\"demo:x/y#f\")\npub fn f() -> i32 { 0i32 }\n",
+        "namespace app;\n@wasm_export(\"\")\npub fn f() -> i32 { 0i32 }\n",
+        "namespace app;\n@export(\"c_f\")\n@wasm_export(\"demo:x/y#f\")\npub fn f() -> i32 { 0i32 }\n",
+    ] {
+        let rejected = try {
+            let _ = blood.resolve.resolve_presented(blood.parse(bad)?, 0, blood.resolve.spec_names([]))?
+            false
+        } catch {
+            blood.Rejected { .. } => true
+            blood.Unsupported { .. } => false
+        }
+        assert rejected
+    }
+}
+
+test "Wasm32WasiP2 runtime IR exports cabi_realloc with zero wasi_snapshot_preview1 imports" {
+    let ir = unit_rt_ir(RtInput {
+        target: "wasm32-wasip2",
+        arena_capacity_bytes: 65536u64,
+        unchecked_bounds: false,
+        mode: RtMode.Program,
+    })?
+    assert ir.contains("define ptr @cabi_realloc(ptr %old_ptr, i32 %old_size, i32 %align, i32 %new_size) \"wasm-export-name\"=\"cabi_realloc\"")
+    assert ir.contains("@llvm.used = appending global [1 x ptr] [ptr @cabi_realloc], section \"llvm.metadata\"")
+    assert !ir.contains("wasi_snapshot_preview1")
+    assert !ir.contains("__wasi_fd_write")
+    assert !ir.contains("__wasi_proc_exit")
+}
+
+test "Wasm32WasiP2 entry IR exports wasi:cli/run@0.2.6#run and omits _start" {
+    let w = test_program_entry_wire(TestProgCfg { ret: EntryReturn.ExitCode, arena: EntryArena.Off, process: EntryProcess.Off, flush: TestToggle.Off, trap: TestToggle.Off, caller_site: EntryCallerSite.Off })
+    let es = fixture_fn_syms(w.module, 1)?
+    let blames = test_direct_blames(w.module)?
+    let em = unit_entry_ir_tracked(EntryIrSpec {
+        target: "wasm32-wasip2",
+        rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32WasiP2),
+        arena: EntryArena.Off,
+        arena_pre_adopt: false,
+        process: EntryProcess.Off,
+        buf_flush_sym: Option<UnitSym>.None,
+        const_trap: Option<EntryConstTrap>.None,
+        blames,
+        kind: EntryIrKind.Program {
+            entry_sym: es.fn_sym,
+            entry_blame: es.blame_sym,
+            ret: EntryProgramRet.ExitCode,
+            caller_site: EntryCallerSite.Off,
+        },
+    })?
+    assert em.ir.contains("define i32 @__bwe_wasi_cli_run() \"wasm-export-name\"=\"wasi:cli/run@0.2.6#run\"")
+    assert em.ir.contains("@llvm.used = appending global [1 x ptr] [ptr @__bwe_wasi_cli_run], section \"llvm.metadata\"")
+    assert !em.ir.contains("@_start")
+    assert !em.ir.contains("wasi_snapshot_preview1")
+}
+
+test "Wasm32WasiP3 entry IR exports async-lift wasi:cli/run@0.3.0#run, callback, and task-return" {
+    let w = test_program_entry_wire(TestProgCfg { ret: EntryReturn.ExitCode, arena: EntryArena.Off, process: EntryProcess.Off, flush: TestToggle.Off, trap: TestToggle.Off, caller_site: EntryCallerSite.Off })
+    let es = fixture_fn_syms(w.module, 1)?
+    let blames = test_direct_blames(w.module)?
+    let em = unit_entry_ir_tracked(EntryIrSpec {
+        target: "wasm32-wasip3",
+        rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32WasiP3),
+        arena: EntryArena.Off,
+        arena_pre_adopt: false,
+        process: EntryProcess.Off,
+        buf_flush_sym: Option<UnitSym>.None,
+        const_trap: Option<EntryConstTrap>.None,
+        blames,
+        kind: EntryIrKind.Program {
+            entry_sym: es.fn_sym,
+            entry_blame: es.blame_sym,
+            ret: EntryProgramRet.ExitCode,
+            caller_site: EntryCallerSite.Off,
+        },
+    })?
+    assert em.ir.contains("\"wasm-import-module\"=\"[export]wasi:cli/run@0.3.0\" \"wasm-import-name\"=\"[task-return]run\"")
+    assert em.ir.contains("\"wasm-export-name\"=\"[async-lift]wasi:cli/run@0.3.0#run\"")
+    assert em.ir.contains("\"wasm-export-name\"=\"[callback][async-lift]wasi:cli/run@0.3.0#run\"")
+    assert !em.ir.contains("@_start")
+    assert !em.ir.contains("wasi_snapshot_preview1")
+}

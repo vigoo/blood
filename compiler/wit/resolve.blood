@@ -1,0 +1,932 @@
+/// Multi-document WIT 0.2 resolver (`WitResolve`).
+///
+/// Resolves package names, cross-interface and cross-package `use` imports, `include ... with`
+/// world composition, resource handle types (`own<R>` / `borrow<R>`), and detects cyclic value
+/// type definitions.
+namespace blood.wit;
+
+/// Resolved type expression referencing arena `TypeId`s (`u32`).
+@derive(std.Eq, Copy)
+pub enum ResolvedType {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    S8,
+    S16,
+    S32,
+    S64,
+    F32,
+    F64,
+    Char,
+    String,
+    ErrorContext,
+    Id { id: u32 },
+}
+
+/// Resolved field in a record or function parameter list.
+@derive(std.Eq)
+pub struct ResolvedField {
+    pub name: str,
+    pub ty: ResolvedType,
+}
+
+/// Resolved variant case.
+@derive(std.Eq)
+pub struct ResolvedCase {
+    pub name: str,
+    pub ty: Option<ResolvedType> = Option.None,
+}
+
+/// Resolved kind of an arena type definition.
+@derive(std.Eq)
+pub enum ResolvedTypeDefKind {
+    Record { fields: Vec<ResolvedField> },
+    Variant { cases: Vec<ResolvedCase> },
+    Enum { cases: Vec<str> },
+    Flags { flags: Vec<str> },
+    Resource,
+    List { elem: ResolvedType },
+    FixedList { elem: ResolvedType, len: u32 },
+    Option { elem: ResolvedType },
+    Result { ok: Option<ResolvedType>, err: Option<ResolvedType> },
+    Tuple { elems: Vec<ResolvedType> },
+    Future { elem: Option<ResolvedType> },
+    Stream { elem: Option<ResolvedType> },
+    Map { key: ResolvedType, value: ResolvedType },
+    Own { resource: u32 },
+    Borrow { resource: u32 },
+    Alias { target: ResolvedType },
+}
+
+/// One arena-allocated WIT type definition.
+@derive(std.Eq)
+pub struct ResolvedTypeDef {
+    pub name: Option<str> = Option.None,
+    pub iface: Option<u32> = Option.None,
+    pub kind: ResolvedTypeDefKind,
+}
+
+/// Resolved WIT function signature.
+@derive(std.Eq)
+pub struct ResolvedFunc {
+    pub name: str,
+    pub kind: WitFuncKind = WitFuncKind.Freestanding,
+    pub is_async: bool = false,
+    pub resource: Option<u32> = Option.None,
+    pub params: Vec<ResolvedField> = [],
+    pub result: Option<ResolvedType> = Option.None,
+}
+
+/// Resolved WIT interface.
+@derive(std.Eq)
+pub struct ResolvedInterface {
+    pub pkg: Option<WitPkgName> = Option.None,
+    pub name: str,
+    pub types: Map<str, u32> = Map.new(),
+    pub funcs: Vec<ResolvedFunc> = [],
+}
+
+/// Canonical Component Model name of `iface`: `"ns:pkg/iface@ver"` or `"iface"`.
+pub fn ResolvedInterface.full_name(iface: ResolvedInterface) -> str {
+    match iface.pkg {
+        Option.Some(pk) => match pk.version {
+            Option.Some(v) => "${pk.ns}:${pk.name}/${iface.name}@${v}"
+            Option.None => "${pk.ns}:${pk.name}/${iface.name}"
+        }
+        Option.None => iface.name.clone()
+    }
+}
+
+/// One resolved import or export entry in a world.
+@derive(std.Eq)
+pub enum ResolvedWorldEntry {
+    Interface { id: u32 },
+    Func { func: ResolvedFunc },
+    Type { id: u32 },
+}
+
+/// Resolved WIT world.
+@derive(std.Eq)
+pub struct ResolvedWorld {
+    pub pkg: Option<WitPkgName> = Option.None,
+    pub name: str,
+    pub imports: Vec<(str, ResolvedWorldEntry)> = [],
+    pub exports: Vec<(str, ResolvedWorldEntry)> = [],
+}
+
+/// Canonical Component Model name of `world`: `"ns:pkg/world@ver"` or `"world"`.
+pub fn ResolvedWorld.full_name(w: ResolvedWorld) -> str {
+    match w.pkg {
+        Option.Some(pk) => match pk.version {
+            Option.Some(v) => "${pk.ns}:${pk.name}/${w.name}@${v}"
+            Option.None => "${pk.ns}:${pk.name}/${w.name}"
+        }
+        Option.None => w.name.clone()
+    }
+}
+
+/// Canonical resolved WIT arena containing all types, interfaces, and worlds.
+pub struct WitResolve {
+    pub types: Vec<ResolvedTypeDef> = [],
+    pub interfaces: Vec<ResolvedInterface> = [],
+    pub worlds: Vec<ResolvedWorld> = [],
+}
+
+/// Dealias `ty` through any `ResolvedTypeDefKind.Alias` chain to its underlying `ResolvedType`.
+pub fn WitResolve.dealias(res: WitResolve, ty: ResolvedType) -> ResolvedType {
+    let cur = ty
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        let ResolvedType.Id { id } = cur else { return cur }
+        let idx = id.to_u64()
+        if idx >= res.types.len() { return cur }
+        match res.types[idx].kind {
+            ResolvedTypeDefKind.Alias { target } => { cur = target; guard += 1u64 }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+/// Find an interface by full name (`"ns:pkg/iface@ver"`, `"ns:pkg/iface"`, or `"iface"`).
+pub fn WitResolve.find_interface(res: WitResolve, path: WitPath, cur_pkg: Option<WitPkgName>) -> Option<u32> {
+    let target_pkg: Option<WitPkgName> = match path.pkg {
+        Option.Some(pk) => Option.Some(pk.clone())
+        Option.None => cur_pkg.clone()
+    }
+    for i in 0..res.interfaces.len() {
+        let iface = res.interfaces[i]
+        if iface.name != path.name { continue }
+        match (target_pkg, iface.pkg) {
+            (Option.Some(tp), Option.Some(ip)) => {
+                if tp.ns == ip.ns && tp.name == ip.name {
+                    match (tp.version, ip.version) {
+                        (Option.Some(tv), Option.Some(iv)) => if tv == iv { return Option.Some(i.to_u32()) }
+                        (Option.None, _) | (_, Option.None) => return Option.Some(i.to_u32())
+                    }
+                }
+            }
+            (Option.None, Option.None) => return Option.Some(i.to_u32())
+            _ => ()
+        }
+    }
+    // Fallback: match by short name if target_pkg had no version match.
+    if path.pkg is Option.None {
+        for i in 0..res.interfaces.len() {
+            if res.interfaces[i].name == path.name { return Option.Some(i.to_u32()) }
+        }
+    }
+    Option.None
+}
+
+/// Find a world by full name (`"ns:pkg/world@ver"`, `"ns:pkg/world"`) or short name (`"world"`).
+pub fn WitResolve.find_world(res: WitResolve, name: str) -> Option<u32> {
+    for i in 0..res.worlds.len() {
+        if res.worlds[i].full_name() == name { return Option.Some(i.to_u32()) }
+    }
+    for i in 0..res.worlds.len() {
+        if res.worlds[i].name == name { return Option.Some(i.to_u32()) }
+    }
+    Option.None
+}
+
+/// Find a world by [[WitPath]] relative to `cur_pkg`.
+pub fn WitResolve.find_world_path(res: WitResolve, path: WitPath, cur_pkg: Option<WitPkgName>) -> Option<u32> {
+    let target_pkg: Option<WitPkgName> = match path.pkg {
+        Option.Some(pk) => Option.Some(pk.clone())
+        Option.None => cur_pkg.clone()
+    }
+    for i in 0..res.worlds.len() {
+        let w = res.worlds[i]
+        if w.name != path.name { continue }
+        match (target_pkg, w.pkg) {
+            (Option.Some(tp), Option.Some(wp)) => {
+                if tp.ns == wp.ns && tp.name == wp.name {
+                    match (tp.version, wp.version) {
+                        (Option.Some(tv), Option.Some(wv)) => if tv == wv { return Option.Some(i.to_u32()) }
+                        (Option.None, _) | (_, Option.None) => return Option.Some(i.to_u32())
+                    }
+                }
+            }
+            (Option.None, Option.None) => return Option.Some(i.to_u32())
+            _ => ()
+        }
+    }
+    if path.pkg is Option.None {
+        for i in 0..res.worlds.len() {
+            if res.worlds[i].name == path.name { return Option.Some(i.to_u32()) }
+        }
+    }
+    Option.None
+}
+
+priv fn alloc_anon_type(mut res: WitResolve, kind: ResolvedTypeDefKind) -> ResolvedType {
+    let id = res.types.len().to_u32()
+    res.types.push(ResolvedTypeDef { name: Option.None, iface: Option.None, kind: kind.clone() })
+    ResolvedType.Id { id }
+}
+
+priv fn resolve_ast_type(
+    mut res: WitResolve,
+    scope: Map<str, u32>,
+    ty: WitAstType,
+) -> ResolvedType fails { WitError } {
+    match ty {
+        WitAstType.Bool => ResolvedType.Bool
+        WitAstType.U8 => ResolvedType.U8
+        WitAstType.U16 => ResolvedType.U16
+        WitAstType.U32 => ResolvedType.U32
+        WitAstType.U64 => ResolvedType.U64
+        WitAstType.S8 => ResolvedType.S8
+        WitAstType.S16 => ResolvedType.S16
+        WitAstType.S32 => ResolvedType.S32
+        WitAstType.S64 => ResolvedType.S64
+        WitAstType.F32 => ResolvedType.F32
+        WitAstType.F64 => ResolvedType.F64
+        WitAstType.Char => ResolvedType.Char
+        WitAstType.String => ResolvedType.String
+        WitAstType.ErrorContext => ResolvedType.ErrorContext
+        WitAstType.List { elem } => {
+            let r = resolve_ast_type(mut res, scope, elem)?
+            alloc_anon_type(mut res, ResolvedTypeDefKind.List { elem: r })
+        }
+        WitAstType.FixedList { elem, len } => {
+            let r = resolve_ast_type(mut res, scope, elem)?
+            alloc_anon_type(mut res, ResolvedTypeDefKind.FixedList { elem: r, len })
+        }
+        WitAstType.Option { elem } => {
+            let r = resolve_ast_type(mut res, scope, elem)?
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Option { elem: r })
+        }
+        WitAstType.Result { ok, err } => {
+            let rok: Option<ResolvedType> = match ok {
+                Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?)
+                Option.None => Option.None
+            }
+            let rerr: Option<ResolvedType> = match err {
+                Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?)
+                Option.None => Option.None
+            }
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Result { ok: rok, err: rerr })
+        }
+        WitAstType.Tuple { elems } => {
+            let out: Vec<ResolvedType> = []
+            for e in elems {
+                out.push(resolve_ast_type(mut res, scope, e)?)
+            }
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Tuple { elems: out })
+        }
+        WitAstType.Future { elem } => {
+            let r: Option<ResolvedType> = match elem {
+                Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?)
+                Option.None => Option.None
+            }
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Future { elem: r })
+        }
+        WitAstType.Stream { elem } => {
+            let r: Option<ResolvedType> = match elem {
+                Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?)
+                Option.None => Option.None
+            }
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Stream { elem: r })
+        }
+        WitAstType.Map { key, value } => {
+            let rk = resolve_ast_type(mut res, scope, key)?
+            let rv = resolve_ast_type(mut res, scope, value)?
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Map { key: rk, value: rv })
+        }
+        WitAstType.Own { name } => {
+            let Option.Some(tid) = scope.get_cloned(name) else {
+                fail WitError { message: "unknown resource '${name}' in own<${name}>" }
+            }
+            let rid = resolve_resource_target(res, tid)
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Own { resource: rid })
+        }
+        WitAstType.Borrow { name } => {
+            let Option.Some(tid) = scope.get_cloned(name) else {
+                fail WitError { message: "unknown resource '${name}' in borrow<${name}>" }
+            }
+            let rid = resolve_resource_target(res, tid)
+            alloc_anon_type(mut res, ResolvedTypeDefKind.Borrow { resource: rid })
+        }
+        WitAstType.Named { name } => {
+            let Option.Some(tid) = scope.get_cloned(name) else {
+                fail WitError { message: "unknown WIT type '${name}'" }
+            }
+            // In WIT, a bare resource name in value position means `own<R>`.
+            if res.types[tid.to_u64()].kind is ResolvedTypeDefKind.Resource {
+                return alloc_anon_type(mut res, ResolvedTypeDefKind.Own { resource: tid })
+            }
+            ResolvedType.Id { id: tid }
+        }
+    }
+}
+
+priv fn resolve_ast_func(
+    mut res: WitResolve,
+    scope: Map<str, u32>,
+    f: WitAstFunc,
+) -> ResolvedFunc fails { WitError } {
+    let resource: Option<u32> = if f.resource_name.len() > 0u64 {
+        let Option.Some(rid) = scope.get_cloned(f.resource_name) else {
+            fail WitError { message: "unknown resource '${f.resource_name}' for method '${f.name}'" }
+        }
+        Option.Some(rid)
+    } else {
+        Option.None
+    }
+    let params: Vec<ResolvedField> = []
+    if f.kind is WitFuncKind.Method || f.kind is WitFuncKind.MethodGetter || f.kind is WitFuncKind.MethodSetter {
+        if resource is Option.Some(rid) {
+            let self_ty = alloc_anon_type(mut res, ResolvedTypeDefKind.Borrow { resource: rid })
+            params.push(ResolvedField { name: "self", ty: self_ty })
+        }
+    }
+    for p in f.params {
+        params.push(ResolvedField { name: p.name.clone(), ty: resolve_ast_type(mut res, scope, p.ty)? })
+    }
+    let result: Option<ResolvedType> = match f.result {
+        Option.Some(rt) => Option.Some(resolve_ast_type(mut res, scope, rt)?)
+        Option.None => Option.None
+    }
+    ResolvedFunc { name: f.name.clone(), kind: f.kind, is_async: f.is_async, resource, params, result }
+}
+
+priv fn check_no_type_cycle(res: WitResolve, id: u32, mut visiting: Vec<u8>) fails { WitError } {
+    let idx = id.to_u64()
+    if idx >= res.types.len() { return }
+    if visiting[idx] == 1u8 {
+        fail WitError { message: "cyclic WIT type definition detected" }
+    }
+    if visiting[idx] == 2u8 { return }
+    visiting[idx] = 1u8
+    match res.types[idx].kind {
+        ResolvedTypeDefKind.Record { fields } => {
+            for f in fields {
+                if f.ty is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+            }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ResolvedType.Id { id: cid }) { check_no_type_cycle(res, cid, mut visiting)? }
+            }
+        }
+        ResolvedTypeDefKind.List { elem } | ResolvedTypeDefKind.FixedList { elem, .. } | ResolvedTypeDefKind.Option { elem } => {
+            if elem is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+        }
+        ResolvedTypeDefKind.Future { elem } | ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(ResolvedType.Id { id: cid }) { check_no_type_cycle(res, cid, mut visiting)? }
+        }
+        ResolvedTypeDefKind.Map { key, value } => {
+            if key is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+            if value is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+        }
+        ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(ResolvedType.Id { id: cid }) { check_no_type_cycle(res, cid, mut visiting)? }
+            if err is Option.Some(ResolvedType.Id { id: cid }) { check_no_type_cycle(res, cid, mut visiting)? }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems {
+                if e is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+            }
+        }
+        ResolvedTypeDefKind.Alias { target } => {
+            if target is ResolvedType.Id { id: cid } { check_no_type_cycle(res, cid, mut visiting)? }
+        }
+        ResolvedTypeDefKind.Enum { .. } | ResolvedTypeDefKind.Flags { .. }
+        | ResolvedTypeDefKind.Resource | ResolvedTypeDefKind.Own { .. } | ResolvedTypeDefKind.Borrow { .. } => ()
+    }
+    visiting[idx] = 2u8
+}
+
+priv fn resolve_resource_target(res: WitResolve, tid: u32) -> u32 {
+    let cur = tid
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        let idx = cur.to_u64()
+        if idx >= res.types.len() { return cur }
+        match res.types[idx].kind {
+            ResolvedTypeDefKind.Resource => return cur
+            ResolvedTypeDefKind.Own { resource } => return resource
+            ResolvedTypeDefKind.Borrow { resource } => return resource
+            ResolvedTypeDefKind.Alias { target: ResolvedType.Id { id } } => { cur = id; guard += 1u64 }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+priv fn expand_top_use(path: WitPath, top_uses: Map<str, WitPath>) -> WitPath {
+    let cur = path.clone()
+    let guard: u64 = 0u64
+    while guard < 16u64 {
+        if cur.pkg is Option.Some { return cur }
+        let Option.Some(next) = top_uses.get_cloned(cur.name) else { return cur }
+        cur = next
+        guard += 1u64
+    }
+    cur
+}
+
+priv fn world_has_iface(entries: Vec<(str, ResolvedWorldEntry)>, key: str, iid: u32) -> bool {
+    for (k, e) in entries {
+        if k == key && e is ResolvedWorldEntry.Interface { id } && id == iid { return true }
+    }
+    false
+}
+
+priv fn world_has_type(entries: Vec<(str, ResolvedWorldEntry)>, key: str, tid: u32) -> bool {
+    for (k, e) in entries {
+        if k == key && e is ResolvedWorldEntry.Type { id } && id == tid { return true }
+    }
+    false
+}
+
+priv fn world_has_func(entries: Vec<(str, ResolvedWorldEntry)>, key: str) -> bool {
+    for (k, e) in entries {
+        if k == key && e is ResolvedWorldEntry.Func { .. } { return true }
+    }
+    false
+}
+
+/// Resolve one or more parsed [[WitDocument]]s into a canonical [[WitResolve]] arena.
+pub fn resolve_wit_docs(docs: [WitDocument]) -> WitResolve fails { WitError } {
+    let res = WitResolve {}
+    // Collect all packages (main + nested) from all documents, keeping each package's top-level `use` map.
+    let pkgs: Vec<WitAstPackage> = []
+    let pkg_top_uses: Vec<Map<str, WitPath>> = []
+    for doc in docs {
+        let all_p: Vec<WitAstPackage> = [doc.main.clone()]
+        for np in doc.nested { all_p.push(np.clone()) }
+        for p in all_p {
+            let tu: Map<str, WitPath> = Map.new()
+            for u in p.top_uses {
+                let local = match u.alias { Option.Some(a) => a.clone(), Option.None => u.path.name.clone() }
+                tu.insert(local, u.path.clone())
+            }
+            pkgs.push(p.clone())
+            pkg_top_uses.push(tu)
+        }
+    }
+
+    // Pass 1: register every interface and pre-allocate type slots for all named types.
+    let iface_ast_list: Vec<(Option<WitPkgName>, Map<str, WitPath>, WitAstInterface)> = []
+    for pi in 0..pkgs.len() {
+        let pkg = pkgs[pi]
+        let tu = pkg_top_uses[pi]
+        for iface in pkg.interfaces {
+            let iid = res.interfaces.len().to_u32()
+            let tmap: Map<str, u32> = Map.new()
+            for td in iface.types {
+                let tid = res.types.len().to_u32()
+                let init_kind = match td.kind {
+                    WitAstTypeDefKind.Resource { .. } => ResolvedTypeDefKind.Resource
+                    _ => ResolvedTypeDefKind.Alias { target: ResolvedType.Bool }
+                }
+                res.types.push(ResolvedTypeDef { name: Option.Some(td.name.clone()), iface: Option.Some(iid), kind: init_kind })
+                tmap.insert(td.name.clone(), tid)
+            }
+            res.interfaces.push(ResolvedInterface { pkg: pkg.name.clone(), name: iface.name.clone(), types: tmap, funcs: [] })
+            iface_ast_list.push((pkg.name.clone(), tu.clone(), iface.clone()))
+        }
+    }
+
+    // Pass 2: resolve `use` imports into each interface's type scope (fixed-point for chained `use`).
+    for _round in 0..8u64 {
+        for i in 0..iface_ast_list.len() {
+            let (pkg_opt, tu, ast_iface) = iface_ast_list[i]
+            for u in ast_iface.uses {
+                let target_path = expand_top_use(u.path, tu)
+                let Option.Some(src_iid) = res.find_interface(target_path, pkg_opt) else {
+                    fail WitError { message: "unresolved interface '${u.path.display()}' in use" }
+                }
+                for un in u.names {
+                    let local_name = match un.alias {
+                        Option.Some(a) => a.clone()
+                        Option.None => un.name.clone()
+                    }
+                    if res.interfaces[i].types.get_cloned(local_name) is Option.Some { continue }
+                    if res.interfaces[src_iid.to_u64()].types.get_cloned(un.name) is Option.Some(src_tid) {
+                        res.interfaces[i].types.insert(local_name, src_tid)
+                    }
+                }
+            }
+        }
+    }
+    // Verify all `use` targets resolved.
+    for i in 0..iface_ast_list.len() {
+        let (_, _, ast_iface) = iface_ast_list[i]
+        for u in ast_iface.uses {
+            for un in u.names {
+                let local_name = match un.alias { Option.Some(a) => a.clone(), Option.None => un.name.clone() }
+                if res.interfaces[i].types.get_cloned(local_name) is Option.None {
+                    fail WitError { message: "unknown type '${un.name}' imported from '${u.path.display()}'" }
+                }
+            }
+        }
+    }
+
+    // Pass 3: resolve all type definitions and functions inside each interface.
+    for i in 0..iface_ast_list.len() {
+        let (_, _, ast_iface) = iface_ast_list[i]
+        let scope = res.interfaces[i].types.clone()
+        for td in ast_iface.types {
+            let Option.Some(tid) = scope.get_cloned(td.name) else {
+                fail WitError { message: "internal error: missing pre-registered type '${td.name}'" }
+            }
+            let rkind = match td.kind {
+                WitAstTypeDefKind.Record { fields } => {
+                    let rfields: Vec<ResolvedField> = []
+                    for f in fields {
+                        rfields.push(ResolvedField { name: f.name.clone(), ty: resolve_ast_type(mut res, scope, f.ty)? })
+                    }
+                    ResolvedTypeDefKind.Record { fields: rfields }
+                }
+                WitAstTypeDefKind.Variant { cases } => {
+                    let rcases: Vec<ResolvedCase> = []
+                    for c in cases {
+                        let cty: Option<ResolvedType> = match c.ty {
+                            Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?)
+                            Option.None => Option.None
+                        }
+                        rcases.push(ResolvedCase { name: c.name.clone(), ty: cty })
+                    }
+                    ResolvedTypeDefKind.Variant { cases: rcases }
+                }
+                WitAstTypeDefKind.Enum { cases } => ResolvedTypeDefKind.Enum { cases: cases.clone() }
+                WitAstTypeDefKind.Flags { flags } => ResolvedTypeDefKind.Flags { flags: flags.clone() }
+                WitAstTypeDefKind.Resource { funcs } => {
+                    for rf in funcs {
+                        let resolved_f = resolve_ast_func(mut res, scope, rf)?
+                        res.interfaces[i].funcs.push(resolved_f)
+                    }
+                    ResolvedTypeDefKind.Resource
+                }
+                WitAstTypeDefKind.Alias { target } => {
+                    ResolvedTypeDefKind.Alias { target: resolve_ast_type(mut res, scope, target)? }
+                }
+            }
+            res.types[tid.to_u64()].kind = rkind
+        }
+        for f in ast_iface.funcs {
+            let resolved_f = resolve_ast_func(mut res, scope, f)?
+            res.interfaces[i].funcs.push(resolved_f)
+        }
+    }
+
+    // Pass 4: register all worlds.
+    let world_asts: Vec<(Option<WitPkgName>, Map<str, WitPath>, WitAstWorld)> = []
+    for pi in 0..pkgs.len() {
+        let pkg = pkgs[pi]
+        let tu = pkg_top_uses[pi]
+        for w in pkg.worlds {
+            res.worlds.push(ResolvedWorld { pkg: pkg.name.clone(), name: w.name.clone() })
+            world_asts.push((pkg.name.clone(), tu.clone(), w.clone()))
+        }
+    }
+
+    // Pass 5: resolve each world's types, `use` imports, interfaces, and functions (2-pass for forward refs).
+    for wi in 0..world_asts.len() {
+        let (pkg_opt, tu, aw) = world_asts[wi]
+        let wscope: Map<str, u32> = Map.new()
+
+        // 5a: pre-register all world-level TypeDefs and `use` items so forward references work.
+        for item in aw.items {
+            match item {
+                WitWorldItem.Use { item: u } => {
+                    let target_path = expand_top_use(u.path, tu)
+                    let Option.Some(src_iid) = res.find_interface(target_path, pkg_opt) else {
+                        fail WitError { message: "unresolved interface '${u.path.display()}' in world '${aw.name}'" }
+                    }
+                    for un in u.names {
+                        let local_name = match un.alias { Option.Some(a) => a.clone(), Option.None => un.name.clone() }
+                        let Option.Some(tid) = res.interfaces[src_iid.to_u64()].types.get_cloned(un.name) else {
+                            fail WitError { message: "unknown type '${un.name}' in world '${aw.name}'" }
+                        }
+                        wscope.insert(local_name.clone(), tid)
+                        if !world_has_type(res.worlds[wi].imports, local_name, tid) {
+                            res.worlds[wi].imports.push((local_name, ResolvedWorldEntry.Type { id: tid }))
+                        }
+                    }
+                }
+                WitWorldItem.TypeDef { def: td } => {
+                    let tid = res.types.len().to_u32()
+                    let init_kind = match td.kind {
+                        WitAstTypeDefKind.Resource { .. } => ResolvedTypeDefKind.Resource
+                        _ => ResolvedTypeDefKind.Alias { target: ResolvedType.Bool }
+                    }
+                    res.types.push(ResolvedTypeDef { name: Option.Some(td.name.clone()), iface: Option.None, kind: init_kind })
+                    wscope.insert(td.name.clone(), tid)
+                    res.worlds[wi].imports.push((td.name.clone(), ResolvedWorldEntry.Type { id: tid }))
+                }
+                _ => ()
+            }
+        }
+
+        // 5b: resolve bodies of world-level TypeDefs (including world-level resource methods).
+        for item in aw.items {
+            let WitWorldItem.TypeDef { def: td } = item else { continue }
+            let Option.Some(tid) = wscope.get_cloned(td.name) else { continue }
+            let rkind = match td.kind {
+                WitAstTypeDefKind.Record { fields } => {
+                    let rfields: Vec<ResolvedField> = []
+                    for f in fields { rfields.push(ResolvedField { name: f.name.clone(), ty: resolve_ast_type(mut res, wscope, f.ty)? }) }
+                    ResolvedTypeDefKind.Record { fields: rfields }
+                }
+                WitAstTypeDefKind.Variant { cases } => {
+                    let rcases: Vec<ResolvedCase> = []
+                    for c in cases {
+                        let cty: Option<ResolvedType> = match c.ty { Option.Some(t) => Option.Some(resolve_ast_type(mut res, wscope, t)?), Option.None => Option.None }
+                        rcases.push(ResolvedCase { name: c.name.clone(), ty: cty })
+                    }
+                    ResolvedTypeDefKind.Variant { cases: rcases }
+                }
+                WitAstTypeDefKind.Enum { cases } => ResolvedTypeDefKind.Enum { cases: cases.clone() }
+                WitAstTypeDefKind.Flags { flags } => ResolvedTypeDefKind.Flags { flags: flags.clone() }
+                WitAstTypeDefKind.Resource { funcs } => {
+                    for rf in funcs {
+                        let resolved_f = resolve_ast_func(mut res, wscope, rf)?
+                        let cname = canonical_world_resource_func_name(td.name, resolved_f)
+                        res.worlds[wi].imports.push((cname, ResolvedWorldEntry.Func { func: resolved_f }))
+                    }
+                    ResolvedTypeDefKind.Resource
+                }
+                WitAstTypeDefKind.Alias { target } => ResolvedTypeDefKind.Alias { target: resolve_ast_type(mut res, wscope, target)? }
+            }
+            res.types[tid.to_u64()].kind = rkind
+        }
+
+        // 5c: resolve imports, exports, and inline interfaces.
+        for item in aw.items {
+            match item {
+                WitWorldItem.ImportPath { path } => {
+                    let target_path = expand_top_use(path, tu)
+                    match res.find_interface(target_path, pkg_opt) {
+                        Option.Some(iid) => {
+                            let key = res.interfaces[iid.to_u64()].full_name()
+                            if !world_has_iface(res.worlds[wi].imports, key, iid) {
+                                res.worlds[wi].imports.push((key, ResolvedWorldEntry.Interface { id: iid }))
+                            }
+                        }
+                        Option.None => {
+                            if res.find_world_path(target_path, pkg_opt) is Option.None {
+                                fail WitError { message: "unresolved import interface '${path.display()}' in world '${aw.name}'" }
+                            }
+                        }
+                    }
+                }
+                WitWorldItem.ExportPath { path } => {
+                    let target_path = expand_top_use(path, tu)
+                    match res.find_interface(target_path, pkg_opt) {
+                        Option.Some(iid) => {
+                            let key = res.interfaces[iid.to_u64()].full_name()
+                            if !world_has_iface(res.worlds[wi].exports, key, iid) {
+                                res.worlds[wi].exports.push((key, ResolvedWorldEntry.Interface { id: iid }))
+                            }
+                        }
+                        Option.None => {
+                            if res.find_world_path(target_path, pkg_opt) is Option.None {
+                                fail WitError { message: "unresolved export interface '${path.display()}' in world '${aw.name}'" }
+                            }
+                        }
+                    }
+                }
+                WitWorldItem.ImportFunc { func } => {
+                    let rf = resolve_ast_func(mut res, wscope, func)?
+                    res.worlds[wi].imports.push((rf.name.clone(), ResolvedWorldEntry.Func { func: rf }))
+                }
+                WitWorldItem.ExportFunc { func } => {
+                    let rf = resolve_ast_func(mut res, wscope, func)?
+                    res.worlds[wi].exports.push((rf.name.clone(), ResolvedWorldEntry.Func { func: rf }))
+                }
+                WitWorldItem.ImportInline { iface } => {
+                    let iid = resolve_inline_iface(mut res, pkg_opt, tu, iface, wscope)?
+                    res.worlds[wi].imports.push((res.interfaces[iid.to_u64()].name.clone(), ResolvedWorldEntry.Interface { id: iid }))
+                }
+                WitWorldItem.ExportInline { iface } => {
+                    let iid = resolve_inline_iface(mut res, pkg_opt, tu, iface, wscope)?
+                    res.worlds[wi].exports.push((res.interfaces[iid.to_u64()].name.clone(), ResolvedWorldEntry.Interface { id: iid }))
+                }
+                WitWorldItem.Use { .. } | WitWorldItem.TypeDef { .. } | WitWorldItem.Include { .. } => ()
+            }
+        }
+    }
+
+    // Pass 6: verify no cyclic value types across all interfaces, worlds, and inline interfaces.
+    let visiting: Vec<u8> = Vec.filled(res.types.len(), 0u8)
+    for i in 0..res.types.len() {
+        check_no_type_cycle(res, i.to_u32(), mut visiting)?
+    }
+
+    // Pass 7: fixed-point `include` expansion across worlds (supports arbitrary declaration order,
+    // chained includes, diamond deduplication, and `with { a as b }` renaming including resource methods).
+    for _round in 0..16u64 {
+        let changed = false
+        for wi in 0..world_asts.len() {
+            let (pkg_opt, tu, aw) = world_asts[wi]
+            for item in aw.items {
+                if item is WitWorldItem.Include { path, with_names } {
+                    let target_path = expand_top_use(path, tu)
+                    let Option.Some(src_wi) = res.find_world_path(target_path, pkg_opt) else {
+                        fail WitError { message: "unresolved include world '${path.display()}' in world '${aw.name}'" }
+                    }
+                    if src_wi.to_u64() == wi {
+                        fail WitError { message: "world '${aw.name}' cannot include itself" }
+                    }
+                    let src_imps = res.worlds[src_wi.to_u64()].imports.clone()
+                    let src_exps = res.worlds[src_wi.to_u64()].exports.clone()
+                    for (k, entry) in src_imps {
+                        let renamed = apply_include_rename(k, with_names)
+                        let already = match entry {
+                            ResolvedWorldEntry.Interface { id } => world_has_iface(res.worlds[wi].imports, renamed, id)
+                            ResolvedWorldEntry.Type { id } => world_has_type(res.worlds[wi].imports, renamed, id)
+                            ResolvedWorldEntry.Func { .. } => world_has_func(res.worlds[wi].imports, renamed)
+                        }
+                        if !already {
+                            res.worlds[wi].imports.push((renamed, entry.clone()))
+                            changed = true
+                        }
+                    }
+                    for (k, entry) in src_exps {
+                        let renamed = apply_include_rename(k, with_names)
+                        let already = match entry {
+                            ResolvedWorldEntry.Interface { id } => world_has_iface(res.worlds[wi].exports, renamed, id)
+                            ResolvedWorldEntry.Type { id } => world_has_type(res.worlds[wi].exports, renamed, id)
+                            ResolvedWorldEntry.Func { .. } => world_has_func(res.worlds[wi].exports, renamed)
+                        }
+                        if !already {
+                            res.worlds[wi].exports.push((renamed, entry.clone()))
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    res
+}
+
+priv fn canonical_world_resource_func_name(rname: str, f: ResolvedFunc) -> str {
+    match f.kind {
+        WitFuncKind.Constructor => "[constructor]${rname}"
+        WitFuncKind.Method => "[method]${rname}.${f.name}"
+        WitFuncKind.Static => "[static]${rname}.${f.name}"
+        WitFuncKind.MethodGetter => "[method-get]${rname}.${f.name}"
+        WitFuncKind.MethodSetter => "[method-set]${rname}.${f.name}"
+        WitFuncKind.StaticGetter => "[static-get]${rname}.${f.name}"
+        WitFuncKind.StaticSetter => "[static-set]${rname}.${f.name}"
+        _ => f.name.clone()
+    }
+}
+
+priv fn apply_include_rename(name: str, with_names: Vec<WitIncludeName>) -> str {
+    for r in with_names {
+        if r.name == name { return r.alias.clone() }
+        // Also rename resource method keys (`[constructor]r`, `[method]r.m`, `[static]r.m`) when `r as s` is given.
+        let ctor_pfx = "[constructor]${r.name}"
+        if name == ctor_pfx { return "[constructor]${r.alias}" }
+        let meth_pfx = "[method]${r.name}."
+        if name.starts_with(meth_pfx) {
+            return "[method]${r.alias}.${name[meth_pfx.len()..name.len()]}"
+        }
+        let stat_pfx = "[static]${r.name}."
+        if name.starts_with(stat_pfx) {
+            return "[static]${r.alias}.${name[stat_pfx.len()..name.len()]}"
+        }
+    }
+    name.clone()
+}
+
+priv fn resolve_inline_iface(
+    mut res: WitResolve,
+    pkg_opt: Option<WitPkgName>,
+    tu: Map<str, WitPath>,
+    ast_iface: WitAstInterface,
+    outer_scope: Map<str, u32>,
+) -> u32 fails { WitError } {
+    let iid = res.interfaces.len().to_u32()
+    let scope = outer_scope.clone()
+    for td in ast_iface.types {
+        let tid = res.types.len().to_u32()
+        let init_kind = match td.kind {
+            WitAstTypeDefKind.Resource { .. } => ResolvedTypeDefKind.Resource
+            _ => ResolvedTypeDefKind.Alias { target: ResolvedType.Bool }
+        }
+        res.types.push(ResolvedTypeDef { name: Option.Some(td.name.clone()), iface: Option.Some(iid), kind: init_kind })
+        scope.insert(td.name.clone(), tid)
+    }
+    res.interfaces.push(ResolvedInterface { pkg: Option.None, name: ast_iface.name.clone(), types: scope.clone(), funcs: [] })
+    for u in ast_iface.uses {
+        let target_path = expand_top_use(u.path, tu)
+        let Option.Some(src_iid) = res.find_interface(target_path, pkg_opt) else {
+            fail WitError { message: "unresolved interface '${u.path.display()}'" }
+        }
+        for un in u.names {
+            let local_name = match un.alias { Option.Some(a) => a.clone(), Option.None => un.name.clone() }
+            let Option.Some(tid) = res.interfaces[src_iid.to_u64()].types.get_cloned(un.name) else {
+                fail WitError { message: "unknown type '${un.name}'" }
+            }
+            scope.insert(local_name, tid)
+        }
+    }
+    for td in ast_iface.types {
+        let Option.Some(tid) = scope.get_cloned(td.name) else { continue }
+        let rkind = match td.kind {
+            WitAstTypeDefKind.Record { fields } => {
+                let rfields: Vec<ResolvedField> = []
+                for f in fields { rfields.push(ResolvedField { name: f.name.clone(), ty: resolve_ast_type(mut res, scope, f.ty)? }) }
+                ResolvedTypeDefKind.Record { fields: rfields }
+            }
+            WitAstTypeDefKind.Variant { cases } => {
+                let rcases: Vec<ResolvedCase> = []
+                for c in cases {
+                    let cty: Option<ResolvedType> = match c.ty { Option.Some(t) => Option.Some(resolve_ast_type(mut res, scope, t)?), Option.None => Option.None }
+                    rcases.push(ResolvedCase { name: c.name.clone(), ty: cty })
+                }
+                ResolvedTypeDefKind.Variant { cases: rcases }
+            }
+            WitAstTypeDefKind.Enum { cases } => ResolvedTypeDefKind.Enum { cases: cases.clone() }
+            WitAstTypeDefKind.Flags { flags } => ResolvedTypeDefKind.Flags { flags: flags.clone() }
+            WitAstTypeDefKind.Resource { funcs } => {
+                for rf in funcs { res.interfaces[iid.to_u64()].funcs.push(resolve_ast_func(mut res, scope, rf)?) }
+                ResolvedTypeDefKind.Resource
+            }
+            WitAstTypeDefKind.Alias { target } => ResolvedTypeDefKind.Alias { target: resolve_ast_type(mut res, scope, target)? }
+        }
+        res.types[tid.to_u64()].kind = rkind
+    }
+    for f in ast_iface.funcs {
+        res.interfaces[iid.to_u64()].funcs.push(resolve_ast_func(mut res, scope, f)?)
+    }
+    res.interfaces[iid.to_u64()].types = scope
+    iid
+}
+
+/// Convenience helper: parse and resolve a single `.wit` source string.
+pub fn resolve_wit(src: str) -> WitResolve fails { WitError } {
+    let doc = parse_wit(src)?
+    resolve_wit_docs([doc][..])?
+}
+
+/// Parse and resolve a single `.wit` file, a compiled `.wasm` WebAssembly Component binary,
+/// or a WIT package directory (including `deps/`).
+pub fn resolve_wit_path(path: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+    if path.ends_with(".wasm") {
+        let bytes = std.sys.Fs.read(path)?
+        return decode_component_wit(bytes[..])?
+    }
+    if path.ends_with(".wit") {
+        let src = std.sys.Fs.read_text(path)?
+        return resolve_wit(src)?
+    }
+    resolve_wit_dir(path)?
+}
+
+/// Parse and resolve all `.wit` files in a WIT package directory (including `deps/` subdirectories).
+pub fn resolve_wit_dir(dir: str) -> WitResolve needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+    let docs: Vec<WitDocument> = []
+    collect_wit_docs_in_dir(dir, mut docs)?
+    let deps_dir = "${dir}/deps"
+    if std.sys.Fs.exists(deps_dir)? {
+        let entries = std.sys.Fs.list(deps_dir)?
+        for e in entries {
+            let p = "${deps_dir}/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                collect_wit_docs_in_dir(p, mut docs)?
+            } else if e.name.ends_with(".wit") {
+                let src = std.sys.Fs.read_text(p)?
+                docs.push(parse_wit(src)?)
+            }
+        }
+    }
+    resolve_wit_docs(docs[..])?
+}
+
+priv fn collect_wit_docs_in_dir(dir: str, mut out: Vec<WitDocument>) needs { std.sys.Fs } fails { WitError, std.sys.IoError, std.Malformed } {
+    let entries = std.sys.Fs.list(dir)?
+    let dir_docs: Vec<WitDocument> = []
+    let dir_pkg: Option<WitPkgName> = Option.None
+    for e in entries {
+        if e.name.ends_with(".wit") {
+            let src = std.sys.Fs.read_text("${dir}/${e.name}")?
+            let doc = parse_wit(src)?
+            if doc.main.name is Option.Some(pk) && dir_pkg is Option.None {
+                dir_pkg = Option.Some(pk.clone())
+            }
+            dir_docs.push(doc)
+        }
+    }
+    // In WIT, all `.wit` files in one package directory share the package's `package ns:name@ver;` header.
+    if dir_pkg is Option.Some(pk) {
+        for i in 0..dir_docs.len() {
+            if dir_docs[i].main.name is Option.None {
+                dir_docs[i].main.name = Option.Some(pk.clone())
+            }
+        }
+    }
+    for doc in dir_docs { out.push(doc.clone()) }
+}

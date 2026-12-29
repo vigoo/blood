@@ -1,0 +1,348 @@
+/// Safe, bounds-checked Canonical ABI v2 marshaling primitives for WebAssembly Component Model
+/// bindings and WASI 0.2 (`wasm32-wasip2`).
+///
+/// Owned by `std` so user packages and external libraries can marshal Canonical ABI linear-memory
+/// layouts (strings, lists, records, variants, return areas) with zero `std.Unsafe`.
+namespace std.wasm.cabi;
+
+/// Error raised when lifting invalid Canonical ABI data from linear memory (invalid UTF-8,
+/// out-of-range Unicode scalar `char`, invalid enum discriminant, or out-of-bounds offset).
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    InvalidUtf8,
+    InvalidChar { code: u32 },
+    InvalidBool { raw: u8 },
+    InvalidDiscriminant { tag: u32 },
+    OutOfBounds { off: u64, width: u64, len: u64 },
+}
+
+/// Linear handle owning a Canonical ABI linear-memory allocation (`size` bytes at `base`).
+///
+/// Being `linear`, a `Block` cannot be silently leaked on early return or error: callers must
+/// either release it with [[Block.free]] or hand ownership to the host via
+/// [[Block.into_raw32]] / [[Block.into_raw]].
+pub linear struct Block {
+    priv base: u64,
+    priv len: u64,
+}
+
+/// Bounds-checked view of a Canonical ABI linear-memory region (owned by a `Block` or passed
+/// by the Component Model host).
+@derive(Copy)
+pub struct Slice {
+    priv base: u64,
+    priv len: u64,
+}
+
+/// Allocate `size` bytes aligned to at least `align` (power of two, `<= 16`).
+/// When `size == 0`, returns a non-null aligned sentinel (`base = align, len = 0`) per Canonical ABI.
+pub fn Block.alloc(size: u64, align: u64 = 1u64) -> Block {
+    let a = if align == 0u64 { 1u64 } else { align }
+    Block { base: std.rt.cabi_alloc(size, a), len: size }
+}
+
+/// Allocate `size` zero-initialized bytes aligned to at least `align`.
+pub fn Block.alloc_zeroed(size: u64, align: u64 = 1u64) -> Block {
+    let b = Block.alloc(size, align)
+    for i in 0..size {
+        std.rt.cabi_store_u8(b.base, i, 0u8)
+    }
+    b
+}
+
+/// Full address of this allocation (`u64`; fits in `u32` on `wasm32`).
+@inline
+pub fn Block.addr(b: Block) -> u64 { b.base }
+
+/// 32-bit linear-memory pointer for `wasm32` FFI calls.
+@inline
+pub fn Block.ptr32(b: Block) -> u32 { b.base.to_u32() }
+
+/// Byte length of this allocation.
+@inline
+pub fn Block.len(b: Block) -> u64 { b.len }
+
+/// Borrow a bounds-checked [[Slice]] covering the entire block.
+@inline
+pub fn Block.slice(b: Block) -> Slice { Slice { base: b.base, len: b.len } }
+
+/// Release the owned allocation.
+pub fn Block.free(move b: Block) {
+    let base = b.base
+    let len = b.len
+    let Block { .. } = move b
+    std.rt.cabi_free(base, len)
+}
+
+/// Transfer ownership of this allocation to the caller as `(addr, len)`.
+pub fn Block.into_raw(move b: Block) -> (u64, u64) {
+    let base = b.base
+    let len = b.len
+    let Block { .. } = move b
+    (base, len)
+}
+
+/// Transfer ownership of this allocation to a `wasm32` Component Model host as `(ptr, len)`.
+pub fn Block.into_raw32(move b: Block) -> (u32, u32) {
+    let base = b.base
+    let len = b.len
+    let Block { .. } = move b
+    (base.to_u32(), len.to_u32())
+}
+
+/// Free a raw allocation previously handed to the host (used in `cabi_post_*` cleanup).
+/// Safely ignores `size == 0` sentinel pointers.
+pub fn free_raw(base: u64, size: u64) {
+    std.rt.cabi_free(base, size)
+}
+
+/// Free a 32-bit `wasm32` raw allocation (used in `cabi_post_*` cleanup).
+pub fn free_raw32(ptr: u32, size: u32) {
+    std.rt.cabi_free(ptr.to_u64(), size.to_u64())
+}
+
+/// Construct a bounds-checked view of a host-provided linear-memory region `(base, len)`.
+@inline
+pub fn Slice.from_raw(base: u64, len: u64) -> Slice {
+    Slice { base, len }
+}
+
+/// Construct a bounds-checked view of a `wasm32` host-provided linear-memory region `(ptr, len)`.
+@inline
+pub fn Slice.from_raw32(ptr: u32, len: u32) -> Slice {
+    Slice { base: ptr.to_u64(), len: len.to_u64() }
+}
+
+/// Full address of this view.
+@inline
+pub fn Slice.addr(s: Slice) -> u64 { s.base }
+
+/// Byte length of this view.
+@inline
+pub fn Slice.len(s: Slice) -> u64 { s.len }
+
+/// Sub-slice `[off .. off + sub_len]` checked against `s.len`.
+pub fn Slice.sub(s: Slice, off: u64, sub_len: u64) -> Slice fails { Error } {
+    if off > s.len || sub_len > s.len - off {
+        fail Error.OutOfBounds { off, width: sub_len, len: s.len }
+    }
+    Slice { base: s.base + off, len: sub_len }
+}
+
+priv fn check_bounds(s: Slice, off: u64, width: u64) fails { Error } {
+    if off > s.len || width > s.len - off {
+        fail Error.OutOfBounds { off, width, len: s.len }
+    }
+}
+
+/// Read an unsigned 8-bit integer at byte offset `off`.
+pub fn Slice.read_u8(s: Slice, off: u64) -> u8 fails { Error } {
+    check_bounds(s, off, 1u64)?
+    std.rt.cabi_load_u8(s.base, off)
+}
+
+/// Read a signed 8-bit integer at byte offset `off`.
+pub fn Slice.read_i8(s: Slice, off: u64) -> i8 fails { Error } {
+    s.read_u8(off)?.to_i8()
+}
+
+/// Read a little-endian `u16` at byte offset `off`.
+pub fn Slice.read_u16_le(s: Slice, off: u64) -> u16 fails { Error } {
+    check_bounds(s, off, 2u64)?
+    let b0 = std.rt.cabi_load_u8(s.base, off).to_u16()
+    let b1 = std.rt.cabi_load_u8(s.base, off + 1u64).to_u16()
+    b0 | (b1 << 8u16)
+}
+
+/// Read a little-endian `i16` at byte offset `off`.
+pub fn Slice.read_i16(s: Slice, off: u64) -> i16 fails { Error } {
+    s.read_u16_le(off)?.to_i16()
+}
+
+/// Read a little-endian `u32` at byte offset `off`.
+pub fn Slice.read_u32_le(s: Slice, off: u64) -> u32 fails { Error } {
+    check_bounds(s, off, 4u64)?
+    let b0 = std.rt.cabi_load_u8(s.base, off).to_u32()
+    let b1 = std.rt.cabi_load_u8(s.base, off + 1u64).to_u32()
+    let b2 = std.rt.cabi_load_u8(s.base, off + 2u64).to_u32()
+    let b3 = std.rt.cabi_load_u8(s.base, off + 3u64).to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Read a little-endian `i32` at byte offset `off`.
+pub fn Slice.read_i32(s: Slice, off: u64) -> i32 fails { Error } {
+    s.read_u32_le(off)?.to_i32()
+}
+
+/// Read a little-endian `u64` at byte offset `off`.
+pub fn Slice.read_u64_le(s: Slice, off: u64) -> u64 fails { Error } {
+    check_bounds(s, off, 8u64)?
+    std.rt.cabi_load_u64(s.base, off)
+}
+
+/// Read a little-endian `i64` at byte offset `off`.
+pub fn Slice.read_i64(s: Slice, off: u64) -> i64 fails { Error } {
+    s.read_u64_le(off)?.to_i64()
+}
+
+/// Read a little-endian IEEE 754 `f32` at byte offset `off`.
+pub fn Slice.read_f32(s: Slice, off: u64) -> f32 fails { Error } {
+    std.f32.from_bits(s.read_u32_le(off)?)
+}
+
+/// Read a little-endian IEEE 754 `f64` at byte offset `off`.
+pub fn Slice.read_f64(s: Slice, off: u64) -> f64 fails { Error } {
+    std.f64.from_bits(s.read_u64_le(off)?)
+}
+
+/// Read a Canonical ABI `bool` byte at `off` (`0` = false, non-zero = true per Canonical ABI `load_bool`).
+pub fn Slice.read_bool(s: Slice, off: u64) -> bool fails { Error } {
+    s.read_u8(off)? != 0u8
+}
+
+/// Validate a Unicode scalar value (`0..=0xD7FF` or `0xE000..=0x10FFFF`) per Canonical ABI `char`.
+pub fn validate_char(code: u32) -> u32 fails { Error } {
+    if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+        fail Error.InvalidChar { code }
+    }
+    code
+}
+
+/// Read and validate a Canonical ABI Unicode scalar `char` (`u32`) at byte offset `off`.
+pub fn Slice.read_char(s: Slice, off: u64) -> u32 fails { Error } {
+    validate_char(s.read_u32_le(off)?)?
+}
+
+/// Write an unsigned 8-bit integer at byte offset `off`.
+pub fn Slice.write_u8(s: Slice, off: u64, val: u8) fails { Error } {
+    check_bounds(s, off, 1u64)?
+    std.rt.cabi_store_u8(s.base, off, val)
+}
+
+/// Write a signed 8-bit integer at byte offset `off`.
+pub fn Slice.write_i8(s: Slice, off: u64, val: i8) fails { Error } {
+    s.write_u8(off, val.to_u8())?
+}
+
+/// Write a little-endian `u16` at byte offset `off`.
+pub fn Slice.write_u16(s: Slice, off: u64, val: u16) fails { Error } {
+    check_bounds(s, off, 2u64)?
+    std.rt.cabi_store_u8(s.base, off, (val & 0xFFu16).to_u8())
+    std.rt.cabi_store_u8(s.base, off + 1u64, ((val >> 8u16) & 0xFFu16).to_u8())
+}
+
+/// Write a little-endian `i16` at byte offset `off`.
+pub fn Slice.write_i16(s: Slice, off: u64, val: i16) fails { Error } {
+    s.write_u16(off, val.to_u16())?
+}
+
+/// Write a little-endian `u32` at byte offset `off`.
+pub fn Slice.write_u32(s: Slice, off: u64, val: u32) fails { Error } {
+    check_bounds(s, off, 4u64)?
+    std.rt.cabi_store_u8(s.base, off, (val & 0xFFu32).to_u8())
+    std.rt.cabi_store_u8(s.base, off + 1u64, ((val >> 8u32) & 0xFFu32).to_u8())
+    std.rt.cabi_store_u8(s.base, off + 2u64, ((val >> 16u32) & 0xFFu32).to_u8())
+    std.rt.cabi_store_u8(s.base, off + 3u64, ((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Write a little-endian `i32` at byte offset `off`.
+pub fn Slice.write_i32(s: Slice, off: u64, val: i32) fails { Error } {
+    s.write_u32(off, val.to_u32())?
+}
+
+/// Write a little-endian `u64` at byte offset `off`.
+pub fn Slice.write_u64(s: Slice, off: u64, val: u64) fails { Error } {
+    check_bounds(s, off, 8u64)?
+    std.rt.cabi_store_u64(s.base, off, val)
+}
+
+/// Write a little-endian `i64` at byte offset `off`.
+pub fn Slice.write_i64(s: Slice, off: u64, val: i64) fails { Error } {
+    s.write_u64(off, val.to_u64())?
+}
+
+/// Write a little-endian IEEE 754 `f32` at byte offset `off`.
+pub fn Slice.write_f32(s: Slice, off: u64, val: f32) fails { Error } {
+    s.write_u32(off, std.f32.to_bits(val))?
+}
+
+/// Write a little-endian IEEE 754 `f64` at byte offset `off`.
+pub fn Slice.write_f64(s: Slice, off: u64, val: f64) fails { Error } {
+    s.write_u64(off, std.f64.to_bits(val))?
+}
+
+/// Write a Canonical ABI `bool` (`0u8` or `1u8`) at byte offset `off`.
+pub fn Slice.write_bool(s: Slice, off: u64, val: bool) fails { Error } {
+    s.write_u8(off, if val { 1u8 } else { 0u8 })?
+}
+
+/// Write a validated Unicode scalar `char` (`u32`) at byte offset `off`.
+pub fn Slice.write_char(s: Slice, off: u64, code: u32) fails { Error } {
+    let valid = validate_char(code)?
+    s.write_u32(off, valid)?
+}
+
+/// Lift `len` raw bytes from linear memory at `base` into an owned `Vec<u8>`.
+pub fn lift_bytes_raw(base: u64, len: u64) -> Vec<u8> {
+    if len == 0u64 { return Vec.new() }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(std.rt.cabi_load_u8(base, i))
+    }
+    out
+}
+
+/// Lift `len` raw bytes from `wasm32` linear memory at `ptr` into an owned `Vec<u8>`.
+pub fn lift_bytes(ptr: u32, len: u32) -> Vec<u8> {
+    lift_bytes_raw(ptr.to_u64(), len.to_u64())
+}
+
+/// Lower a byte slice into a freshly allocated [[Block]].
+pub fn lower_bytes(bytes: [u8]) -> Block {
+    let n = bytes.len()
+    let blk = Block.alloc(n, 1u64)
+    for i in 0..n {
+        std.rt.cabi_store_u8(blk.base, i, bytes[i])
+    }
+    blk
+}
+
+/// Lift a UTF-8 string of `len` bytes from linear memory at `base`, validating UTF-8.
+pub fn lift_str_raw(base: u64, len: u64) -> str fails { Error } {
+    if len == 0u64 { return "" }
+    let bytes = lift_bytes_raw(base, len)
+    try { std.text.from_utf8_slice(bytes[..])? } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 {}
+    }
+}
+
+/// Lift a UTF-8 string of `len` bytes from `wasm32` linear memory at `ptr`, validating UTF-8.
+pub fn lift_str(ptr: u32, len: u32) -> str fails { Error } {
+    lift_str_raw(ptr.to_u64(), len.to_u64())?
+}
+
+/// Lower a UTF-8 `str` into a freshly allocated [[Block]].
+pub fn lower_str(s: str) -> Block {
+    let n = s.len()
+    let blk = Block.alloc(n, 1u64)
+    for i in 0..n {
+        std.rt.cabi_store_u8(blk.base, i, s.byte(i))
+    }
+    blk
+}
+
+/// Bit-reinterpret `f32` as `u32` (for Canonical ABI flat variant slot joins).
+@inline
+pub fn f32_to_u32(v: f32) -> u32 { std.f32.to_bits(v) }
+
+/// Bit-reinterpret `u32` as `f32` (for Canonical ABI flat variant slot joins).
+@inline
+pub fn u32_to_f32(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+/// Bit-reinterpret `f64` as `u64` (for Canonical ABI flat variant slot joins).
+@inline
+pub fn f64_to_u64(v: f64) -> u64 { std.f64.to_bits(v) }
+
+/// Bit-reinterpret `u64` as `f64` (for Canonical ABI flat variant slot joins).
+@inline
+pub fn u64_to_f64(bits: u64) -> f64 { std.f64.from_bits(bits) }

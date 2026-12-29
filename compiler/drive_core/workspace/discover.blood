@@ -925,6 +925,9 @@ priv fn discover_program(
     let local_walk_dirs: Vec<str> = []
     let nested_manifests: Vec<str> = []
     let external: Vec<ManifestFile> = []
+    let virtual_files: Map<str, str> = Map.new()
+    let wit_entries: Vec<PkgWitEntry> = []
+    let component_wits: Vec<PkgComponentWit> = []
     for f in found {
         let is_external: bool = pkg_external_dir(f.dir)
         let src = pkg_src(f.dir, f.manifest.src)
@@ -973,12 +976,172 @@ priv fn discover_program(
         } else {
             manifest_files_into(plan, paths, purpose, mut local_claims, mut files)?
         }
+        if disk.is_system() {
+            let pkg_root_phys = if is_external {
+                let .Some(cache) = package_cache else {
+                    fail .Malformed { path: f.dir.clone(), at: "missing resolved package cache" }
+                }
+                pkg_external_tree_dir(cache, f.dir)?
+            } else if pkg_at_root(f.dir) {
+                join_root_rel(clean, "")
+            } else {
+                join_root_rel(clean, f.dir)
+            }
+            let wit_gen_paths: Vec<str> = []
+            if f.manifest.wit.len() > 0u64 {
+                pkg_expand_wit_entries(f, pkg_root_phys, is_external, mut files, mut external, mut virtual_files, mut wit_entries, mut wit_gen_paths)?
+            }
+            if !is_external {
+                pkg_expand_component_bridges(mut disk, clean, f, paths.view_of(), wit_gen_paths.view_of(), mut files, mut virtual_files, mut component_wits)
+            }
+        }
     }
     files.append_move(move external)
     pkg_check_selected_paths(files)?
     unnameable.sort()
     nested_manifests.sort()
     local_walk_dirs.sort()
-    let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, package_cache }
+    let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, package_cache, virtual_files, wit_entries, component_wits }
     (program, lock, local_walk_dirs)
+}
+
+priv fn pkg_expand_component_bridges(
+    mut disk: Disk,
+    clean: str,
+    f: PkgFound,
+    pkg_paths: [str],
+    wit_gen_paths: [str],
+    mut files: Vec<ManifestFile>,
+    mut virtual_files: Map<str, str>,
+    mut component_wits: Vec<PkgComponentWit>,
+) needs { std.os.Libc } {
+    // Fast-path: skip scanning `std` and `compiler` packages (never use `@component_*`).
+    if f.manifest.name == "std" || f.manifest.name == "blood" { return () }
+    let pkg_sources: Vec<(str, str)> = []
+    let saw_comp_attr = false
+    for p in pkg_paths {
+        if p.ends_with("_tests.blood") { continue }
+        let full = join_root_rel(clean, p)
+        let bytes_opt = (try disk_read(mut disk, full)).ok()
+        let Option.Some(bs) = bytes_opt else { continue }
+        let text_opt = (try std.text.from_utf8(bs)).ok()
+        let Option.Some(text) = text_opt else { continue }
+        if text.contains("@component_import") || text.contains("@component_export") || text.contains("@component_resource") {
+            saw_comp_attr = true
+        }
+        pkg_sources.push((p.clone(), text))
+    }
+    for wp in wit_gen_paths {
+        if virtual_files.get_cloned_str(wp) is Option.Some(vtext) {
+            if vtext.contains("@component_export") || vtext.contains("@component_import") {
+                saw_comp_attr = true
+            }
+            pkg_sources.push((wp.clone(), vtext))
+        }
+    }
+    if !saw_comp_attr { return () }
+    let Option.Some(synth) = blood.wit.synthesize_component_from_sources(f.manifest.name, f.manifest.version, pkg_sources[..]) else {
+        return ()
+    }
+    let has_async_op = for iface in synth.resolve.interfaces {
+        let found_a = for f in iface.funcs { if f.is_async { break true } } else { false }
+        if found_a { break true }
+    } else { false }
+    let target_os = if has_async_op || (f.manifest.wit.len() > 0u64 && (f.manifest.wit[0].target == "wasip3" || f.manifest.wit[0].target == "wasm32-wasip3")) {
+        "wasip3"
+    } else {
+        "wasm"
+    }
+    let bridges = blood.wit.generate_component_bridges(synth, target_os)
+    for bi in 0..bridges.len() {
+        let (_, bsrc) = bridges[bi]
+        let vpath = if pkg_at_root(f.dir) { ".wit-gen/bridge_${bi}.blood" } else { "${f.dir}/.wit-gen/bridge_${bi}.blood" }
+        files.push(ManifestFile { path: vpath.clone(), batch: f.manifest.name.clone(), is_test: false })
+        virtual_files.insert(vpath, bsrc.clone())
+    }
+    let wit_text = blood.wit.print_wit(synth.resolve, Option.Some(synth.world_id))
+    let world_name = if synth.world_id.to_u64() < synth.resolve.worlds.len() {
+        synth.resolve.worlds[synth.world_id.to_u64()].name.clone()
+    } else {
+        blood.wit.synth_default_wit_name(f.manifest.name)
+    }
+    component_wits.push(PkgComponentWit {
+        pkg_dir: f.dir.clone(),
+        pkg_name: f.manifest.name.clone(),
+        wit_text,
+        world_name,
+    })
+}
+
+priv fn pkg_expand_wit_entries(
+    f: PkgFound,
+    pkg_root_phys: str,
+    is_external: bool,
+    mut files: Vec<ManifestFile>,
+    mut external: Vec<ManifestFile>,
+    mut virtual_files: Map<str, str>,
+    mut wit_entries: Vec<PkgWitEntry>,
+    mut wit_gen_paths: Vec<str>,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    for wi in 0..f.manifest.wit.len() {
+        let spec = f.manifest.wit[wi]
+        let phys_wit = join_root_rel(pkg_root_phys, spec.path)
+        let wit_res = provide { std.sys.SystemFs } {
+            try { blood.wit.resolve_wit_path(phys_wit)? } catch {
+                blood.wit.WitError { message, offset } => {
+                    let at_msg = if offset > 0u64 { "wit error at byte ${offset}: ${message}" } else { "wit error: ${message}" }
+                    fail WorkspaceFault.Malformed { path: phys_wit.clone(), at: at_msg }
+                }
+                std.sys.IoError { path, .. } => fail WorkspaceFault.Malformed { path: path.clone(), at: "cannot read WIT path '${spec.path}'" }
+                std.Malformed { .. } => fail WorkspaceFault.Malformed { path: phys_wit.clone(), at: "invalid UTF-8 in WIT path '${spec.path}'" }
+            }
+        }
+        let ns = if spec.ns != "" { spec.ns.clone() } else { "${f.manifest.name}.wit" }
+        let target_os = if spec.target == "wasip3" || spec.target == "wasm32-wasip3" { "wasip3" } else { "wasip2" }
+        let opts = blood.wit.BindgenOptions {
+            namespace_name: ns,
+            target_os,
+            priv_raw: true,
+            emit_exports: true,
+            export_layer_services: true,
+        }
+        let gen_src: str = match spec.world {
+            Option.Some(wn) => match wit_res.find_world(wn) {
+                Option.Some(wid) => {
+                    let eff = if spec.invert { blood.wit.invert_wit_world(wit_res, wid) } else { wit_res }
+                    blood.wit.generate_world_bindings_with(eff, wid, opts)
+                }
+                Option.None => {
+                    let avail: Vec<str> = [w.full_name() for w in wit_res.worlds]
+                    fail WorkspaceFault.Malformed {
+                        path: phys_wit.clone(),
+                        at: "world '${wn}' not found in '${spec.path}' (available: ${std.text.join(avail, ", ")})",
+                    }
+                }
+            }
+            Option.None => if wit_res.worlds.len() == 1u64 {
+                let eff = if spec.invert { blood.wit.invert_wit_world(wit_res, 0u32) } else { wit_res }
+                blood.wit.generate_world_bindings_with(eff, 0u32, opts)
+            } else if wit_res.worlds.len() == 0u64 && wit_res.interfaces.len() == 1u64 {
+                blood.wit.generate_interface_bindings_with(wit_res, 0u32, opts)
+            } else {
+                let avail: Vec<str> = [w.full_name() for w in wit_res.worlds]
+                fail WorkspaceFault.Malformed {
+                    path: phys_wit.clone(),
+                    at: "'${spec.path}' defines ${wit_res.worlds.len()} worlds (${std.text.join(avail, ", ")}); set `world:` in package.blood",
+                }
+            }
+        }
+        let vpath = if pkg_at_root(f.dir) { ".wit-gen/wit_${wi}.blood" } else { "${f.dir}/.wit-gen/wit_${wi}.blood" }
+        let vmf = ManifestFile { path: vpath.clone(), batch: f.manifest.name.clone(), is_test: false }
+        if is_external { external.push(vmf) } else { files.push(vmf) }
+        virtual_files.insert(vpath.clone(), gen_src)
+        wit_gen_paths.push(vpath)
+        wit_entries.push(PkgWitEntry {
+            pkg_dir: f.dir.clone(),
+            pkg_name: f.manifest.name.clone(),
+            phys_path: phys_wit,
+            spec: spec.clone(),
+        })
+    }
 }

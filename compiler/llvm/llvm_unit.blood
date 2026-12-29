@@ -196,6 +196,7 @@ priv fn emit_unit_on_target(
     }
     let syms = build_emit_syms(input)
     let m = unit_input_module_owned(mut input, f, self_called)
+    if target is LlvmTarget.Wasm32WasiP3 { wasi_p3_check_unit_suspends(m, input.self_sym.unit_name)? }
     let memo = unit_emit_memo_for(m, target, move syms)
     memo.arena_drops = Option<bool>.Some(true)
     begin_tracking(mut memo, target)
@@ -355,11 +356,14 @@ priv fn emit_unit_body_in(
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
     let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
+    if target is LlvmTarget.Wasm32WasiP3 {
+        wasi_p3_apply_coro_lowering(input, run.ctx.f, m, mut e, mut body_def, mut bodies)?
+    }
     let clmul_attr = push_clmul_unit_bodies(
         mut e, mut run, m, move body_def, ret_sig, run_linkage,
         cdec.all_twins, move clmul_action, mut bodies,
     )?
-    if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
+    if input.function.export_name is .Some(c_name) && (input.function.target_mask & target_mask_bit(target)) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
         let need = unit_export_need(input, run.ctx.f, c_name)?
@@ -380,14 +384,15 @@ priv fn emit_unit_body_in(
         // range, a slice extent, a disjoint-region promise) is the export's trap even when the
         // inner body has none. Under compact wasm32 release it emits the same `(fn_id, expr)` ids
         // directly, and the trap it can raise anchors `@__blood_last_trap_ptr` for the host.
+        let exp_sym = wasm_export_llvm_sym_for(c_name)
         if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
-            record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, e.traps.trap_interns > wrap_interns_before)
+            record_wasm_host_export_demands(mut e.traps, "@$exp_sym", m, mut e.memo, run.ctx.f, run.ops, e.traps.trap_interns > wrap_interns_before)
         }
         if e.md.debug {
-            wrap_ir = attach_export_wrapper_debug(wrap_ir, mut e.md, input.source, c_name)
+            wrap_ir = attach_export_wrapper_debug(wrap_ir, mut e.md, input.source, exp_sym)
         }
-        bodies.push(text_def_row("@$c_name", wrap_ir, false))
-        if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
+        bodies.push(text_def_row("@$exp_sym", wrap_ir, false))
+        if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$exp_sym")) }
     }
     // Pin `@__blood_hot_unwind` through a retained pointer constant in `--dylib` (`RtMode.Shared`)
     // images that publish hot leases so a pre-patch `--export-rt` host fails `dlopen` eagerly

@@ -1,0 +1,172 @@
+/// Backward dataflow liveness analysis across BIR suspend points for stackless continuation lowering.
+///
+/// Reuses Blood's canonical schema-derived [[local_operands]] walker to collect register defs/uses
+/// and slot reads/writes across `f.blocks`, computing exact live-across register and slot sets at
+/// every [[SuspendSite]] plus the set of address-taken slots that must be pinned inside `ContFrame`.
+namespace compiler;
+
+/// Live-across state at one suspend site inside a suspending BIR function.
+pub struct CoroSiteLive {
+    pub site: SuspendCallSite,
+    /// Sorted register IDs defined before this suspend site and used after it.
+    pub live_regs: Vec<u32>,
+    /// Sorted slot IDs live across this suspend site.
+    pub live_slots: Vec<u32>,
+}
+
+/// Complete liveness result for one suspending BIR function.
+pub struct CoroLiveness {
+    pub sites: Vec<CoroSiteLive>,
+    /// Slots whose address is taken and live across at least one suspend point (must live in pinned `ContFrame`).
+    pub pinned_slots: Set<u32>,
+}
+
+priv fn coro_term_reads(term: BirTerminator, mut out: Vec<u32>) {
+    out.clear()
+    match term {
+        BirTerminator.Return { value, .. } => out.push(value)
+        BirTerminator.Branch { cond, .. } => out.push(cond)
+        BirTerminator.Switch { discr, .. } => out.push(discr)
+        BirTerminator.Jump { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+    }
+}
+
+priv fn coro_term_succs(term: BirTerminator, id_to_idx: Map<u32, u64>, mut out: Vec<u64>) {
+    out.clear()
+    match term {
+        BirTerminator.Jump { target } => {
+            if map_get_u64(id_to_idx, target) is Option.Some(i) { out.push(i) }
+        }
+        BirTerminator.Branch { then_bb, else_bb, .. } => {
+            if map_get_u64(id_to_idx, then_bb) is Option.Some(i) { out.push(i) }
+            if map_get_u64(id_to_idx, else_bb) is Option.Some(i) { out.push(i) }
+        }
+        BirTerminator.Switch { cases, default_bb, .. } => {
+            for c in cases {
+                if map_get_u64(id_to_idx, c.block) is Option.Some(i) { out.push(i) }
+            }
+            if map_get_u64(id_to_idx, default_bb) is Option.Some(i) { out.push(i) }
+        }
+        BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+    }
+}
+
+priv fn coro_sorted_vec(s: Set<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in s.items_view() { out.push(v) }
+    out.sort()
+    out
+}
+
+priv fn coro_op_addr_slot(op: BirOp) -> Option<u32> {
+    match op {
+        BirOp.LendPlace { place, .. } => Option.Some(place.root)
+        _ => Option.None
+    }
+}
+
+/// Compute exact live-across registers, live-across slots, and pinned address-taken slots for every
+/// suspend site in `f`.
+priv fn coro_compute_liveness(f: BirFunction, sites: [SuspendSite]) -> CoroLiveness {
+    let nb = f.blocks.len()
+    let id_to_idx: Map<u32, u64> = Map.new()
+    for bi in 0u64..nb { id_to_idx.insert(f.blocks[bi].id, bi) }
+
+    // Collect slots whose address is taken anywhere in `f`.
+    let addr_taken: Set<u32> = Set.new()
+    for bi in 0u64..nb {
+        for inst in f.blocks[bi].insts {
+            if coro_op_addr_slot(inst.op) is Option.Some(s) {
+                let _ = addr_taken.insert(s)
+            }
+        }
+    }
+
+    // Standard backward dataflow liveness for registers and slots.
+    let reg_in: Vec<Set<u32>> = [Set.new() for _ in 0u64..nb]
+    let reg_out: Vec<Set<u32>> = [Set.new() for _ in 0u64..nb]
+    let slot_in: Vec<Set<u32>> = [Set.new() for _ in 0u64..nb]
+    let slot_out: Vec<Set<u32>> = [Set.new() for _ in 0u64..nb]
+    let succs: Vec<u64> = []
+    let treads: Vec<u32> = []
+
+    let changed = true
+    while changed {
+        changed = false
+        let bi = nb
+        while bi > 0u64 {
+            bi -= 1u64
+            let blk = f.blocks[bi]
+            let rout: Set<u32> = Set.new()
+            let sout: Set<u32> = Set.new()
+            coro_term_succs(blk.term, id_to_idx, mut succs)
+            for si in succs {
+                for r in reg_in[si].items_view() { let _ = rout.insert(r) }
+                for s in slot_in[si].items_view() { let _ = sout.insert(s) }
+            }
+            let rcur = rout.clone()
+            let scur = sout.clone()
+            coro_term_reads(blk.term, mut treads)
+            for r in treads { let _ = rcur.insert(r) }
+
+            let ii = blk.insts.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                let ops = local_operands(blk.insts[ii].op)
+                for d in ops.defs { let _ = rcur.remove(d) }
+                for r in ops.reads { let _ = rcur.insert(r) }
+                for s in ops.slots { let _ = scur.insert(s) }
+                for w in ops.writes { let _ = scur.insert(w) }
+            }
+            if rcur.len() != reg_in[bi].len() || rout.len() != reg_out[bi].len()
+                || scur.len() != slot_in[bi].len() || sout.len() != slot_out[bi].len()
+            {
+                reg_in[bi] = rcur
+                reg_out[bi] = rout
+                slot_in[bi] = scur
+                slot_out[bi] = sout
+                changed = true
+            }
+        }
+    }
+
+    // Extract live-across sets right AFTER each suspend instruction (excluding the suspend op's own def).
+    let site_lives: Vec<CoroSiteLive> = []
+    let pinned_slots: Set<u32> = Set.new()
+    for ss in sites {
+        let Option.Some(bi) = map_get_u64(id_to_idx, ss.site.block_id) else {
+            site_lives.push(CoroSiteLive { site: ss.site, live_regs: [], live_slots: [] })
+            continue
+        }
+        let blk = f.blocks[bi]
+        let rcur = reg_out[bi].clone()
+        let scur = slot_out[bi].clone()
+        coro_term_reads(blk.term, mut treads)
+        for r in treads { let _ = rcur.insert(r) }
+
+        let target_ii = ss.site.inst_idx.to_u64()
+        let ii = blk.insts.len()
+        while ii > target_ii + 1u64 {
+            ii -= 1u64
+            let ops = local_operands(blk.insts[ii].op)
+            for d in ops.defs { let _ = rcur.remove(d) }
+            for r in ops.reads { let _ = rcur.insert(r) }
+            for s in ops.slots { let _ = scur.insert(s) }
+            for w in ops.writes { let _ = scur.insert(w) }
+        }
+        // Remove the suspend call's own destination register (it is produced upon resume, not live before).
+        if target_ii < blk.insts.len() {
+            let sops = local_operands(blk.insts[target_ii].op)
+            for d in sops.defs { let _ = rcur.remove(d) }
+        }
+        for s in scur.items_view() {
+            if addr_taken.contains(s) { let _ = pinned_slots.insert(s) }
+        }
+        site_lives.push(CoroSiteLive {
+            site: ss.site,
+            live_regs: coro_sorted_vec(rcur),
+            live_slots: coro_sorted_vec(scur),
+        })
+    }
+    CoroLiveness { sites: site_lives, pinned_slots }
+}

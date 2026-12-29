@@ -194,6 +194,77 @@ pub fn push_lane_decls(
     }
 }
 
+priv fn wasm_import_encode_part(mut out: str, s: str) {
+    let hex: str = "0123456789abcdef"
+    out.push_u64(s.len())
+    out.push("_")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push(s[i..(i + 1)])
+        } else if b == '_' {
+            out.push("__")
+        } else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("_x")
+            out.push(hex[hi..(hi + 1)])
+            out.push(hex[lo..(lo + 1)])
+        }
+    }
+}
+
+/// Collision-free, bijective LLVM IR symbol name for `@wasm_import(mod_name, imp_name)`.
+pub fn wasm_import_llvm_sym(mod_name: str, imp_name: str) -> str {
+    let out: str = "__bwi_"
+    wasm_import_encode_part(mut out, mod_name)
+    out.push("_")
+    wasm_import_encode_part(mut out, imp_name)
+    out
+}
+
+/// Collision-free, bijective LLVM IR symbol name for `@wasm_export(wname)`.
+pub fn wasm_export_llvm_sym(wname: str) -> str {
+    let out: str = "__bwe_"
+    wasm_import_encode_part(mut out, wname)
+    out
+}
+
+/// Internal LLVM IR symbol for an export (`__bwe_<enc>` for `@wasm_export`, verbatim `stored` for `@export`).
+pub fn wasm_export_llvm_sym_for(stored: str) -> str from {} {
+    match blood.wasm_export_strip(stored) {
+        Option.Some(wname) => wasm_export_llvm_sym(wname)
+        Option.None => stored.clone()
+    }
+}
+
+/// Escaped `"wasm-export-name"` attribute value for an export (`ir_escape_attr_str(wname)` for `@wasm_export`).
+pub fn wasm_export_attr_name(stored: str) -> str from {} {
+    match blood.wasm_export_strip(stored) {
+        Option.Some(wname) => ir_escape_attr_str(wname)
+        Option.None => stored.clone()
+    }
+}
+
+/// Escape non-printable, non-ASCII, `\`, and `"` bytes inside an LLVM IR quoted string attribute.
+priv fn ir_escape_attr_str(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b >= 127u8 || b == 92u8 || b == 34u8 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("\\")
+            out.push(hex[hi..(hi + 1)])
+            out.push(hex[lo..(lo + 1)])
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
 pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, sig: CSignature, mut set: Vec<EmitRow>) fails { BodyGap } {
     match sig.ret {
         CRet.NullableCStr => set.push(c_decl("llvm.memset.p0.i64", DECL_MEMSET))
@@ -211,6 +282,23 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
     if needs_b32_trap { set.push(c_decl("llvm.trap", DECL_TRAP)) }
     if sig_has_objc_block(sig) { set.append_move(objc_block_decls(target)) }
     if sig.symbol == "blood_arg" || sig.kind is FfiKind.Indirect || sig.kind is FfiKind.Block { return }
+    if sig.kind is FfiKind.WasmImport {
+        if !target_is_wasm(target) {
+            fail BodyGap { reason: "@wasm_import requires a wasm32 target" }
+        }
+        let Option.Some((mod_name, imp_name)) = blood.wasm_import_parts(sig.symbol) else {
+            fail BodyGap { reason: "malformed @wasm_import symbol: ${sig.symbol}" }
+        }
+        let raw_ext = extern_c_sig(m, mut memo, target, sig)?
+        let sym = wasm_import_llvm_sym(mod_name, imp_name)
+        let emod = ir_escape_attr_str(mod_name)
+        let eimp = ir_escape_attr_str(imp_name)
+        let nw = if raw_ext.attrs.contains("nounwind") { "" } else { " nounwind" }
+        let wi_attrs = "${raw_ext.attrs}${nw} \"wasm-import-module\"=\"${emod}\" \"wasm-import-name\"=\"${eimp}\""
+        let wi_sig = RtCSig { sym: sym.clone(), ret: raw_ext.ret, params: raw_ext.params, attrs: wi_attrs }
+        set.push(user_decl_row("@${sym}", c_sig_decl(wi_sig)))
+        return
+    }
     if sig.kind is FfiKind.Address {
         let addr_sym: str = target_c_symbol_alias(target, sig.symbol) ?? sig.symbol.clone()
         if target_lacks_c_symbol(target, addr_sym) {

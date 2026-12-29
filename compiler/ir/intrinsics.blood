@@ -35,7 +35,7 @@ pub enum Slot { AnyView, AnyMut, AnyMove, Absent, Unit, Text, Byte, Word, Index,
 /// row's own element `T` (including linear `T: ?Discard`). `WrapperOrText` is a struct or `str`,
 /// accepted by `atomic_addr` so runtime helpers can address a `str` slot directly in place.
 @derive(Copy)
-pub enum Want { Unit, Bool, Index, Word { bits: u8 }, IWord { bits: u8 }, Float { bits: u8 }, Num, Int, Uint, Lanes, Scalar, Sized, Text, Bytes, ByteText, ByteSlice, SliceText, ByteBuf, Buf, Slice, PlainSlice, PlacedSlice, Elem, Array, Simd, SimdMask, MaskBits, Parts, Cell, Atom, AtomFlag, Lent, Wrapper, WrapperOrText, Inner, Order, TargetOsEnum, Placed, CellValue, Nanos, Coordinator, SimdAny, ResultUnitT, SlicePair }
+pub enum Want { Unit, Bool, Index, Word { bits: u8 }, IWord { bits: u8 }, Float { bits: u8 }, Num, Int, Uint, Lanes, Scalar, Sized, Text, Bytes, ByteText, ByteSlice, SliceText, ByteBuf, Buf, Slice, PlainSlice, PlacedSlice, Elem, Array, Simd, SimdMask, MaskBits, Parts, Cell, Atom, AtomFlag, Lent, Wrapper, WrapperOrText, Inner, Order, TargetOsEnum, TargetWasmEnvEnum, Placed, CellValue, Nanos, Coordinator, SimdAny, ResultUnitT, SlicePair }
 
 
 /// One registry row, named by the id its Core op text writes: `blood.Name` prints the variant
@@ -283,6 +283,11 @@ pub enum IntrinsicId {
     /// Reinterprets the raw little-endian bits of a numeric `simd<S, M>` as an equal-width numeric
     /// `simd<D, N>` (power-of-two lane counts in `1..=64`). Appended after `SimdFromBitmask`.
     SimdBitcast,
+    /// The target's WebAssembly environment: `0` non-WASM, `1` freestanding, `2` WASI P1.
+    /// Appended after `SimdBitcast` so existing `IntrinsicId` wire ordinals stay unchanged.
+    TargetWasmEnv,
+    /// The target's WebAssembly environment as a typed `std.os.WasmEnv` enum.
+    TargetWasmEnvEnum,
 }
 
 pub struct Row {
@@ -495,6 +500,8 @@ priv const ROW_RT_ROOT_ADDR: Row = Row { id: IntrinsicId.RtRootAddr, total: true
 priv const ROW_RT_TLS_ADDR: Row = Row { id: IntrinsicId.RtTlsAddr, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: Want.Index }
 priv const ROW_CURRENT_TID: Row = Row { id: IntrinsicId.CurrentTid, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [], types: [], ret: Want.Index }
 priv const ROW_TARGET_OS: Row = Row { id: IntrinsicId.TargetOs, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.Word { bits: 8 } }
+priv const ROW_TARGET_WASM_ENV: Row = Row { id: IntrinsicId.TargetWasmEnv, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.Word { bits: 8 } }
+priv const ROW_TARGET_WASM_ENV_ENUM: Row = Row { id: IntrinsicId.TargetWasmEnvEnum, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.TargetWasmEnvEnum }
 priv const ROW_TYPE_ID_LO: Row = Row { id: IntrinsicId.TypeIdLo, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.Index }
 priv const ROW_TYPE_ID_HI: Row = Row { id: IntrinsicId.TypeIdHi, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.Index }
 priv const ROW_STATE_ABI_LO: Row = Row { id: IntrinsicId.StateAbiLo, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.Index }
@@ -573,7 +580,7 @@ priv const ROW_CRC32C_RAW_U64: Row = Row { id: .Crc32cRawU64, total: true, deter
 priv const ROW_SIMD_FROM_BITMASK: Row = Row { id: .SimdFromBitmask, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.MaskBits], ret: .SimdMask }
 priv const ROW_SIMD_BITCAST: Row = Row { id: .SimdBitcast, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.SimdAny], ret: .SimdAny }
 
-pub const ROWS: [Row; 182] = [
+pub const ROWS: [Row; 184] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -611,6 +618,8 @@ pub const ROWS: [Row; 182] = [
     ROW_COMPRESS_BITS, ROW_EXPAND_BITS, ROW_CRC32C_RAW_U64,
     ROW_SIMD_FROM_BITMASK,
     ROW_SIMD_BITCAST,
+    ROW_TARGET_WASM_ENV,
+    ROW_TARGET_WASM_ENV_ENUM,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -628,11 +637,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 182] = {
-    let out: [u64; 182] = [0; 182]
+priv const ROW_META: [u64; 184] = {
+    let out: [u64; 184] = [0; 184]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..182 {
+    for k in 0..184 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -662,8 +671,8 @@ priv const ROW_META: [u64; 182] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 182] = {
-    let out: [IntrinsicId; 182] = [.SizeOf; 182]
+priv const ROW_IDS: [IntrinsicId; 184] = {
+    let out: [IntrinsicId; 184] = [.SizeOf; 184]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -728,7 +737,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         IntrinsicId.SimdSatSub => ROW_SIMD_SAT_SUB, IntrinsicId.SimdReduceAdd => ROW_SIMD_REDUCE_ADD, IntrinsicId.SimdPopcount => ROW_SIMD_POPCOUNT,
         IntrinsicId.CryptoSha256Blocks => ROW_CRYPTO_SHA256_BLOCKS, IntrinsicId.RtJobParts => ROW_RT_JOB_PARTS, IntrinsicId.RtBufFromParts => ROW_RT_BUF_FROM_PARTS,
         IntrinsicId.SimdStoreSlice => ROW_SIMD_STORE_SLICE, IntrinsicId.RtRootAddr => ROW_RT_ROOT_ADDR, IntrinsicId.RtTlsAddr => ROW_RT_TLS_ADDR,
-        IntrinsicId.CurrentTid => ROW_CURRENT_TID, IntrinsicId.TargetOs => ROW_TARGET_OS, IntrinsicId.TypeIdLo => ROW_TYPE_ID_LO,
+        IntrinsicId.CurrentTid => ROW_CURRENT_TID, IntrinsicId.TargetOs => ROW_TARGET_OS, IntrinsicId.TargetWasmEnv => ROW_TARGET_WASM_ENV, IntrinsicId.TargetWasmEnvEnum => ROW_TARGET_WASM_ENV_ENUM, IntrinsicId.TypeIdLo => ROW_TYPE_ID_LO,
         IntrinsicId.TypeIdHi => ROW_TYPE_ID_HI, IntrinsicId.StateAbiLo => ROW_STATE_ABI_LO, IntrinsicId.StateAbiHi => ROW_STATE_ABI_HI,
         IntrinsicId.RtSlicePtr => ROW_RT_SLICE_PTR, IntrinsicId.RtSliceMutAt => ROW_RT_SLICE_MUT_AT,
         IntrinsicId.TargetOsEnum => ROW_TARGET_OS_ENUM, IntrinsicId.SimdUdot => ROW_SIMD_UDOT,
@@ -896,6 +905,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "rt_free_guarded" => Option.Some(IntrinsicId.RtFreeGuarded), "rt_slice_mut_at" => Option.Some(IntrinsicId.RtSliceMutAt),
             "fork_read_token" => .Some(.ForkReadToken),
             "simd_from_array" => Option.Some(IntrinsicId.SimdFromArray), "simd_load_slice" => Option.Some(IntrinsicId.SimdLoadSlice), "simd_reduce_add" => Option.Some(IntrinsicId.SimdReduceAdd),
+            "target_wasm_env" => Option.Some(IntrinsicId.TargetWasmEnv),
             _ => Option.None
         },
         16 => match text {
@@ -926,6 +936,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
         },
         20 => match text {
             "crypto_sha256_blocks" => Option.Some(IntrinsicId.CryptoSha256Blocks),
+            "target_wasm_env_enum" => Option.Some(IntrinsicId.TargetWasmEnvEnum),
             _ => Option.None
         },
         23 => match text {

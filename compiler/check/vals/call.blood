@@ -377,7 +377,7 @@ priv fn v_intrinsic_view_plan(
     let target: Option<(u64, blood.TyId)> = match want {
         .Unit | .Bool | .Index | .Word | .IWord | .Float | .Num | .Int | .Uint
         | .Lanes | .Scalar | .Sized | .Array | .Simd | .SimdMask | .SimdAny | .MaskBits
-        | .Parts | .Atom | .AtomFlag | .Order | .TargetOsEnum | .Nanos => {
+        | .Parts | .Atom | .AtomFlag | .Order | .TargetOsEnum | .TargetWasmEnvEnum | .Nanos => {
             let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
             if depth == 0 { .None } else { .Some((depth, inner)) }
         }

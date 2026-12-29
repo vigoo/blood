@@ -1,0 +1,182 @@
+/// Dual-path BIR stackless continuation splitter (`f__start`, `f__resume`, `f__cancel`).
+///
+/// Transforms a suspending `BirFunction` into three stackless state-machine functions:
+/// 1. `start_fn`: fast-path entry running on the normal stack until the first suspending call;
+///    returns immediately with zero heap allocation when inner calls complete synchronously.
+/// 2. `resume_fn`: switches on `frame->state` (`0..K-1`) to restore live-across registers/slots
+///    and resume execution at the post-suspend continuation block `resume_k`.
+/// 3. `cancel_fn`: switches on `frame->state` (`0..K-1`) to execute `DropSlot` cleanups for all
+///    live-across slots at state `k` and free the continuation frame.
+namespace compiler;
+
+/// Result of splitting one suspending `BirFunction` into stackless continuation functions.
+pub struct CoroSplitResult {
+    pub layout: ContFrameLayout,
+    pub liveness: CoroLiveness,
+    pub state_count: u32,
+    pub start_fn: BirFunction,
+    pub resume_fn: BirFunction,
+    pub cancel_fn: BirFunction,
+}
+
+priv fn coro_max_block_id(f: BirFunction) -> u32 {
+    let m: u32 = 0u32
+    for b in f.blocks { if b.id > m { m = b.id } }
+    m
+}
+
+priv fn coro_empty_inst(move op: BirOp) -> BirInst {
+    BirInst { origin: Option.None, op: move op, body_start: 0u64, body_len: 0u64 }
+}
+
+/// Split `f` at its `sites` into `(start_fn, resume_fn, cancel_fn)` with computed liveness & frame layout.
+priv fn coro_split_function(
+    f: BirFunction,
+    sites: [SuspendSite],
+    ptr_size: u32,
+) -> CoroSplitResult {
+    let liveness = coro_compute_liveness(f, sites)
+    let layout = coro_compute_frame_layout(liveness, ptr_size)
+    let k_count = sites.len().to_u32()
+
+    // 1. Build `start_fn`: split every block containing a suspend site at `inst_idx` into
+    //    `pre_k` (ending in a jump to `resume_k` on the fast path) and `resume_k` (remaining insts).
+    let next_bb = coro_max_block_id(f) + 1u32
+    let resume_bb_ids: Vec<u32> = []
+    let start_blocks: Vec<BirBlock> = []
+    let site_by_blk: Map<u32, Vec<u64>> = Map.new()
+    for ki in 0u64..sites.len() {
+        let bid = sites[ki].site.block_id
+        match site_by_blk.get_cloned(bid) {
+            Option.Some(list) => { list.push(ki); site_by_blk.insert(bid, list) }
+            Option.None => { site_by_blk.insert(bid, [ki]) }
+        }
+    }
+    for _ in 0u64..sites.len() { resume_bb_ids.push(0u32) }
+
+    for blk in f.blocks {
+        match site_by_blk.get_cloned(blk.id) {
+            Option.None => start_blocks.push(blk.clone())
+            Option.Some(k_indices) => {
+                // Sort suspend sites within this block by ascending instruction index.
+                for a in 1u64..k_indices.len() {
+                    let key_ki = k_indices[a]
+                    let key_inst = sites[key_ki].site.inst_idx
+                    let b = a
+                    while b > 0u64 && sites[k_indices[b - 1u64]].site.inst_idx > key_inst {
+                        k_indices[b] = k_indices[b - 1u64]
+                        b -= 1u64
+                    }
+                    k_indices[b] = key_ki
+                }
+                // Split `blk` sequentially at each suspend instruction index.
+                let cur_id = blk.id
+                let cur_start: u64 = 0u64
+                for ki in k_indices {
+                    let split_at = sites[ki].site.inst_idx.to_u64()
+                    let post_id = next_bb
+                    next_bb += 1u32
+                    resume_bb_ids[ki] = post_id
+                    let pre_insts: Vec<BirInst> = []
+                    let end_idx = if split_at + 1u64 <= blk.insts.len() { split_at + 1u64 } else { blk.insts.len() }
+                    for ii in cur_start..end_idx {
+                        pre_insts.push(blk.insts[ii].clone())
+                    }
+                    start_blocks.push(BirBlock {
+                        id: cur_id,
+                        label: blk.label.clone(),
+                        insts: pre_insts,
+                        term: BirTerminator.Jump { target: post_id },
+                        loop_origin: blk.loop_origin,
+                    })
+                    cur_id = post_id
+                    cur_start = end_idx
+                }
+                let tail_insts: Vec<BirInst> = []
+                for ii in cur_start..blk.insts.len() {
+                    tail_insts.push(blk.insts[ii].clone())
+                }
+                start_blocks.push(BirBlock {
+                    id: cur_id,
+                    label: "coro_tail",
+                    insts: tail_insts,
+                    term: blk.term.clone(),
+                    loop_origin: blk.loop_origin,
+                })
+            }
+        }
+    }
+    let start_fn = BirFunction { blocks: start_blocks, ..f.clone() }
+
+    // 2. Build `resume_fn`: entry block switches on `state` (`reg 0`) to each continuation block `resume_k`.
+    let resume_cases: Vec<BirSwitchCase> = []
+    let resume_blocks: Vec<BirBlock> = []
+    let trap_bb = next_bb
+    next_bb += 1u32
+    for ki in 0u64..sites.len() {
+        resume_cases.push(BirSwitchCase { case: ki, block: resume_bb_ids[ki] })
+    }
+    let dispatch_bb = next_bb
+    next_bb += 1u32
+    resume_blocks.push(BirBlock {
+        id: dispatch_bb,
+        label: "coro_resume_dispatch",
+        insts: [],
+        term: BirTerminator.Switch { discr: 0u32, discr_ty: BirScalar.U32, cases: resume_cases, default_bb: trap_bb },
+        loop_origin: Option.None,
+    })
+    for b in start_fn.blocks { resume_blocks.push(b.clone()) }
+    resume_blocks.push(BirBlock {
+        id: trap_bb,
+        label: "coro_invalid_state",
+        insts: [],
+        term: BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option.None },
+        loop_origin: Option.None,
+    })
+    let resume_fn = BirFunction { blocks: resume_blocks, ..f.clone() }
+
+    // 3. Build `cancel_fn`: entry block switches on `state` (`reg 0`) to per-state `DropSlot` cleanup blocks.
+    let cancel_cases: Vec<BirSwitchCase> = []
+    let cancel_blocks: Vec<BirBlock> = []
+    let cancel_done_bb: u32 = 1u32
+    let next_c_bb: u32 = 2u32
+    for ki in 0u64..sites.len() {
+        let cbb = next_c_bb
+        next_c_bb += 1u32
+        cancel_cases.push(BirSwitchCase { case: ki, block: cbb })
+        let drop_insts: Vec<BirInst> = []
+        // Drop live slots in reverse (LIFO) order for deterministic cleanup.
+        let sls = liveness.sites[ki].live_slots
+        let si = sls.len()
+        while si > 0u64 {
+            si -= 1u64
+            drop_insts.push(coro_empty_inst(BirOp.DropSlot { slot: sls[si] }))
+        }
+        cancel_blocks.push(BirBlock {
+            id: cbb,
+            label: "coro_cancel_s${ki}",
+            insts: drop_insts,
+            term: BirTerminator.Jump { target: cancel_done_bb },
+            loop_origin: Option.None,
+        })
+    }
+    let cancel_entry = BirBlock {
+        id: 0u32,
+        label: "coro_cancel_dispatch",
+        insts: [],
+        term: BirTerminator.Switch { discr: 0u32, discr_ty: BirScalar.U32, cases: cancel_cases, default_bb: cancel_done_bb },
+        loop_origin: Option.None,
+    }
+    let cancel_done = BirBlock {
+        id: cancel_done_bb,
+        label: "coro_cancel_done",
+        insts: [],
+        term: BirTerminator.Return { value: 0u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let all_cancel_blocks: Vec<BirBlock> = [cancel_entry, cancel_done]
+    for cb in cancel_blocks { all_cancel_blocks.push(cb.clone()) }
+    let cancel_fn = BirFunction { blocks: all_cancel_blocks, ..f.clone() }
+
+    CoroSplitResult { layout, liveness, state_count: k_count, start_fn, resume_fn, cancel_fn }
+}

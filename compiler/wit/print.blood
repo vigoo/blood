@@ -1,0 +1,477 @@
+/// Canonical WIT 0.2 / 0.3 pretty-printer (`WitResolve` -> `.wit` text).
+///
+/// Renders any resolved WIT world (single-package or multi-package) into valid, deterministic
+/// `.wit` source text compatible with `blood.wit.resolve_wit` and `wasm-tools`.
+namespace blood.wit;
+
+priv fn print_wit_pkg_name(p: WitPkgName) -> str {
+    let base = "${print_wit_ident(p.ns)}:${print_wit_ident(p.name)}"
+    match p.version {
+        Option.Some(v) => "${base}@${v}"
+        Option.None => base
+    }
+}
+
+priv fn print_wit_iface_full(iface: ResolvedInterface) -> str {
+    match iface.pkg {
+        Option.Some(pk) => {
+            let base = "${print_wit_ident(pk.ns)}:${print_wit_ident(pk.name)}/${print_wit_ident(iface.name)}"
+            match pk.version {
+                Option.Some(v) => "${base}@${v}"
+                Option.None => base
+            }
+        }
+        Option.None => print_wit_ident(iface.name)
+    }
+}
+
+priv fn print_wit_ident(name: str) -> str {
+    if is_wit_kw(name) { "%${name}" } else { name.clone() }
+}
+
+priv fn is_wit_kw(s: str) -> bool {
+    s == "use" || s == "type" || s == "func" || s == "u8" || s == "u16" || s == "u32" || s == "u64"
+        || s == "s8" || s == "s16" || s == "s32" || s == "s64" || s == "f32" || s == "f64"
+        || s == "char" || s == "record" || s == "resource" || s == "own" || s == "borrow"
+        || s == "flags" || s == "variant" || s == "enum" || s == "union" || s == "bool"
+        || s == "string" || s == "option" || s == "result" || s == "future" || s == "stream"
+        || s == "list" || s == "tuple" || s == "as" || s == "from" || s == "static"
+        || s == "interface" || s == "world" || s == "import" || s == "export" || s == "package"
+        || s == "include" || s == "with" || s == "constructor" || s == "async" || s == "error-context"
+}
+
+priv fn print_wit_type_kind(res: WitResolve, kind: ResolvedTypeDefKind, cur_iface: Option<u32>) -> str {
+    match kind {
+        ResolvedTypeDefKind.List { elem } => "list<${print_wit_type(res, elem, cur_iface)}>"
+        ResolvedTypeDefKind.FixedList { elem, len } => "list<${print_wit_type(res, elem, cur_iface)}, ${len}>"
+        ResolvedTypeDefKind.Option { elem } => "option<${print_wit_type(res, elem, cur_iface)}>"
+        ResolvedTypeDefKind.Result { ok, err } => match (ok, err) {
+            (Option.Some(o), Option.Some(e)) => "result<${print_wit_type(res, o, cur_iface)}, ${print_wit_type(res, e, cur_iface)}>"
+            (Option.Some(o), Option.None) => "result<${print_wit_type(res, o, cur_iface)}>"
+            (Option.None, Option.Some(e)) => "result<_, ${print_wit_type(res, e, cur_iface)}>"
+            (Option.None, Option.None) => "result"
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            let parts: Vec<str> = [print_wit_type(res, e, cur_iface) for e in elems]
+            "tuple<${std.text.join(parts, ", ")}>"
+        }
+        ResolvedTypeDefKind.Future { elem } => match elem {
+            Option.Some(e) => "future<${print_wit_type(res, e, cur_iface)}>"
+            Option.None => "future"
+        }
+        ResolvedTypeDefKind.Stream { elem } => match elem {
+            Option.Some(e) => "stream<${print_wit_type(res, e, cur_iface)}>"
+            Option.None => "stream"
+        }
+        ResolvedTypeDefKind.Map { key, value } => "map<${print_wit_type(res, key, cur_iface)}, ${print_wit_type(res, value, cur_iface)}>"
+        ResolvedTypeDefKind.Own { resource } => {
+            let rname = if resource.to_u64() < res.types.len() { res.types[resource.to_u64()].name ?? "res" } else { "res" }
+            "own<${print_wit_ident(rname)}>"
+        }
+        ResolvedTypeDefKind.Borrow { resource } => {
+            let rname = if resource.to_u64() < res.types.len() { res.types[resource.to_u64()].name ?? "res" } else { "res" }
+            "borrow<${print_wit_ident(rname)}>"
+        }
+        ResolvedTypeDefKind.Alias { target } => print_wit_type(res, target, cur_iface)
+        _ => "u32"
+    }
+}
+
+/// Render a `ResolvedType` as WIT type syntax inside `cur_iface`.
+priv fn print_wit_type(res: WitResolve, ty: ResolvedType, cur_iface: Option<u32>) -> str {
+    match ty {
+        ResolvedType.Bool => "bool"
+        ResolvedType.U8 => "u8"
+        ResolvedType.U16 => "u16"
+        ResolvedType.U32 => "u32"
+        ResolvedType.U64 => "u64"
+        ResolvedType.S8 => "s8"
+        ResolvedType.S16 => "s16"
+        ResolvedType.S32 => "s32"
+        ResolvedType.S64 => "s64"
+        ResolvedType.F32 => "f32"
+        ResolvedType.F64 => "f64"
+        ResolvedType.Char => "char"
+        ResolvedType.String => "string"
+        ResolvedType.ErrorContext => "error-context"
+        ResolvedType.Id { id } => {
+            if id.to_u64() >= res.types.len() { return "u32" }
+            let td = res.types[id.to_u64()]
+            if td.name is Option.Some(n) {
+                return print_wit_ident(n)
+            }
+            print_wit_type_kind(res, td.kind, cur_iface)
+        }
+    }
+}
+
+/// Collect cross-interface type references used inside `ty` so `interface` prints `use ...;` lines.
+priv fn collect_foreign_type_refs(
+    res: WitResolve,
+    ty: ResolvedType,
+    cur_iface: u32,
+    mut seen_tids: Set<u32>,
+    mut out: Vec<(u32, str)>,
+) {
+    let ResolvedType.Id { id } = ty else { return () }
+    if id.to_u64() >= res.types.len() { return () }
+    let td = res.types[id.to_u64()]
+    if td.name is Option.Some(n) {
+        if td.iface is Option.Some(owner) && owner != cur_iface {
+            if seen_tids.insert(id) {
+                out.push((owner, n.clone()))
+            }
+            return ()
+        }
+    }
+    match td.kind {
+        ResolvedTypeDefKind.List { elem }
+        | ResolvedTypeDefKind.FixedList { elem, .. }
+        | ResolvedTypeDefKind.Option { elem } => collect_foreign_type_refs(res, elem, cur_iface, mut seen_tids, mut out)
+        ResolvedTypeDefKind.Result { ok, err } => {
+            if ok is Option.Some(o) { collect_foreign_type_refs(res, o, cur_iface, mut seen_tids, mut out) }
+            if err is Option.Some(e) { collect_foreign_type_refs(res, e, cur_iface, mut seen_tids, mut out) }
+        }
+        ResolvedTypeDefKind.Tuple { elems } => {
+            for e in elems { collect_foreign_type_refs(res, e, cur_iface, mut seen_tids, mut out) }
+        }
+        ResolvedTypeDefKind.Future { elem } | ResolvedTypeDefKind.Stream { elem } => {
+            if elem is Option.Some(e) { collect_foreign_type_refs(res, e, cur_iface, mut seen_tids, mut out) }
+        }
+        ResolvedTypeDefKind.Map { key, value } => {
+            collect_foreign_type_refs(res, key, cur_iface, mut seen_tids, mut out)
+            collect_foreign_type_refs(res, value, cur_iface, mut seen_tids, mut out)
+        }
+        ResolvedTypeDefKind.Own { resource } | ResolvedTypeDefKind.Borrow { resource } => {
+            collect_foreign_type_refs(res, ResolvedType.Id { id: resource }, cur_iface, mut seen_tids, mut out)
+        }
+        ResolvedTypeDefKind.Alias { target } => collect_foreign_type_refs(res, target, cur_iface, mut seen_tids, mut out)
+        ResolvedTypeDefKind.Record { fields } => {
+            for f in fields { collect_foreign_type_refs(res, f.ty, cur_iface, mut seen_tids, mut out) }
+        }
+        ResolvedTypeDefKind.Variant { cases } => {
+            for c in cases {
+                if c.ty is Option.Some(ct) { collect_foreign_type_refs(res, ct, cur_iface, mut seen_tids, mut out) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn print_wit_func_sig(res: WitResolve, f: ResolvedFunc, cur_iface: Option<u32>, is_method_or_static: bool) -> str {
+    let params: Vec<str> = []
+    let start_idx: u64 = if is_method_or_static && f.kind is WitFuncKind.Method && f.params.len() > 0u64 && f.params[0].name == "self" {
+        1u64
+    } else {
+        0u64
+    }
+    for pi in start_idx..f.params.len() {
+        let p = f.params[pi]
+        params.push("${print_wit_ident(p.name)}: ${print_wit_type(res, p.ty, cur_iface)}")
+    }
+    let async_kw = if f.is_async { "async " } else { "" }
+    let ret_s = match f.result {
+        Option.Some(rt) => " -> ${print_wit_type(res, rt, cur_iface)}"
+        Option.None => ""
+    }
+    "${async_kw}func(${std.text.join(params, ", ")})${ret_s}"
+}
+
+/// Render one `ResolvedInterface` body indented by `indent`.
+priv fn print_wit_interface(res: WitResolve, iface_id: u32, cur_pkg: Option<WitPkgName>, indent: str, mut out: str) {
+    let iface = res.interfaces[iface_id.to_u64()]
+    out.push("${indent}interface ${print_wit_ident(iface.name)} {\n")
+    let inner = "${indent}    "
+
+    // 1. Emit `use` imports for any types owned by other interfaces (either via Alias entries or referenced in types/funcs).
+    let uses_by_iface: Map<u32, Vec<(str, str)>> = Map.new()
+    let use_iface_order: Vec<u32> = []
+    let seen_use_names = Set.new<str>()
+
+    // First, explicit Alias types in `iface.types` pointing to another interface's named type.
+    for tid in 0..res.types.len() {
+        let td = res.types[tid]
+        if td.iface != Option.Some(iface_id) { continue }
+        if td.kind is ResolvedTypeDefKind.Alias { target: ResolvedType.Id { id: src_id } } {
+            if src_id.to_u64() < res.types.len() {
+                let src = res.types[src_id.to_u64()]
+                if src.iface is Option.Some(src_iface) && src_iface != iface_id && src.name is Option.Some(src_name) {
+                    let local_name = match td.name { Option.Some(ln) => ln.clone(), Option.None => src_name.clone() }
+                    if seen_use_names.insert("${src_iface}:${src_name}:${local_name}") {
+                        if !uses_by_iface.contains(src_iface) {
+                            use_iface_order.push(src_iface)
+                            uses_by_iface.insert(src_iface, [])
+                        }
+                        if uses_by_iface.get_cloned(src_iface) is Option.Some(xs) {
+                            xs.push((src_name.clone(), local_name))
+                            uses_by_iface.insert(src_iface, xs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Second, scan all owned types & funcs for implicit cross-interface references.
+    let seen_tids = Set.new<u32>()
+    let implicit_refs: Vec<(u32, str)> = []
+    for tid in 0..res.types.len() {
+        let td = res.types[tid]
+        if td.iface != Option.Some(iface_id) { continue }
+        if td.kind is ResolvedTypeDefKind.Alias { .. } { continue }
+        collect_foreign_type_refs(res, ResolvedType.Id { id: tid.to_u32() }, iface_id, mut seen_tids, mut implicit_refs)
+    }
+    for f in iface.funcs {
+        for p in f.params { collect_foreign_type_refs(res, p.ty, iface_id, mut seen_tids, mut implicit_refs) }
+        if f.result is Option.Some(rt) { collect_foreign_type_refs(res, rt, iface_id, mut seen_tids, mut implicit_refs) }
+    }
+    for (src_iface, src_name) in implicit_refs {
+        if seen_use_names.insert("${src_iface}:${src_name}:${src_name}") {
+            if !uses_by_iface.contains(src_iface) {
+                use_iface_order.push(src_iface)
+                uses_by_iface.insert(src_iface, [])
+            }
+            if uses_by_iface.get_cloned(src_iface) is Option.Some(xs) {
+                xs.push((src_name.clone(), src_name.clone()))
+                uses_by_iface.insert(src_iface, xs)
+            }
+        }
+    }
+    for src_iface in use_iface_order {
+        let src = res.interfaces[src_iface.to_u64()]
+        let same_pkg = match (cur_pkg, src.pkg) {
+            (Option.Some(a), Option.Some(b)) => a == b
+            (Option.None, Option.None) => true
+            _ => false
+        }
+        let target_path = if same_pkg { print_wit_ident(src.name) } else { src.full_name() }
+        if uses_by_iface.get_cloned(src_iface) is Option.Some(items) {
+            let parts: Vec<str> = []
+            for (orig, alias_n) in items {
+                if orig == alias_n {
+                    parts.push(print_wit_ident(orig))
+                } else {
+                    parts.push("${print_wit_ident(orig)} as ${print_wit_ident(alias_n)}")
+                }
+            }
+            out.push("${inner}use ${target_path}.{${std.text.join(parts, ", ")}};\n")
+        }
+    }
+
+    // 2. Emit type definitions owned by this interface (in deterministic arena order).
+    for tid in 0..res.types.len() {
+        let td = res.types[tid]
+        if td.iface != Option.Some(iface_id) { continue }
+        let Option.Some(tname) = td.name else { continue }
+        match td.kind {
+            ResolvedTypeDefKind.Record { fields } => {
+                out.push("${inner}record ${print_wit_ident(tname)} {\n")
+                for f in fields {
+                    out.push("${inner}    ${print_wit_ident(f.name)}: ${print_wit_type(res, f.ty, Option.Some(iface_id))},\n")
+                }
+                out.push("${inner}}\n")
+            }
+            ResolvedTypeDefKind.Enum { cases } => {
+                out.push("${inner}enum ${print_wit_ident(tname)} {\n")
+                for c in cases {
+                    out.push("${inner}    ${print_wit_ident(c)},\n")
+                }
+                out.push("${inner}}\n")
+            }
+            ResolvedTypeDefKind.Flags { flags } => {
+                out.push("${inner}flags ${print_wit_ident(tname)} {\n")
+                for fl in flags {
+                    out.push("${inner}    ${print_wit_ident(fl)},\n")
+                }
+                out.push("${inner}}\n")
+            }
+            ResolvedTypeDefKind.Variant { cases } => {
+                out.push("${inner}variant ${print_wit_ident(tname)} {\n")
+                for c in cases {
+                    match c.ty {
+                        Option.Some(ct) => out.push("${inner}    ${print_wit_ident(c.name)}(${print_wit_type(res, ct, Option.Some(iface_id))}),\n")
+                        Option.None => out.push("${inner}    ${print_wit_ident(c.name)},\n")
+                    }
+                }
+                out.push("${inner}}\n")
+            }
+            ResolvedTypeDefKind.Resource => {
+                let res_funcs: Vec<ResolvedFunc> = []
+                for f in iface.funcs {
+                    if f.resource == Option.Some(tid.to_u32()) {
+                        res_funcs.push(f.clone())
+                    }
+                }
+                if res_funcs.len() == 0u64 {
+                    out.push("${inner}resource ${print_wit_ident(tname)};\n")
+                } else {
+                    out.push("${inner}resource ${print_wit_ident(tname)} {\n")
+                    for rf in res_funcs {
+                        match rf.kind {
+                            WitFuncKind.Constructor => {
+                                let params: Vec<str> = ["${print_wit_ident(p.name)}: ${print_wit_type(res, p.ty, Option.Some(iface_id))}" for p in rf.params]
+                                out.push("${inner}    constructor(${std.text.join(params, ", ")});\n")
+                            }
+                            WitFuncKind.Method => {
+                                out.push("${inner}    ${print_wit_ident(rf.name)}: ${print_wit_func_sig(res, rf, Option.Some(iface_id), true)};\n")
+                            }
+                            WitFuncKind.Static => {
+                                out.push("${inner}    ${print_wit_ident(rf.name)}: static ${print_wit_func_sig(res, rf, Option.Some(iface_id), true)};\n")
+                            }
+                            _ => ()
+                        }
+                    }
+                    out.push("${inner}}\n")
+                }
+            }
+            ResolvedTypeDefKind.Alias { target } => {
+                // Only emit local `type a = b;` aliases (cross-interface aliases already emitted via `use`).
+                let is_cross = match target {
+                    ResolvedType.Id { id: src_id } if src_id.to_u64() < res.types.len() => {
+                        res.types[src_id.to_u64()].iface != Option.Some(iface_id) && res.types[src_id.to_u64()].name is Option.Some
+                    }
+                    _ => false
+                }
+                if !is_cross {
+                    out.push("${inner}type ${print_wit_ident(tname)} = ${print_wit_type(res, target, Option.Some(iface_id))};\n")
+                }
+            }
+            _ => {
+                out.push("${inner}type ${print_wit_ident(tname)} = ${print_wit_type_kind(res, td.kind, Option.Some(iface_id))};\n")
+            }
+        }
+    }
+
+    // 3. Emit freestanding functions.
+    for f in iface.funcs {
+        if f.kind is WitFuncKind.Freestanding {
+            out.push("${inner}${print_wit_ident(f.name)}: ${print_wit_func_sig(res, f, Option.Some(iface_id), false)};\n")
+        }
+    }
+
+    out.push("${indent}}\n")
+}
+
+/// Render a `WitResolve` (centered on `world_id` when present) as complete, valid `.wit` text.
+///
+/// Groups interfaces into the main package matching the world's package plus nested `package ... { ... }`
+/// blocks for any external packages referenced by the world.
+pub fn print_wit(res: WitResolve, world_id: Option<u32> = Option.None) -> str {
+    let out: str = ""
+    let main_pkg: Option<WitPkgName> = match world_id {
+        Option.Some(wid) if wid.to_u64() < res.worlds.len() => res.worlds[wid.to_u64()].pkg.clone()
+        _ => if res.worlds.len() > 0u64 {
+            res.worlds[0].pkg.clone()
+        } else if res.interfaces.len() > 0u64 {
+            res.interfaces[0].pkg.clone()
+        } else {
+            Option.None
+        }
+    }
+
+    // Group interfaces by package string key, preserving first-seen deterministic order.
+    let main_key = match main_pkg {
+        Option.Some(pk) => pk.display()
+        Option.None => ""
+    }
+    let main_ifaces: Vec<u32> = []
+    let other_pkg_order: Vec<str> = []
+    let other_pkg_objs: Map<str, WitPkgName> = Map.new()
+    let other_ifaces: Map<str, Vec<u32>> = Map.new()
+
+    for iid in 0..res.interfaces.len() {
+        let iface = res.interfaces[iid]
+        let pkey = match iface.pkg {
+            Option.Some(pk) => pk.display()
+            Option.None => ""
+        }
+        if pkey == main_key {
+            main_ifaces.push(iid.to_u32())
+        } else {
+            if !other_ifaces.contains(pkey) {
+                other_pkg_order.push(pkey.clone())
+                if iface.pkg is Option.Some(pk) { other_pkg_objs.insert(pkey.clone(), pk.clone()) }
+                other_ifaces.insert(pkey.clone(), [])
+            }
+            if other_ifaces.get_cloned(pkey) is Option.Some(xs) {
+                xs.push(iid.to_u32())
+                other_ifaces.insert(pkey, xs)
+            }
+        }
+    }
+
+    if main_pkg is Option.Some(mpk) {
+        out.push("package ${print_wit_pkg_name(mpk)};\n\n")
+    }
+
+    for iid in main_ifaces {
+        print_wit_interface(res, iid, main_pkg, "", mut out)
+        out.push("\n")
+    }
+
+    // Print selected world (or all worlds in main_pkg).
+    let worlds_to_print: Vec<u32> = match world_id {
+        Option.Some(wid) if wid.to_u64() < res.worlds.len() => [wid]
+        _ => [wi.to_u32() for wi in 0..res.worlds.len()]
+    }
+    for wid in worlds_to_print {
+        let w = res.worlds[wid.to_u64()]
+        out.push("world ${print_wit_ident(w.name)} {\n")
+        for (ename, entry) in w.imports {
+            match entry {
+                ResolvedWorldEntry.Interface { id } => {
+                    let iface = res.interfaces[id.to_u64()]
+                    let same_pkg = match (w.pkg, iface.pkg) {
+                        (Option.Some(a), Option.Some(b)) => a == b
+                        (Option.None, Option.None) => true
+                        _ => false
+                    }
+                    let target = if same_pkg { print_wit_ident(iface.name) } else { print_wit_iface_full(iface) }
+                    out.push("    import ${target};\n")
+                }
+                ResolvedWorldEntry.Func { func } => {
+                    out.push("    import ${print_wit_ident(ename)}: ${print_wit_func_sig(res, func, Option.None, false)};\n")
+                }
+                ResolvedWorldEntry.Type { id } => {
+                    let _ = id
+                }
+            }
+        }
+        for (ename, entry) in w.exports {
+            match entry {
+                ResolvedWorldEntry.Interface { id } => {
+                    let iface = res.interfaces[id.to_u64()]
+                    let same_pkg = match (w.pkg, iface.pkg) {
+                        (Option.Some(a), Option.Some(b)) => a == b
+                        (Option.None, Option.None) => true
+                        _ => false
+                    }
+                    let target = if same_pkg { print_wit_ident(iface.name) } else { print_wit_iface_full(iface) }
+                    out.push("    export ${target};\n")
+                }
+                ResolvedWorldEntry.Func { func } => {
+                    out.push("    export ${print_wit_ident(ename)}: ${print_wit_func_sig(res, func, Option.None, false)};\n")
+                }
+                ResolvedWorldEntry.Type { id } => {
+                    let _ = id
+                }
+            }
+        }
+        out.push("}\n\n")
+    }
+
+    // Print nested external packages so the document is 100% self-contained!
+    for pkey in other_pkg_order {
+        if other_pkg_objs.get_cloned(pkey) is Option.Some(pk) {
+            out.push("package ${print_wit_pkg_name(pk)} {\n")
+            if other_ifaces.get_cloned(pkey) is Option.Some(iids) {
+                for iid in iids {
+                    print_wit_interface(res, iid, Option.Some(pk.clone()), "    ", mut out)
+                }
+            }
+            out.push("}\n\n")
+        }
+    }
+
+    out
+}

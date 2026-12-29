@@ -663,6 +663,11 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
 /// connection or data to any other task, and no `send` of up to 64 KiB that has already begun.
 pub layer std.sys.Net.Live: std.sys.Net {
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_socket(family, kind)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         let ty: i32 = std.sys.sock_type(kind);
         let fd: std.os.Fd = try {
             match std.os.target() {
@@ -699,6 +704,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         fd
     }
     fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_listen(addr)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+            }
+        }
         try {
             provide { std.os.Libc } { std.os.tcp_listen_with(addr, options)? }
         } catch {
@@ -706,6 +716,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_accept(listener, false)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         try {
             provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept(listener) }? }
         } catch {
@@ -713,6 +728,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_accept(listener, true)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         try {
             provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept_nonblocking(listener) }? }
         } catch {
@@ -720,7 +740,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, addr.text()) }
+        if std.os.target() is .Wasm {
+            return try { wasi_net_connect(addr)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+            }
+        }
         let end_opt: Option<u64> = match timeout {
             .None => Option.None,
             .Some(ts) => Option.Some(net_deadline_end_ns(ts)),
@@ -764,6 +788,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_local_port(fd)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         try {
             provide { std.os.Libc } { std.os.port_of(fd)? }
         } catch {
@@ -771,6 +800,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            try { wasi_net_send(fd, bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return
+        }
         if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 {
             try {
                 provide { std.os.Libc } {
@@ -827,6 +862,14 @@ pub layer std.sys.Net.Live: std.sys.Net {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         } else if from == end {
             0
+        } else if std.os.target() is .Wasm {
+            try {
+                let sl = tx.view_of()[from..end]
+                wasi_net_send(fd, sl)?
+                sl.len()
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
         } else if std.os.target() is .Linux | .MacOs {
             try {
                 provide { std.os.Libc } {
@@ -863,6 +906,15 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            try {
+                if a.len() > 0u64 { wasi_net_send(fd, a)? }
+                if b.len() > 0u64 { wasi_net_send(fd, b)? }
+                return a.len() + b.len()
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         let has_data = a.len > 0u64 || b.len > 0u64;
         if has_data && (std.os.target() is .Linux | .MacOs) {
             if net_wait_is_watched() {
@@ -918,6 +970,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         std.Option.Some { value: std.sys.NativeSocketFd.from_host(fd) }
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            if max_bytes == 0u64 { return 0u64 }
+            return try { wasi_net_recv_upto(fd, mut into, max_bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 {
             try {
                 provide { std.os.Libc } {
@@ -987,6 +1045,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            try { wasi_net_shutdown_write(fd)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return
+        }
         try {
             provide { std.os.Libc } { std.os.shutdown_write(fd)? }
         } catch {
@@ -994,6 +1058,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            try { wasi_net_bind(fd, addr)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, addr.text()),
+            }
+            return
+        }
         try {
             provide { std.os.Libc } { std.os.bind(fd, addr)? }
         } catch {
@@ -1001,6 +1071,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_send_to(fd, addr, bytes)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX {
             try {
                 provide { std.os.Libc } {
@@ -1048,6 +1123,11 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            return try { wasi_net_recv_from(fd, mut into, max)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
         if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 {
             try {
                 provide { std.os.Libc } {
@@ -1177,6 +1257,12 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm {
+            try { wasi_net_close(move fd)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+            return
+        }
         try {
             provide { std.os.Libc } { std.os.close(move fd)? }
         } catch {

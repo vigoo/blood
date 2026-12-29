@@ -8,6 +8,7 @@
 | --- | --- |
 | `fs/` | Host filesystem helpers (`os.blood`, `stat.blood`, `tree.blood`), exposed through the `fs.blood` facade |
 | `host/` | Host directory helpers, exposed through the `host.blood` facade |
+| `pal/wasi/` | WASI PAL facade (`fs.blood`, `host.blood`, `poll.blood`, `sys.blood`) dispatching `std.os.wasm_env()` to versioned backends under `pal/wasi/p1/` (`raw.blood`, `errno.blood`, `preopen.blood`, `env.blood`, `io.blood`, `fs.blood`, `clock_rand_poll.blood`) via `@wasm_import("wasi_snapshot_preview1", ...)` |
 | `pal/watch/` | Recursive filesystem-watch backends: `darwin.blood`, `linux.blood`, `linux_guard.blood`, `windows.blood`, fronted by the `pal/watch.blood` facade |
 | `pal/win/` | Windows PAL modules: `fs/`, `host/`, `net/`, `kernel`, `paths`, `poll`, `signals`, `tls_roots`, with sibling facades `fs.blood`, `host.blood`, and `net.blood` beside `fs/`, `host/`, and `net/` |
 | `poll/` | Readiness-queue backend and in-memory test layer (`poll.blood` facade) |

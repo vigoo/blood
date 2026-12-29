@@ -1,0 +1,227 @@
+/// Pure-Blood WASI 0.2.6 (`wasm32-wasip2`) HTTP client layer (`http.Client.WasiP2`) and
+/// incoming-handler bridge (`http.wasi_p2_serve_incoming`) built over `std.wasm.http_*`.
+///
+/// Zero FFI or `std.Unsafe` in `pkg/http`: all `@wasm_import` bindings and linear resource handles
+/// are owned by `std/sys/pal/wasi/p2/http.blood`.
+namespace http;
+
+priv fn wasi_http_transport_err(method: Method, url: str, detail: str) -> ClientError {
+    ClientError.Request { method, url: url.clone(), kind: RequestError.Transport { detail: detail.clone() } }
+}
+
+priv fn wasi_http_method_disc(m: Method) -> u32 {
+    match m {
+        Method.Get => 0u32
+        Method.Head => 1u32
+        Method.Post => 2u32
+        Method.Put => 3u32
+        Method.Delete => 4u32
+        Method.Connect => 5u32
+        Method.Options => 6u32
+        Method.Trace => 7u32
+        Method.Patch => 8u32
+        _ => 0u32
+    }
+}
+
+priv fn wasi_http_body_bytes(b: ClientBody) -> Vec<u8> {
+    match b {
+        ClientBody.Empty => []
+        ClientBody.Bytes { data } => data.clone()
+        ClientBody.Text { data } | ClientBody.Json { data } => {
+            let out: Vec<u8> = []
+            for i in 0..data.len() { out.push(data.byte(i)) }
+            out
+        }
+    }
+}
+
+priv fn to_wasi_headers(headers: ClientHeaders, default_ct: Option<str>) -> Vec<std.wasm.WasiHttpHeader> {
+    let out: Vec<std.wasm.WasiHttpHeader> = []
+    let has_ct = headers.contains("content-type")
+    for entry in headers.entries() {
+        out.push(std.wasm.WasiHttpHeader { name: entry.name.clone(), value: entry.value.clone() })
+    }
+    if !has_ct && default_ct is Option.Some(ct) {
+        let bs: Vec<u8> = []
+        for i in 0..ct.len() { bs.push(ct.byte(i)) }
+        out.push(std.wasm.WasiHttpHeader { name: "content-type", value: bs })
+    }
+    out
+}
+
+priv fn from_wasi_headers(ws: [std.wasm.WasiHttpHeader]) -> ClientHeaders {
+    let out = ClientHeaders.new()
+    for h in ws {
+        let _ = (try out.append_bytes(h.name, h.value[..])).ok()
+    }
+    out
+}
+
+@derive(Copy)
+priv struct WasiHttpOpenSlot {
+    live: bool = false,
+    gen: u32 = 1u32,
+    body_h: u32 = 0u32,
+    stream_h: u32 = 0u32,
+}
+
+priv struct WasiHttpClientState {
+    slots: Vec<WasiHttpOpenSlot> = [],
+}
+
+/// `http.Client` layer backed natively by WASI 0.2.6 `wasi:http/outgoing-handler@0.2.6`.
+///
+/// Works for both `http://` and `https://` using the host runtime's HTTP/TLS stack.
+pub layer Client.WasiP2: Client {
+    let cap: BodyMintCap = next_client_issuer()
+    let state: std.sync.Shared<std.sync.Mutex<WasiHttpClientState>> = std.sync.Shared.new_mutex(WasiHttpClientState {})
+
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError } {
+        if !(std.os.wasm_env() is .WasiP2) {
+            fail wasi_http_transport_err(req.method, req.url, "Client.WasiP2 requires target wasm32-wasip2")
+        }
+        let parsed = try { http.parse_url(req.url)? } catch {
+            http.BadUrl { url: bad } => fail ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: RequestError.InvalidUrl { detail: "bad url: ${bad}" },
+            }
+        }
+        let sdisc: u32 = match parsed.scheme { Scheme.Http => 0u32, Scheme.Https => 1u32 }
+        let auth_s = if (parsed.scheme is Scheme.Http && parsed.port == 80u16)
+            || (parsed.scheme is Scheme.Https && parsed.port == 443u16)
+        {
+            parsed.host.clone()
+        } else {
+            "${parsed.host}:${parsed.port}"
+        }
+        let wh = to_wasi_headers(req.headers, req.body.default_content_type())
+        let wb = wasi_http_body_bytes(req.body)
+        let opened = try {
+            std.wasm.http_open(wasi_http_method_disc(req.method), sdisc, auth_s, parsed.target, wh[..], wb[..])?
+        } catch {
+            std.os.Errno { code } => fail wasi_http_transport_err(req.method, req.url, "wasi:http error (errno ${code})")
+        }
+        let rheaders = from_wasi_headers(opened.headers[..])
+        let (slot_idx, gen) = std.sync.Shared.with_mutex(state, { mut st =>
+            for i in 0..st.slots.len() {
+                if !st.slots[i].live {
+                    let g = st.slots[i].gen + 1u32
+                    st.slots[i] = WasiHttpOpenSlot { live: true, gen: g, body_h: opened.body_h, stream_h: opened.stream_h }
+                    return (i.to_u32(), g)
+                }
+            }
+            let idx = st.slots.len().to_u32()
+            st.slots.push(WasiHttpOpenSlot { live: true, gen: 1u32, body_h: opened.body_h, stream_h: opened.stream_h })
+            (idx, 1u32)
+        })
+        OpenedResponse.new(opened.status, move rheaders, move BodyHandle.mint(cap, slot_idx, gen))
+    }
+
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError } {
+        let Option.Some((slot_idx, gen)) = BodyHandle.parts(cap, handle) else {
+            fail invalid_body_handle_error(Method.Get, "", "BodyHandle belongs to a different Client provider")
+        }
+        let sh_opt: Option<u32> = std.sync.Shared.with_mutex(state, { st =>
+            let i = slot_idx.to_u64()
+            if i < st.slots.len() && st.slots[i].live && st.slots[i].gen == gen {
+                Option.Some(st.slots[i].stream_h)
+            } else {
+                Option.None
+            }
+        })
+        let Option.Some(sh) = sh_opt else {
+            fail invalid_body_handle_error(Method.Get, "", "stale or closed BodyHandle")
+        }
+        let (data, done) = std.wasm.http_read_chunk(sh, if max_bytes == 0u64 { CLIENT_READ_CHUNK_BYTES } else { max_bytes })
+        ClientBodyChunk { data, done }
+    }
+
+    fn close_body(move handle: BodyHandle) fails { ClientError } {
+        let Option.Some((slot_idx, gen)) = BodyHandle.unpack(cap, move handle) else {
+            fail invalid_body_handle_error(Method.Get, "", "BodyHandle belongs to a different Client provider")
+        }
+        let handles_opt: Option<(u32, u32)> = std.sync.Shared.with_mutex(state, { mut st =>
+            let i = slot_idx.to_u64()
+            if i < st.slots.len() && st.slots[i].live && st.slots[i].gen == gen {
+                let bh = st.slots[i].body_h
+                let sh = st.slots[i].stream_h
+                st.slots[i].live = false
+                Option.Some((bh, sh))
+            } else {
+                Option.None
+            }
+        })
+        if handles_opt is Option.Some((bh, sh)) {
+            std.wasm.http_close_body(bh, sh)
+        }
+    }
+
+    fn execute_all(reqs: [ClientRequest], _max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
+        let out: Vec<Result<ClientResponse, ClientError>> = []
+        for req in reqs {
+            let res: Result<ClientResponse, ClientError> = try {
+                let parsed = try { http.parse_url(req.url)? } catch {
+                    http.BadUrl { url: bad } => fail ClientError.Request {
+                        method: req.method,
+                        url: req.url.clone(),
+                        kind: RequestError.InvalidUrl { detail: "bad url: ${bad}" },
+                    }
+                }
+                let sdisc: u32 = match parsed.scheme { Scheme.Http => 0u32, Scheme.Https => 1u32 }
+                let auth_s = if (parsed.scheme is Scheme.Http && parsed.port == 80u16)
+                    || (parsed.scheme is Scheme.Https && parsed.port == 443u16)
+                {
+                    parsed.host.clone()
+                } else {
+                    "${parsed.host}:${parsed.port}"
+                }
+                let wh = to_wasi_headers(req.headers, req.body.default_content_type())
+                let wb = wasi_http_body_bytes(req.body)
+                let opened = try {
+                    std.wasm.http_open(wasi_http_method_disc(req.method), sdisc, auth_s, parsed.target, wh[..], wb[..])?
+                } catch {
+                    std.os.Errno { code } => fail wasi_http_transport_err(req.method, req.url, "wasi:http error (errno ${code})")
+                }
+                let headers = from_wasi_headers(opened.headers[..])
+                let buf: Vec<u8> = []
+                loop {
+                    let (chunk, done) = std.wasm.http_read_chunk(opened.stream_h, CLIENT_READ_CHUNK_BYTES)
+                    for b in chunk { buf.push(b) }
+                    if done { break }
+                }
+                std.wasm.http_close_body(opened.body_h, opened.stream_h)
+                ClientResponse { method: req.method, url: req.url.clone(), status: opened.status, headers, body: buf }
+            }
+            out.push(res)
+        }
+        out
+    }
+}
+
+/// Bridge a WASI 0.2.6 `wasi:http/incoming-handler@0.2.6#handle(req, response_out)` export to a
+/// pure Blood handler returning `(status, headers, body_bytes)`.
+pub fn wasi_p2_serve_incoming(
+    req_h: u32,
+    response_out_h: u32,
+    handler: fn(Method, str, ClientHeaders, Vec<u8>) -> (u16, ClientHeaders, Vec<u8>),
+) {
+    if !(std.os.wasm_env() is .WasiP2) { return }
+    let lifted = std.wasm.http_lift_incoming(req_h)
+    let method = match lifted.method_disc {
+        1u8 => Method.Head
+        2u8 => Method.Post
+        3u8 => Method.Put
+        4u8 => Method.Delete
+        5u8 => Method.Connect
+        6u8 => Method.Options
+        7u8 => Method.Trace
+        8u8 => Method.Patch
+        _ => Method.Get
+    }
+    let req_headers = from_wasi_headers(lifted.headers[..])
+    let (status, resp_headers, resp_body) = handler(method, lifted.path, req_headers, lifted.body)
+    let wh = to_wasi_headers(resp_headers, Option.None)
+    std.wasm.http_send_outgoing_response(response_out_h, status, wh[..], resp_body[..])
+}

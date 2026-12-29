@@ -561,6 +561,7 @@ priv fn sn_slot_cap(deps: blood.Sigs, path: blood.SlotPath) -> u32 {
     if blood.row_at(deps, path) is Option.Some(r) && r.to_u64() < deps.sig_count() {
         let sig = deps.sig_view(r.to_u64())
         if sig.node is blood.SigNode.Service { origin, foreign, .. } {
+            if foreign && provide_wasm_import_only_sig(sig) { return 0u32 }
             let cost = if provide_indirect_sig(sig) { ServiceCost.Indirect } else if foreign { ServiceCost.Extern } else { ServiceCost.Blood }
             provide_root_service_cost(origin, cost)
         } else { 0u32 }

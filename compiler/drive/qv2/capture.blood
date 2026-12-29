@@ -689,6 +689,17 @@ priv fn query_v2_capture_with_ops(mut disk: blood.drive_core.Disk, root: str, pr
     defer capture_dir_probe_close(move probe)
     for path in program.unnameable { faults.push(qv2_fault_code(path, blood.Code.Syntax, "source name is not UTF-8")) }
     for f in program.files {
+        if program.virtual_files.len() != 0u64 {
+            if program.virtual_files.get_cloned_str(f.path) is .Some(vtext) {
+                let hash = blood.ingest.source_digest(vtext)
+                digests.push(blood.query.as_digest(hash))
+                if want_ops {
+                    if f.is_test { let _ = test_paths.insert(f.path.clone()) }
+                    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text: vtext } })
+                }
+                continue
+            }
+        }
         if has_overlays && !blood.drive_core.pkg_external_dir(f.path) {
             if overlays.get_cloned_str(cli_path_key(f.path)) is .Some(ov_text) {
                 let hash = blood.ingest.source_digest(ov_text)

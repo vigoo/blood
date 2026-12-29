@@ -39,6 +39,8 @@ pub struct EmitFrozenTable {
     apple_objc: bool = false
     simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic
     target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}
+    /// On `wasm32-wasip3`, the transitive closure of units reaching `std.wasm.p3.suspend_current`.
+    pub may_suspend_ids: Set<blood.link.UnitId> = Set.new()
 }
 
 /// Build deterministic `(UnitId, label)` pairs for every named unit in `prog.units`, resolving

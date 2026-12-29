@@ -1,0 +1,158 @@
+/// End-to-end WASI Preview 3 (`wasm32-wasip3`) & Component Model Async conformance suite
+/// executed live under `wasmtime run -S p3=y` and validated with `wasm-tools validate --features all`.
+namespace blood.drive;
+
+priv fn wasi_p3_build_entry(
+    ws: str,
+    db: str,
+    entry: str,
+    out_wasm: str,
+    emit_kind: blood.drive_core.LinkKind,
+    mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let cmd = Command.Build {
+        entry: entry.clone(),
+        out: out_wasm.clone(),
+        target: "wasm32-wasip3",
+        dev: true,
+        kind: emit_kind,
+    }
+    let res = tgt_run_with_std(tgt_inv(db, cmd), ws, mut lib, id)?
+    if res.code != 0u8 {
+        std.sys.Stdio.eprintln("wasi-p3 build failed for $entry: ${res.text}")
+    }
+    assert res.code == 0u8
+}
+
+test "WASI Preview 3 end-to-end conformance suite under wasmtime -S p3=y" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let Option.Some(wt) = blood.drive_core.find_wasmtime() else {
+            std.test.skip("wasmtime not found on PATH or BLOOD_WASMTIME")
+            return
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-wasi-p3-e2e")?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+        let ws = "$dir/ws"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all("$ws/app")?
+
+        let (lib, id) = wasi_p1_open_std(ws)?
+        tgt_write("$ws/app/package.blood", """
+Package {
+    name: "app",
+    version: "0.1.0",
+    caps: [.Stdio, .Env, .Clock, .Random, .Tty],
+}
+""")?
+
+        // 1. WASI 0.3 CLI args, env, clocks, random, TaskGroup executor, WaitableSet, and ErrorContext.
+        tgt_write("$ws/app/p3_cli.blood", """
+namespace app;
+
+pub fn app.p3_cli.main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    assert std.os.target() is .Wasm
+    assert std.os.wasm_env() is .WasiP3
+
+    // Piped stdin/stdout/stderr report is_tty == false via `wasi:cli/terminal-*@0.3.0`.
+    assert !std.sys.Stdio.is_tty(0i32)
+    assert !std.sys.Stdio.is_tty(1i32)
+    assert !std.sys.Stdio.is_tty(2i32)
+
+    // CLI args & env via `wasi:cli/environment@0.3.0`.
+    let args = std.os.args()
+    assert args.len() == 2u64
+    assert args[0] == "alpha" && args[1] == "beta gamma"
+    let env_v = std.sys.Env.var("BLOOD_P3_VAR") ?? ""
+    assert env_v == "hello_p3"
+
+    // Clocks & async sleep (`wasi:clocks/monotonic-clock@0.3.0#wait-for`, `wasi:clocks/system-clock@0.3.0#now`).
+    let t0 = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.millis(15i64))
+    let t1 = std.sys.Clock.now()
+    assert t1 >= t0
+    let wall = std.sys.Clock.wall()
+    assert wall.ns > 1_700_000_000_000_000_000i64
+
+    // Poll timeout via WASI 0.3 monotonic clock.
+    let poll_ok = try {
+        let p = std.sys.Poll.open()?
+        let evs: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut p, mut evs, std.Option.Some { value: 5_000_000u64 })?
+        assert n == 0u64
+        std.sys.Poll.close(mut p)?
+        true
+    } catch { _ => false }
+    assert poll_ok
+
+    // Cryptographic random (`wasi:random/random@0.3.0`).
+    let ok = try {
+        let r1 = std.sys.Random.bytes(32u64)?
+        let r2 = std.sys.Random.bytes(32u64)?
+        assert r1.len() == 32u64 && r2.len() == 32u64
+        let any_nz = for b in r1 { if b != 0u8 { break true } } else { false }
+        let any_diff = for i in 0u64..32u64 { if r1[i] != r2[i] { break true } } else { false }
+        assert any_nz && any_diff
+        true
+    } catch { _ => false }
+    assert ok
+
+    // Component Model Async intrinsics (`waitable-set`, `context`, `error-context`) + `TaskGroup`.
+    let prev_ctx = std.wasm.p3.context_get()
+    std.wasm.p3.context_set(0x1234u32)
+    assert std.wasm.p3.context_get() == 0x1234u32
+    std.wasm.p3.context_set(prev_ctx)
+
+    let ec = std.wasm.p3.ErrorContext.new("p3-diag-ok")
+    let msg = ec.debug_message()
+    ec.close()
+    assert msg == "p3-diag-ok"
+
+    let g = std.wasm.p3.TaskGroup.new()
+    defer g.close()
+    let f0 = g.spawn_fiber()
+    assert g.pop_ready() == Option.Some(f0)
+    g.finish_fiber(f0)
+    assert g.next_callback_code() == std.wasm.p3.CALLBACK_EXIT
+    0u8
+}
+
+pub fn app.p3_fail.main() -> u8 {
+    1u8
+}
+""")?
+
+        let p3_ok_wasm = "$dir/p3_ok.wasm"
+        let p3_fail_wasm = "$dir/p3_fail.wasm"
+        wasi_p3_build_entry(ws, db, "app.p3_cli.main", p3_ok_wasm, blood.drive_core.LinkKind.Executable, mut lib, id.clone())?
+        wasi_p3_build_entry(ws, db, "app.p3_fail.main", p3_fail_wasm, blood.drive_core.LinkKind.Executable, mut lib, id)?
+
+        // Verify Component Model binary header `\0asm\x0d\x00\x01\x00`.
+        let hdr = std.sys.Fs.read(p3_ok_wasm)?
+        assert hdr.len() > 8u64 && hdr[4] == 0x0Du8 && hdr[6] == 0x01u8
+
+        // Validate both components with `wasm-tools validate --features all` when available.
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "$home/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            for p in [p3_ok_wasm.clone(), p3_fail_wasm.clone()] {
+                let vr = wasi_p1_run_wasmtime(wt_bin, ["validate", "--features", "all", p.clone()])?
+                if !(vr.status is std.sys.Exit.Code { code: 0 }) {
+                    std.sys.Stdio.eprintln("wasm-tools validate failed for $p: ${std.text.from_utf8_lossy(vr.stderr[..])}")
+                }
+                assert vr.status is std.sys.Exit.Code { code: 0 }
+            }
+        }
+
+        // Run WASI P3 OK component live under `wasmtime run -S p3=y -W component-model-error-context=y`.
+        let r_ok = wasi_p1_run_wasmtime(wt, ["run", "-S", "p3=y", "-W", "component-model-error-context=y", "--env", "BLOOD_P3_VAR=hello_p3", "--", p3_ok_wasm, "alpha", "beta gamma"])?
+        if !(r_ok.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("p3_cli failed: stdout=${std.text.from_utf8_lossy(r_ok.stdout[..])} stderr=${std.text.from_utf8_lossy(r_ok.stderr[..])}")
+        }
+        assert r_ok.status is std.sys.Exit.Code { code: 0 }
+
+        // Run WASI P3 fail component live under `wasmtime run -S p3=y` and verify non-zero exit.
+        let r_fail = wasi_p1_run_wasmtime(wt, ["run", "-S", "p3=y", "--", p3_fail_wasm])?
+        assert !(r_fail.status is std.sys.Exit.Code { code: 0 })
+    }
+}

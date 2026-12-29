@@ -1,0 +1,97 @@
+/// `blood wit` CLI subcommand (`blood wit bindgen <WIT_PATH> ...`).
+namespace blood.drive;
+
+/// Execute `blood wit <subcommand> ...`.
+priv fn exec_wit(
+    args: Vec<str>,
+    world: Option<str>,
+    namespace_name: Option<str>,
+    out_path: Option<str>,
+    target: str,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if args.len() == 0u64 {
+        return cli_usage_refusal("usage: blood wit bindgen <WIT_PATH> [--world NAME] [--namespace NS] [--target wasip2|wasip3] [-o OUT]", fmt)
+    }
+    let sub = args[0u64]
+    if sub != "bindgen" {
+        return cli_usage_refusal("unknown `blood wit` subcommand '${sub}'; expected `bindgen`", fmt)
+    }
+    if args.len() < 2u64 {
+        return cli_usage_refusal("usage: blood wit bindgen <WIT_PATH> [--world NAME] [--namespace NS] [--target wasip2|wasip3] [-o OUT]", fmt)
+    }
+    let wit_path = args[1u64]
+    let target_os: str = if target == "" || target == "wasip2" || target == "wasm32-wasip2" {
+        "wasip2"
+    } else if target == "wasip3" || target == "wasm32-wasip3" {
+        "wasip3"
+    } else {
+        return cli_usage_refusal("unsupported --target '${target}' for `blood wit bindgen`; expected wasip2 or wasip3", fmt)
+    }
+    let ns = (namespace_name ?? "wit_bindings").clone()
+    let opts = blood.wit.BindgenOptions {
+        namespace_name: ns,
+        target_os,
+        priv_raw: true,
+        emit_exports: true,
+    }
+    let res_opt: Result<blood.wit.WitResolve, str> = provide { std.sys.SystemFs } {
+        try { Result.Ok(blood.wit.resolve_wit_path(wit_path)?) } catch {
+            blood.wit.WitError { message, .. } => Result.Err("wit error: ${message}")
+            std.sys.IoError { path, .. } => Result.Err("failed to read '${path}'")
+            std.Malformed { .. } => Result.Err("invalid UTF-8 in '${wit_path}'")
+        }
+    }
+    let res = match res_opt {
+        Result.Ok(r) => r
+        Result.Err(err) => return render_command_output("wit", "${err}\n", 1u8, false, fmt)
+    }
+
+    let generated: str = match world {
+        Option.Some(wn) => match res.find_world(wn) {
+            Option.Some(wid) => blood.wit.generate_world_bindings_with(res, wid, opts)
+            Option.None => {
+                let avail: Vec<str> = [w.full_name() for w in res.worlds]
+                return render_command_output(
+                    "wit",
+                    "world '${wn}' not found in '${wit_path}' (available: ${std.text.join(avail, ", ")})\n",
+                    1u8,
+                    false,
+                    fmt,
+                )
+            }
+        }
+        Option.None => if res.worlds.len() == 1u64 {
+            blood.wit.generate_world_bindings_with(res, 0u32, opts)
+        } else if res.worlds.len() == 0u64 && res.interfaces.len() == 1u64 {
+            blood.wit.generate_interface_bindings_with(res, 0u32, opts)
+        } else {
+            let avail: Vec<str> = [w.full_name() for w in res.worlds]
+            return render_command_output(
+                "wit",
+                "'${wit_path}' defines ${res.worlds.len()} worlds (${std.text.join(avail, ", ")}); pass --world NAME\n",
+                1u8,
+                false,
+                fmt,
+            )
+        }
+    }
+
+    match out_path {
+        Option.Some(op) => {
+            let wr: Result<(), str> = provide { std.sys.SystemFs } {
+                try {
+                    std.sys.write_text(op, generated)?
+                    Result.Ok(())
+                } catch {
+                    std.sys.IoError { path, .. } => Result.Err("failed to write '${path}'")
+                }
+            }
+            match wr {
+                Result.Ok(()) => render_command_output("wit", "ok: wrote ${op}\n", 0u8, true, fmt)
+                Result.Err(err) => render_command_output("wit", "${err}\n", 1u8, false, fmt)
+            }
+        }
+        Option.None => render_command_output("wit", generated, 0u8, true, fmt)
+    }
+}

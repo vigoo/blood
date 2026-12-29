@@ -87,7 +87,7 @@ fn close_target<R: blood_core.Reads>(mut ctx: R) -> CloseTarget fails { blood_co
 /// triple is empty or unrecognized. Never reads the host OS.
 priv fn close_target_mask(target: CloseTarget) -> u8 {
     let .Some(llvm) = compiler.target_from_triple(target.triple) else { return 255u8 }
-    let bit = blood.target_os_bit(compiler.target_os_tag(llvm))
+    let bit = compiler.target_mask_bit(llvm)
     if bit == 0u8 { 255u8 } else { bit }
 }
 

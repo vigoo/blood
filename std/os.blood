@@ -31,6 +31,26 @@ pub fn std.os.target() -> std.os.Os = @intrinsic("target_os_enum");
 /// `@target(os: ...)` reachability checks.
 pub fn std.os.target_os() -> u8 = @intrinsic("target_os");
 
+/// The WebAssembly runtime environment this build targets (`None` on native OSes).
+/// Variant tag order (`0..=4`) matches `std.os.target_wasm_env()`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum std.os.WasmEnv {
+    None,
+    Freestanding,
+    WasiP1,
+    WasiP2,
+    WasiP3,
+}
+
+/// Which WebAssembly environment this build targets as a typed `std.os.WasmEnv`. Lowered directly
+/// to `BirOp.TargetWasmEnv` so `Emit`'s `prune_target_blocks` folds `std.os.wasm_env() is .WasiP1`
+/// and `match std.os.wasm_env()` before `@target(os = ...)` reachability checks.
+pub fn std.os.wasm_env() -> std.os.WasmEnv = @intrinsic("target_wasm_env_enum");
+
+/// Which WebAssembly environment this build targets as a raw tag: `0` native, `1` freestanding
+/// `wasm32-unknown-unknown`, `2` `wasm32-wasip1`, `3` `wasm32-wasip2`, `4` `wasm32-wasip3`.
+pub fn std.os.target_wasm_env() -> u8 = @intrinsic("target_wasm_env");
+
 /// Maps a raw `std.os.target_os()` tag (`0` Linux, `1` macOS, `2` Windows, else WASM) to `std.os.Os`.
 priv fn os_from_tag(tag: u8) -> std.os.Os {
     match tag {

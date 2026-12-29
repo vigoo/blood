@@ -140,6 +140,16 @@ pub fn push_err_write_helper(mut out: str, link: str, target: LlvmTarget) {
         ensure_rt_decl(mut out, "@GetStdHandle", RT_DECL_GET_STD_HANDLE)
         ensure_rt_decl(mut out, "@WriteFile", RT_DECL_WRITE_FILE)
         out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  %written = alloca i32, align 4\n  %ok = icmp sgt i64 %len, 0\n  br i1 %ok, label %do_write, label %done\ndo_write:\n  %h = call ptr @GetStdHandle(i32 -12)\n  %bad0 = icmp eq ptr %h, null\n  %bad1 = icmp eq ptr %h, inttoptr (i64 -1 to ptr)\n  %bad = or i1 %bad0, %bad1\n  br i1 %bad, label %done, label %loop_init\nloop_init:\n  br label %loop\nloop:\n  %off = phi i64 [ 0, %loop_init ], [ %next, %step ]\n  %rem = sub i64 %len, %off\n  %more = icmp sgt i64 %rem, 0\n  br i1 %more, label %chunk, label %done\nchunk:\n  %big = icmp ugt i64 %rem, 2147483647\n  %c64 = select i1 %big, i64 2147483647, i64 %rem\n  %c32 = trunc i64 %c64 to i32\n  %p = getelementptr inbounds i8, ptr %buf, i64 %off\n  store i32 0, ptr %written, align 4\n  %rc = call i32 @WriteFile(ptr %h, ptr %p, i32 %c32, ptr nonnull %written, ptr null)\n  %w32 = load i32, ptr %written, align 4\n  %ok_w = icmp ne i32 %rc, 0\n  %pos_w = icmp ugt i32 %w32, 0\n  %cont = and i1 %ok_w, %pos_w\n  br i1 %cont, label %step, label %done\nstep:\n  %w64 = zext i32 %w32 to i64\n  %next = add i64 %off, %w64\n  br label %loop\ndone:\n  ret void\n}\n\n")
+    } else if target is LlvmTarget.Wasm32Wasi {
+        // Write directly to WASI Preview 1 stderr (fd 2) in a short-write loop without pulling in
+        // a POSIX `write` shim; `--gc-sections` drops this helper (and the `fd_write` import) in
+        // minimal modules that never emit a runtime diagnostic.
+        ensure_rt_decl(mut out, "@__wasi_fd_write", "declare i32 @__wasi_fd_write(i32, ptr, i32, ptr) nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_write\"")
+        out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  %iov = alloca { ptr, i32 }, align 4\n  %nwritten = alloca i32, align 4\n  %pos_len = icmp sgt i64 %len, 0\n  %nonnull = icmp ne ptr %buf, null\n  %ok = and i1 %pos_len, %nonnull\n  br i1 %ok, label %loop_init, label %done\nloop_init:\n  %iov_len = getelementptr inbounds { ptr, i32 }, ptr %iov, i32 0, i32 1\n  br label %loop\nloop:\n  %off = phi i64 [ 0, %loop_init ], [ %next, %step ]\n  %rem = sub i64 %len, %off\n  %more = icmp sgt i64 %rem, 0\n  br i1 %more, label %chunk, label %done\nchunk:\n  %big = icmp ugt i64 %rem, 2147483647\n  %c64 = select i1 %big, i64 2147483647, i64 %rem\n  %c32 = trunc i64 %c64 to i32\n  %p = getelementptr inbounds i8, ptr %buf, i64 %off\n  store ptr %p, ptr %iov, align 4\n  store i32 %c32, ptr %iov_len, align 4\n  store i32 0, ptr %nwritten, align 4\n  %err = call i32 @__wasi_fd_write(i32 2, ptr nonnull %iov, i32 1, ptr nonnull %nwritten)\n  %w32 = load i32, ptr %nwritten, align 4\n  %ok_e = icmp eq i32 %err, 0\n  %pos_w = icmp ugt i32 %w32, 0\n  %cont = and i1 %ok_e, %pos_w\n  br i1 %cont, label %step, label %done\nstep:\n  %w64 = zext i32 %w32 to i64\n  %next = add i64 %off, %w64\n  br label %loop\ndone:\n  ret void\n}\n\n")
+    } else if target is LlvmTarget.Wasm32WasiP2 | LlvmTarget.Wasm32WasiP3 {
+        // WASI 0.2 core modules never import `wasi_snapshot_preview1`; runtime stderr diagnostics
+        // stay a pure no-op here while user stderr routes through `std/sys/pal/wasi/p2/`.
+        out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
     } else if target_ptr_width(target) is PtrWidth.B32 {
         // WASI libc's `write` takes a 32-bit `size_t` and answers a 32-bit `ssize_t`; a `i64`
         // prototype here would be a second signature for the same import.
@@ -542,6 +552,13 @@ priv fn trap_common_sym(mode: TrapBodyMode) -> str {
 }
 
 priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: LlvmTarget, kind: TrapBodyKind) {
+    if target is LlvmTarget.Wasm32Wasi | LlvmTarget.Wasm32WasiP2 | LlvmTarget.Wasm32WasiP3 {
+        if !out.contains("@.wasi_trap_pfx =") {
+            push_cstr_global(mut out, "@.wasi_trap_pfx", "blood trap: ")
+            push_cstr_global(mut out, "@.wasi_trap_in", " in ")
+            push_cstr_global(mut out, "@.wasi_trap_nl", "\n")
+        }
+    }
     let lj = match kind {
         TrapBodyKind.Common => {
             let sym = trap_common_sym(mode)
@@ -574,19 +591,33 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
         }
         push_trap_catch_ir(mut out, TrapCatchSpec { guard, jpa_indent: "  ", tcp_reg, code: code_ir, longjmp: lj, body })
     }
-    out.push("br i1 %is_loc_${t}, label %ploc, label %pexp\nploc:\n")
-    push_err_fmt_ir(mut out, target, win_loc, "%wl", "ptr nonnull @.trap_${fmt_mid}loc_fmt, ${loc_args}")
-    out.push("br label %pfin\npexp:\n")
-    push_err_fmt_ir(mut out, target, win_exp, "%we", "ptr nonnull @.trap_${fmt_mid}fmt, ${exp_args}")
-    out.push("br label %pfin\npfin:\n")
-    match kind {
-        TrapBodyKind.Common => {
-            let utf8_d = trap_code_1based(BirTrapKind.Utf8Boundary)
-            out.push("%is_utf8 = icmp eq ptr %msg, @.trap_str_${utf8_d}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n")
-            push_err_fmt_ir(mut out, target, "u8", "%wu8", "ptr nonnull ${TRAP_UTF8_HINT.sym}")
-            out.push("br label %pdone\npdone:\n")
+    if target is LlvmTarget.Wasm32Wasi | LlvmTarget.Wasm32WasiP2 | LlvmTarget.Wasm32WasiP3 {
+        let msg_ptr = match kind {
+            TrapBodyKind.Common => "%msg"
+            TrapBodyKind.Bounds { code } => "@.trap_str_$code"
         }
-        TrapBodyKind.Bounds { .. } => ()
+        out.push("  call void @__blood_rt_write_err(ptr nonnull @.wasi_trap_pfx, i64 12)\n")
+        out.push("  %wml32 = call i32 @strlen(ptr nonnull ${msg_ptr})\n  %wml64 = zext i32 %wml32 to i64\n")
+        out.push("  call void @__blood_rt_write_err(ptr nonnull ${msg_ptr}, i64 %wml64)\n")
+        out.push("  call void @__blood_rt_write_err(ptr nonnull @.wasi_trap_in, i64 4)\n")
+        out.push("  %wfl64 = zext i32 %fn_len_${t} to i64\n")
+        out.push("  call void @__blood_rt_write_err(ptr %fn_name_${t}, i64 %wfl64)\n")
+        out.push("  call void @__blood_rt_write_err(ptr nonnull @.wasi_trap_nl, i64 1)\n")
+    } else {
+        out.push("br i1 %is_loc_${t}, label %ploc, label %pexp\nploc:\n")
+        push_err_fmt_ir(mut out, target, win_loc, "%wl", "ptr nonnull @.trap_${fmt_mid}loc_fmt, ${loc_args}")
+        out.push("br label %pfin\npexp:\n")
+        push_err_fmt_ir(mut out, target, win_exp, "%we", "ptr nonnull @.trap_${fmt_mid}fmt, ${exp_args}")
+        out.push("br label %pfin\npfin:\n")
+        match kind {
+            TrapBodyKind.Common => {
+                let utf8_d = trap_code_1based(BirTrapKind.Utf8Boundary)
+                out.push("%is_utf8 = icmp eq ptr %msg, @.trap_str_${utf8_d}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n")
+                push_err_fmt_ir(mut out, target, "u8", "%wu8", "ptr nonnull ${TRAP_UTF8_HINT.sym}")
+                out.push("br label %pdone\npdone:\n")
+            }
+            TrapBodyKind.Bounds { .. } => ()
+        }
     }
     out.push(RESTORE_ABNORMAL_IR)
     match kind {

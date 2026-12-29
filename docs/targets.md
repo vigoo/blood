@@ -17,7 +17,9 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `windows-x64` | `x86_64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental; tested in CI (`windows.yml`) |
 | `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
-| `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
+| `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | WASI Preview 1 (`Stdio`, `Env`, `Fs`, `Clock`, `Random`, `Poll` via `wasi_snapshot_preview1`); needs `wasm-ld` |
+| `wasm32-wasip2` | `wasm32-wasip2` | `exe`, `component`, `cdylib`, `ir` | WASI Preview 2 (`0.2.6` Component Model: `Stdio`, `Env`, `Fs`, `Clock`, `Random`, `Poll`, `Net`, `Dns`, `http`); needs `wasm-ld` |
+| `wasm32-wasip3` | `wasm32-wasip3` | `exe`, `component`, `cdylib`, `ir` | WASI Preview 3 (`0.3.0` Component Model Async: `Stdio`, `Env`, `Fs`, `Clock`, `Random`, `Poll`, `Net`, `Dns`, streaming `http`, colourless LLVM coroutines, `std.wasm.p3` streams/futures/tasks); needs `wasm-ld` |
 | `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `ios-sim-arm64` | `arm64-apple-ios17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -31,7 +33,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Other accepted spellings
 
-- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`.
+- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`; `wasip2` maps to `wasm32-wasip2`; `wasip3` maps to `wasm32-wasip3`.
 - **Linux triples:** Vendor tokens from `clang -dumpmachine`, `amd64`, and `arm64` are accepted.
 - **Apple triples:** Omitted or newer versions normalize to the floor (macOS 15.0 / `darwin24`); lower `macos`/`macosx`, `darwin<N>` and Apple app versions are refused. Override macOS with `MACOSX_DEPLOYMENT_TARGET` ([defaults](blood-defaults.md#macos-version)). `arm64_32`, `arm64e` and 32-bit Apple targets are unsupported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.
@@ -43,5 +45,5 @@ The compiler reads every target from `TARGET_PROFILES` in
 - Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
-- WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
-- See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows builds.
+- WebAssembly links (`exe`, `component`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
+- See [`wasi.md`](wasi.md) for WASI Preview 1/2/3 capabilities, HTTP client/proxy, Native WebAssembly Component Model (Code-First `@component_import`/`@component_export`/`@component_resource`, WIT-First `package.blood` `wit: [...]`, Hybrid world merging, `--emit-wit`), preopens, and runtime details, [`guide/ffi.md`](guide/ffi.md) for C library and Apple SDK details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows builds.

@@ -637,7 +637,7 @@ pub fn classify_export_signature(m: BirModule, f: BirFunction, c_name: str) -> E
     // The one rule for an `@export` symbol name, read where the wrapper is classified too: a name
     // the attribute gate already refused (`main`, `environ`, `memory`, `__blood_`) can reach BIR
     // from an older store, and the wrapper must refuse it rather than export a reserved symbol.
-    if !blood.export_name_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
+    if !blood.fn_export_name_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
     if f.fails is Option.Some { fail export_fault(c_name, "fallible functions cannot be exported to C") }
     let idx = ExportNominalIndex {}
     let flat = DepthCache {}

@@ -1118,6 +1118,21 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
             }
             EvalNext.Continue
         }
+        compiler.BirOp.TargetWasmEnv { dst } => {
+            let os = clk.target_os ?? fail Gap { what: "op TargetWasmEnv" }
+            let env: u8 = if os == 3u8 { 1u8 } else { 0u8 }
+            let reg_ty = eval_reg_type_of(m, f.func, dst)
+            let is_enum = match reg_ty {
+                Option.Some(ty) => ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Enum
+                Option.None => false
+            }
+            if is_enum {
+                eval_set(mut f, dst, move heap_own(mut h, move Cell.Enum { variant: env.to_u32(), fields: [] }, mut clk, f)?)?
+            } else {
+                eval_set(mut f, dst, move Val.Bits { bits: env.to_u64() })?
+            }
+            EvalNext.Continue
+        }
         compiler.BirOp.CurrentTid { dst } => { eval_set(mut f, dst, move Val.Bits { bits: eval_current_tid(clk)? })?; EvalNext.Continue }
         compiler.BirOp.CpuHas { dst, mask } => {
             let _ = eval_reg(f, mask)?

@@ -1,0 +1,599 @@
+/// Safe Component Model Async (`wasm32-wasip3`) status decoders, generic linear handles
+/// (`StreamReader<T>`, `StreamWriter<T>`, `FutureReader<T>`, `FutureWriter<T>`), and ready-to-use
+/// zero-`std.Unsafe` built-in operations for `stream<u8>` (`ByteStreamReader`/`ByteStreamWriter`),
+/// `future<string>` (`StringFuture`), `future<u32>` (`U32Future`), and unit `future` (`UnitFuture`).
+namespace std.wasm.p3;
+
+/// Decoded result of a Component Model Async `stream.{read,write}` or `future.{read,write}` call.
+@derive(std.Eq, Copy)
+pub enum AsyncOpStatus {
+    /// Operation did not complete immediately; wait on the handle in a `waitable-set`.
+    Blocked,
+    /// Operation completed cleanly with `count` items transferred.
+    Completed { count: u32 },
+    /// Peer endpoint was dropped after transferring `count` items (clean EOF for streams).
+    Dropped { count: u32 },
+    /// Operation was explicitly cancelled after transferring `count` items.
+    Cancelled { count: u32 },
+}
+
+/// Decode a packed Canonical ABI v3 stream/future return code (`STREAM_BLOCKED` or `(count << 4) | code`).
+pub fn decode_async_op_status(packed: u32) -> AsyncOpStatus {
+    if packed == STREAM_BLOCKED {
+        return AsyncOpStatus.Blocked
+    }
+    let code = packed & 0xFu32
+    let count = packed >> 4u32
+    match code {
+        0u32 => AsyncOpStatus.Completed { count }
+        1u32 => AsyncOpStatus.Dropped { count }
+        _ => AsyncOpStatus.Cancelled { count }
+    }
+}
+
+/// Decoded status of an `[async-lower]` subtask return code (`(subtask << 4) | state`).
+@derive(std.Eq, Copy)
+pub enum SubtaskStatus {
+    Starting,
+    Started,
+    Returned,
+    StartedCancelled,
+    ReturnedCancelled,
+}
+
+/// Decode a packed `[async-lower]` return value into `(SubtaskStatus, subtask_handle)`.
+pub fn decode_subtask_result(packed: u32) -> (SubtaskStatus, u32) {
+    let code = packed & 0xFu32
+    let handle = packed >> 4u32
+    let st = match code {
+        0u32 => SubtaskStatus.Starting
+        1u32 => SubtaskStatus.Started
+        2u32 => SubtaskStatus.Returned
+        3u32 => SubtaskStatus.StartedCancelled
+        _ => SubtaskStatus.ReturnedCancelled
+    }
+    (st, handle)
+}
+
+/// Unpack a Component Model `stream.new` / `future.new` `i64` pair into `(readable, writable)`.
+/// Per the Component Model Async ABI, the low 32 bits are the readable end and the high 32 bits are the writable end.
+pub fn unpack_endpoint_pair(pair: u64) -> (u32, u32) {
+    ((pair & 0xFFFF_FFFFu64).to_u32(), (pair >> 32u64).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Private raw `@wasm_import` services for canonical built-in `stream<u8>` & `future` types
+// ---------------------------------------------------------------------------
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3ByteStreamRaw {
+    @wasm_import("$$root", "[stream-new]u8")
+    fn stream_new() -> u64;
+    @wasm_import("$$root", "[async-stream-read]u8")
+    fn stream_read_async(readable: u32, ptr: u32, len: u32) -> u32;
+    @wasm_import("$$root", "[async-stream-write]u8")
+    fn stream_write_async(writable: u32, ptr: u32, len: u32) -> u32;
+    @wasm_import("$$root", "[stream-cancel-read]u8")
+    fn stream_cancel_read(readable: u32) -> u32;
+    @wasm_import("$$root", "[stream-cancel-write]u8")
+    fn stream_cancel_write(writable: u32) -> u32;
+    @wasm_import("$$root", "[stream-drop-readable]u8")
+    fn stream_drop_readable(readable: u32);
+    @wasm_import("$$root", "[stream-drop-writable]u8")
+    fn stream_drop_writable(writable: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3StringFutureRaw {
+    @wasm_import("$$root", "[future-new]string")
+    fn future_new() -> u64;
+    @wasm_import("$$root", "[async-future-read]string")
+    fn future_read_async(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[async-future-write]string")
+    fn future_write_async(writable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]string")
+    fn future_drop_readable(readable: u32);
+    @wasm_import("$$root", "[future-drop-writable]string")
+    fn future_drop_writable(writable: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3U32FutureRaw {
+    @wasm_import("$$root", "[future-new]u32")
+    fn future_new() -> u64;
+    @wasm_import("$$root", "[async-future-read]u32")
+    fn future_read_async(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[async-future-write]u32")
+    fn future_write_async(writable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]u32")
+    fn future_drop_readable(readable: u32);
+    @wasm_import("$$root", "[future-drop-writable]u32")
+    fn future_drop_writable(writable: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3UnitFutureRaw {
+    @wasm_import("$$root", "[future-new]")
+    fn future_new() -> u64;
+    @wasm_import("$$root", "[async-future-read]")
+    fn future_read_async(readable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[async-future-write]")
+    fn future_write_async(writable: u32, ptr: u32) -> u32;
+    @wasm_import("$$root", "[future-drop-readable]")
+    fn future_drop_readable(readable: u32);
+    @wasm_import("$$root", "[future-drop-writable]")
+    fn future_drop_writable(writable: u32);
+}
+
+/// Suspend or wait on a single in-flight Component Model Async waitable (`stream`/`future`) until its
+/// completion event arrives, returning the decoded [[AsyncOpStatus]].
+/// Inside a WASI P3 callback-mode async task (`context_get() != 0`), yields non-blockingly via
+/// [[suspend_wait]] so Wasmtime drives sibling tasks and components without stackful mode.
+pub fn wait_single_async_op(waitable: u32) -> AsyncOpStatus {
+    if std.os.wasm_env() is .WasiP3 && context_get() != 0u32 {
+        return decode_async_op_status(suspend_wait(waitable))
+    }
+    let ws = WaitableSet.new()
+    ws.join(waitable)
+    let ev = ws.wait()
+    waitable_detach(waitable)
+    ws.close()
+    decode_async_op_status(ev.payload)
+}
+
+/// Wait for an in-flight `[async-lower]` `subtask` handle to reach `SUBTASK_RETURNED` or
+/// `SUBTASK_RETURNED_CANCELLED` and drop it cleanly via `subtask.drop`.
+pub fn wait_subtask(subtask: u32) {
+    if subtask == 0u32 { return () }
+    if std.os.wasm_env() is .WasiP3 && context_get() != 0u32 {
+        let running = true
+        while running {
+            let payload = suspend_wait(subtask)
+            if payload == SUBTASK_RETURNED || payload == SUBTASK_RETURNED_CANCELLED {
+                running = false
+            }
+        }
+        Subtask.wrap(subtask).close()
+        return ()
+    }
+    let ws = WaitableSet.new()
+    ws.join(subtask)
+    let running = true
+    while running {
+        let ev = ws.wait()
+        if ev.waitable == subtask && (ev.payload == SUBTASK_RETURNED || ev.payload == SUBTASK_RETURNED_CANCELLED) {
+            running = false
+        }
+    }
+    waitable_detach(subtask)
+    ws.close()
+    Subtask.wrap(subtask).close()
+}
+
+// ---------------------------------------------------------------------------
+// Owned `stream<u8>` endpoints (`ByteStreamReader` / `ByteStreamWriter`)
+// ---------------------------------------------------------------------------
+
+/// Owned readable endpoint of a Component Model `stream<u8>`.
+pub linear struct ByteStreamReader {
+    priv handle: u32,
+    priv touched: u8,
+}
+
+/// Owned writable endpoint of a Component Model `stream<u8>`.
+pub linear struct ByteStreamWriter {
+    priv handle: u32,
+    priv touched: u8,
+}
+
+/// Create a connected `(ByteStreamWriter, ByteStreamReader)` pair backed by `canon stream.new (stream u8)`.
+pub fn byte_stream_new() -> (ByteStreamWriter, ByteStreamReader) {
+    if std.os.wasm_env() is .WasiP3 {
+        let pair = provide { WasiP3ByteStreamRaw } { WasiP3ByteStreamRaw.stream_new() }
+        let (r, w) = unpack_endpoint_pair(pair)
+        (ByteStreamWriter { handle: w, touched: 0u8 }, ByteStreamReader { handle: r, touched: 0u8 })
+    } else {
+        (ByteStreamWriter { handle: 0u32, touched: 0u8 }, ByteStreamReader { handle: 0u32, touched: 0u8 })
+    }
+}
+
+pub fn ByteStreamReader.wrap(handle: u32) -> ByteStreamReader {
+    ByteStreamReader { handle, touched: 0u8 }
+}
+
+pub fn ByteStreamReader.raw(r: ByteStreamReader) -> u32 { r.handle }
+
+pub fn ByteStreamReader.is_eof(r: ByteStreamReader) -> bool { (r.touched & 2u8) != 0u8 }
+
+pub fn ByteStreamReader.mark_touched(mut r: ByteStreamReader) { r.touched = r.touched | 1u8 }
+
+/// Transfer an untouched stream handle for zero-copy forwarding to another component.
+/// Fails if the reader has already been partially read/buffered.
+pub fn ByteStreamReader.into_raw_handle(move r: ByteStreamReader) -> u32 fails { std.os.Errno } {
+    let ByteStreamReader { handle, touched } = move r
+    if (touched & 1u8) != 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+    handle
+}
+
+/// Consume this reader handle without invoking `stream.drop-readable` (for ABI ownership transfer).
+pub fn ByteStreamReader.into_drop_handle(move r: ByteStreamReader) -> u32 {
+    let ByteStreamReader { handle, .. } = move r
+    handle
+}
+
+/// Read up to `max_bytes` from this `stream<u8>`, returning `.None` on clean EOF (peer dropped).
+pub fn ByteStreamReader.read_chunk(mut r: ByteStreamReader, max_bytes: u64) -> Option<Vec<u8>> {
+    if (r.touched & 2u8) != 0u8 { return Option.None }
+    if max_bytes == 0u64 { return Option.Some([]) }
+    r.touched = r.touched | 1u8
+    if std.os.wasm_env() is .WasiP3 {
+        let buf = std.wasm.cabi.Block.alloc(max_bytes, 1u64)
+        let raw_st = provide { WasiP3ByteStreamRaw } {
+            WasiP3ByteStreamRaw.stream_read_async(r.handle, buf.ptr32(), max_bytes.to_u32())
+        }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(r.handle)
+            other => other
+        }
+        let out: Option<Vec<u8>> = match st {
+            AsyncOpStatus.Completed { count } => Option.Some(std.wasm.cabi.lift_bytes(buf.ptr32(), count))
+            AsyncOpStatus.Dropped { count } => {
+                // Once `Dropped` is observed, the writable end is closed — never call `stream.read` again!
+                r.touched = r.touched | 2u8
+                if count == 0u32 {
+                    Option.None
+                } else {
+                    Option.Some(std.wasm.cabi.lift_bytes(buf.ptr32(), count))
+                }
+            }
+            _ => {
+                r.touched = r.touched | 2u8
+                Option.None
+            }
+        }
+        buf.free()
+        return out
+    }
+    Option.None
+}
+
+/// Drain every byte until EOF and drop the readable handle cleanly.
+pub fn ByteStreamReader.read_all(move r: ByteStreamReader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cur = move r
+    while true {
+        match cur.read_chunk(4096u64) {
+            Option.Some(chunk) => {
+                if chunk.len() == 0u64 { break }
+                for b in chunk { out.push(b) }
+            }
+            Option.None => break
+        }
+    }
+    cur.close()
+    out
+}
+
+/// Drop this readable `stream<u8>` endpoint via `canon stream.drop-readable`.
+pub fn ByteStreamReader.close(move r: ByteStreamReader) {
+    let ByteStreamReader { handle, .. } = move r
+    if std.os.wasm_env() is .WasiP3 && handle != 0u32 {
+        provide { WasiP3ByteStreamRaw } { WasiP3ByteStreamRaw.stream_drop_readable(handle) }
+    }
+}
+
+pub fn ByteStreamWriter.wrap(handle: u32) -> ByteStreamWriter { ByteStreamWriter { handle, touched: 0u8 } }
+pub fn ByteStreamWriter.raw(w: ByteStreamWriter) -> u32 { w.handle }
+pub fn ByteStreamWriter.is_eof(w: ByteStreamWriter) -> bool { (w.touched & 2u8) != 0u8 }
+pub fn ByteStreamWriter.into_drop_handle(move w: ByteStreamWriter) -> u32 {
+    let ByteStreamWriter { handle, .. } = move w
+    handle
+}
+
+/// Write a slice of bytes to this `stream<u8>`, returning the number of bytes transferred (0 if peer dropped).
+pub fn ByteStreamWriter.write_chunk(mut w: ByteStreamWriter, data: [u8]) -> u64 {
+    if (w.touched & 2u8) != 0u8 || data.len() == 0u64 { return 0u64 }
+    w.touched = w.touched | 1u8
+    if std.os.wasm_env() is .WasiP3 {
+        let buf = std.wasm.cabi.lower_bytes(data)
+        let raw_st = provide { WasiP3ByteStreamRaw } {
+            WasiP3ByteStreamRaw.stream_write_async(w.handle, buf.ptr32(), data.len().to_u32())
+        }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(w.handle)
+            other => other
+        }
+        buf.free()
+        return match st {
+            AsyncOpStatus.Completed { count } => count.to_u64()
+            AsyncOpStatus.Dropped { count } => {
+                // Once `Dropped` is observed, the readable end is closed — never call `stream.write` again!
+                w.touched = w.touched | 2u8
+                count.to_u64()
+            }
+            AsyncOpStatus.Cancelled { count } => {
+                w.touched = w.touched | 2u8
+                count.to_u64()
+            }
+            AsyncOpStatus.Blocked => 0u64
+        }
+    }
+    0u64
+}
+
+/// Write all bytes in `data` (looping across partial writes), returning `false` if the reader dropped early.
+pub fn ByteStreamWriter.write_all(mut w: ByteStreamWriter, data: [u8]) -> bool {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let wrote = w.write_chunk(data[off..data.len()])
+        off = off + wrote
+        if (w.touched & 2u8) != 0u8 { return off == data.len() }
+        if wrote == 0u64 { return false }
+    }
+    true
+}
+
+/// Start an asynchronous write of `data` without blocking (returns `(AsyncOpStatus, Block)`).
+/// Callers in an async task loop wait on `w.raw()` when `AsyncOpStatus.Blocked` is returned and free `buf` after completion.
+pub fn ByteStreamWriter.write_async_start(w: ByteStreamWriter, data: [u8]) -> (AsyncOpStatus, std.wasm.cabi.Block) {
+    let buf = std.wasm.cabi.lower_bytes(data)
+    if std.os.wasm_env() is .WasiP3 {
+        let raw_st = provide { WasiP3ByteStreamRaw } {
+            WasiP3ByteStreamRaw.stream_write_async(w.handle, buf.ptr32(), data.len().to_u32())
+        }
+        return (decode_async_op_status(raw_st), move buf)
+    }
+    (AsyncOpStatus.Dropped { count: 0u32 }, move buf)
+}
+
+/// Drop this writable `stream<u8>` endpoint via `canon stream.drop-writable` (signals EOF to reader).
+pub fn ByteStreamWriter.close(move w: ByteStreamWriter) {
+    let ByteStreamWriter { handle, .. } = move w
+    if std.os.wasm_env() is .WasiP3 && handle != 0u32 {
+        provide { WasiP3ByteStreamRaw } { WasiP3ByteStreamRaw.stream_drop_writable(handle) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic typed `stream<T>` & `future<T>` linear handles
+// ---------------------------------------------------------------------------
+
+/// Owned readable endpoint of a typed Component Model `stream<T>`.
+pub linear struct StreamReader<T> {
+    priv handle: u32,
+}
+
+pub fn StreamReader.wrap<T: ?Discard>(handle: u32) -> StreamReader<T> {
+    StreamReader<T> { handle }
+}
+
+pub fn StreamReader.raw<T: ?Discard>(r: StreamReader<T>) -> u32 { r.handle }
+
+pub fn StreamReader.into_drop_handle<T: ?Discard>(move r: StreamReader<T>) -> u32 {
+    let StreamReader { handle } = move r
+    handle
+}
+
+/// Owned writable endpoint of a typed Component Model `stream<T>`.
+pub linear struct StreamWriter<T> {
+    priv handle: u32,
+}
+
+pub fn StreamWriter.wrap<T: ?Discard>(handle: u32) -> StreamWriter<T> {
+    StreamWriter<T> { handle }
+}
+
+pub fn StreamWriter.raw<T: ?Discard>(w: StreamWriter<T>) -> u32 { w.handle }
+
+pub fn StreamWriter.into_drop_handle<T: ?Discard>(move w: StreamWriter<T>) -> u32 {
+    let StreamWriter { handle } = move w
+    handle
+}
+
+/// Owned readable endpoint of a Component Model `future<T>`.
+pub linear struct FutureReader<T> {
+    priv handle: u32,
+}
+
+pub fn FutureReader.wrap<T: ?Discard>(handle: u32) -> FutureReader<T> {
+    FutureReader<T> { handle }
+}
+
+pub fn FutureReader.raw<T: ?Discard>(r: FutureReader<T>) -> u32 { r.handle }
+
+pub fn FutureReader.into_drop_handle<T: ?Discard>(move r: FutureReader<T>) -> u32 {
+    let FutureReader { handle } = move r
+    handle
+}
+
+/// Owned writable endpoint of a Component Model `future<T>`.
+pub linear struct FutureWriter<T> {
+    priv handle: u32,
+}
+
+pub fn FutureWriter.wrap<T: ?Discard>(handle: u32) -> FutureWriter<T> {
+    FutureWriter<T> { handle }
+}
+
+pub fn FutureWriter.raw<T: ?Discard>(w: FutureWriter<T>) -> u32 { w.handle }
+
+pub fn FutureWriter.into_drop_handle<T: ?Discard>(move w: FutureWriter<T>) -> u32 {
+    let FutureWriter { handle } = move w
+    handle
+}
+
+// ---------------------------------------------------------------------------
+// Ready-to-use built-in `future<string>`, `future<u32>`, and unit `future` APIs
+// ---------------------------------------------------------------------------
+
+/// Create a connected `(FutureWriter<str>, FutureReader<str>)` pair backed by `canon future.new (future string)`.
+pub fn string_future_new() -> (FutureWriter<str>, FutureReader<str>) {
+    if std.os.wasm_env() is .WasiP3 {
+        let pair = provide { WasiP3StringFutureRaw } { WasiP3StringFutureRaw.future_new() }
+        let (r, w) = unpack_endpoint_pair(pair)
+        (FutureWriter.wrap<str>(w), FutureReader.wrap<str>(r))
+    } else {
+        (FutureWriter.wrap<str>(0u32), FutureReader.wrap<str>(0u32))
+    }
+}
+
+/// Resolve a `FutureWriter<str>` with `value` and drop the writable handle.
+pub fn string_future_write(move w: FutureWriter<str>, value: str) -> bool {
+    let h = w.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let sblk = std.wasm.cabi.lower_str(value)
+        let slot = std.wasm.cabi.Block.alloc(8u64, 4u64)
+        let sl = slot.slice()
+        let _ = (try sl.write_u32(0u64, sblk.ptr32())).ok()
+        let _ = (try sl.write_u32(4u64, value.len().to_u32())).ok()
+        let raw_st = provide { WasiP3StringFutureRaw } {
+            WasiP3StringFutureRaw.future_write_async(h, slot.ptr32())
+        }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        slot.free()
+        sblk.free()
+        provide { WasiP3StringFutureRaw } { WasiP3StringFutureRaw.future_drop_writable(h) }
+        return st is AsyncOpStatus.Completed { .. }
+    }
+    false
+}
+
+/// Read the resolved `str` from a `FutureReader<str>` and drop the readable handle.
+pub fn string_future_read(move r: FutureReader<str>) -> Option<str> {
+    let h = r.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let slot = std.wasm.cabi.Block.alloc(8u64, 4u64)
+        let raw_st = provide { WasiP3StringFutureRaw } {
+            WasiP3StringFutureRaw.future_read_async(h, slot.ptr32())
+        }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        let out: Option<str> = if st is AsyncOpStatus.Completed { .. } {
+            let sl = slot.slice()
+            let sp = (try sl.read_u32_le(0u64)).ok() ?? 0u32
+            let sn = (try sl.read_u32_le(4u64)).ok() ?? 0u32
+            let s = (try std.wasm.cabi.lift_str(sp, sn)).ok() ?? ""
+            std.wasm.cabi.free_raw32(sp, sn)
+            Option.Some(s)
+        } else {
+            Option.None
+        }
+        slot.free()
+        provide { WasiP3StringFutureRaw } { WasiP3StringFutureRaw.future_drop_readable(h) }
+        return out
+    }
+    Option.None
+}
+
+/// Drop an unread `FutureReader<str>` via `canon future.drop-readable`.
+pub fn string_future_close_reader(move r: FutureReader<str>) {
+    let h = r.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        provide { WasiP3StringFutureRaw } { WasiP3StringFutureRaw.future_drop_readable(h) }
+    }
+}
+
+/// Drop an unresolved `FutureWriter<str>` via `canon future.drop-writable`.
+pub fn string_future_close_writer(move w: FutureWriter<str>) {
+    let h = w.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        provide { WasiP3StringFutureRaw } { WasiP3StringFutureRaw.future_drop_writable(h) }
+    }
+}
+
+/// Create a connected `(FutureWriter<u32>, FutureReader<u32>)` pair backed by `canon future.new (future u32)`.
+pub fn u32_future_new() -> (FutureWriter<u32>, FutureReader<u32>) {
+    if std.os.wasm_env() is .WasiP3 {
+        let pair = provide { WasiP3U32FutureRaw } { WasiP3U32FutureRaw.future_new() }
+        let (r, w) = unpack_endpoint_pair(pair)
+        (FutureWriter.wrap<u32>(w), FutureReader.wrap<u32>(r))
+    } else {
+        (FutureWriter.wrap<u32>(0u32), FutureReader.wrap<u32>(0u32))
+    }
+}
+
+/// Resolve a `FutureWriter<u32>` with `value` and drop the writable handle.
+pub fn u32_future_write(move w: FutureWriter<u32>, value: u32) -> bool {
+    let h = w.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let slot = std.wasm.cabi.Block.alloc(4u64, 4u64)
+        let _ = (try slot.slice().write_u32(0u64, value)).ok()
+        let raw_st = provide { WasiP3U32FutureRaw } { WasiP3U32FutureRaw.future_write_async(h, slot.ptr32()) }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        slot.free()
+        provide { WasiP3U32FutureRaw } { WasiP3U32FutureRaw.future_drop_writable(h) }
+        return st is AsyncOpStatus.Completed { .. }
+    }
+    false
+}
+
+/// Read the resolved `u32` from a `FutureReader<u32>` and drop the readable handle.
+pub fn u32_future_read(move r: FutureReader<u32>) -> Option<u32> {
+    let h = r.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let slot = std.wasm.cabi.Block.alloc(4u64, 4u64)
+        let raw_st = provide { WasiP3U32FutureRaw } { WasiP3U32FutureRaw.future_read_async(h, slot.ptr32()) }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        let out: Option<u32> = if st is AsyncOpStatus.Completed { .. } {
+            Option.Some((try slot.slice().read_u32_le(0u64)).ok() ?? 0u32)
+        } else {
+            Option.None
+        }
+        slot.free()
+        provide { WasiP3U32FutureRaw } { WasiP3U32FutureRaw.future_drop_readable(h) }
+        return out
+    }
+    Option.None
+}
+
+/// Create a connected unit `(FutureWriter<()>, FutureReader<()>)` pair backed by `canon future.new (future)`.
+pub fn unit_future_new() -> (FutureWriter<()>, FutureReader<()>) {
+    if std.os.wasm_env() is .WasiP3 {
+        let pair = provide { WasiP3UnitFutureRaw } { WasiP3UnitFutureRaw.future_new() }
+        let (r, w) = unpack_endpoint_pair(pair)
+        (FutureWriter.wrap<()>(w), FutureReader.wrap<()>(r))
+    } else {
+        (FutureWriter.wrap<()>(0u32), FutureReader.wrap<()>(0u32))
+    }
+}
+
+/// Resolve a unit `FutureWriter<()>` and drop the writable handle.
+pub fn unit_future_write(move w: FutureWriter<()>) -> bool {
+    let h = w.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let raw_st = provide { WasiP3UnitFutureRaw } { WasiP3UnitFutureRaw.future_write_async(h, 0u32) }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        provide { WasiP3UnitFutureRaw } { WasiP3UnitFutureRaw.future_drop_writable(h) }
+        return st is AsyncOpStatus.Completed { .. }
+    }
+    false
+}
+
+/// Wait for a unit `FutureReader<()>` to complete and drop the readable handle.
+pub fn unit_future_read(move r: FutureReader<()>) -> bool {
+    let h = r.into_drop_handle()
+    if std.os.wasm_env() is .WasiP3 && h != 0u32 {
+        let raw_st = provide { WasiP3UnitFutureRaw } { WasiP3UnitFutureRaw.future_read_async(h, 0u32) }
+        let st = match decode_async_op_status(raw_st) {
+            AsyncOpStatus.Blocked => wait_single_async_op(h)
+            other => other
+        }
+        provide { WasiP3UnitFutureRaw } { WasiP3UnitFutureRaw.future_drop_readable(h) }
+        return st is AsyncOpStatus.Completed { .. }
+    }
+    false
+}

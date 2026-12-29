@@ -41,9 +41,10 @@ priv fn item_kind_after(mut c: Ctx, copy_at: Option<blood.TextSpan>, move schema
             let origin = item_origin(it, c.ns, it.name, c.path)
             let type_params = item_generics_for_vis(mut c, it.generics, GenericOwner.Data { what: "struct" }, it.private_item)?
             let head = nominal_attrs(c, it, copy_at)?
+            let (component, struct_wit, head_rest) = extract_nominal_component_attrs(c, true, head.attrs.clone())?
             let fs = item_fields(mut c, fields, FieldOwner.Struct)?
-            let attrs = item_nominal_attrs(mut c, head.attrs)?
-            blood.DefKind.Struct { origin, type_params, ownership: head.ownership, repr: struct_repr(c, head, fs)?, align: head.align, fields: fs, interior_mut: head.interior_mut, attrs }
+            let attrs = item_nominal_attrs(mut c, head_rest)?
+            blood.DefKind.Struct { origin, type_params, ownership: head.ownership, repr: struct_repr(c, head, fs)?, align: head.align, fields: fs, interior_mut: head.interior_mut, attrs, component, wit: struct_wit }
         }
         blood.SurfaceItemKind.Enum { variants } => {
             if variants.len() == 0 { fail word_reject(blood.Code.UnsupportedType, it.span, "enum `${it.name}` must declare at least one variant") }
@@ -51,9 +52,13 @@ priv fn item_kind_after(mut c: Ctx, copy_at: Option<blood.TextSpan>, move schema
             let type_params = item_generics_for_vis(mut c, it.generics, GenericOwner.Data { what: "enum" }, it.private_item)?
             let vs: Vec<blood.DefVariant> = Vec.with_capacity<blood.DefVariant>(variants.len())
             let head = nominal_attrs(c, it, copy_at)?
-            for v: blood.SurfaceVariant in variants { vs.push(blood.DefVariant { name: v.name.clone(), private: v.private, fields: item_fields(mut c, v.fields, FieldOwner.Variant)?, attrs: item_attrs(mut c, v.attrs)? }) }
-            let attrs = item_nominal_attrs(mut c, head.attrs)?
-            blood.DefKind.Enum { origin, type_params, ownership: head.ownership, repr: enum_repr(head, vs)?, align: head.align, variants: vs, attrs }
+            let (_, enum_wit, head_rest) = extract_nominal_component_attrs(c, false, head.attrs.clone())?
+            for v: blood.SurfaceVariant in variants {
+                let (vwit, vrest) = extract_wit_meta_attr(c, v.attrs, false, false, false, "an enum variant")?
+                vs.push(blood.DefVariant { name: v.name.clone(), private: v.private, fields: item_fields(mut c, v.fields, FieldOwner.Variant)?, attrs: item_attrs(mut c, vrest)?, wit: vwit })
+            }
+            let attrs = item_nominal_attrs(mut c, head_rest)?
+            blood.DefKind.Enum { origin, type_params, ownership: head.ownership, repr: enum_repr(head, vs)?, align: head.align, variants: vs, attrs, wit: enum_wit }
         }
         blood.SurfaceItemKind.Const { ty: t, value } => {
             let origin = item_origin(it, c.ns, it.name, c.path)
@@ -1532,9 +1537,12 @@ pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwne
         let field = fields[fi]
         let t = ty(mut c, field.ty)?
         let align: u32 = 0
+        let fwit: Option<blood.WitMeta> = Option.None
         let attrs: Vec<blood.DefAttr> = if field.attrs.len() == 0 { [] } else {
+            let (parsed_wit, non_wit) = extract_wit_meta_attr(c, field.attrs, false, false, false, "a field")?
+            fwit = parsed_wit
             let rest: Vec<blood.SurfaceAttr> = []
-            for a: blood.SurfaceAttr in field.attrs {
+            for a: blood.SurfaceAttr in non_wit {
                 if a.path == "align" {
                     if !(owner is FieldOwner.Struct) || align != 0 { fail repr_reject(a.span, "@align goes once on a struct field") }
                     align = attr_align(c, a)?
@@ -1548,7 +1556,7 @@ pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwne
             .Some(value) => .Some(expr_default_empty_collection(mut c, field.ty, t, value)? ?? expr(mut c, Scope {}, value)?)
             .None => .None
         }
-        out.push(blood.DefField { name: field.name.clone(), ty: t, born: Option.None, attrs, private: field.private, default, align })
+        out.push(blood.DefField { name: field.name.clone(), ty: t, born: Option.None, attrs, private: field.private, default, align, wit: fwit })
     }
     out
 }

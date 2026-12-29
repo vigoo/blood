@@ -1,0 +1,155 @@
+/// Stackless continuation frame (`ContFrame`) layout calculation with disjoint-state union overlay.
+///
+/// Header layout (`ptr_size` = 4 on `wasm32`, 8 on 64-bit hosts):
+///   offset 0              : `resume_fn: ptr`
+///   offset ptr_size       : `cancel_fn: ptr`
+///   offset 2 * ptr_size   : `child: ptr`     (active child ContFrame pointer, null when leaf-parked)
+///   offset 3 * ptr_size   : `state: u32`     (suspend point index `0..K-1`)
+///   header_size           : align_up(3 * ptr_size + 4, ptr_size)
+///
+/// Live-across registers and slots whose active suspend-state sets are disjoint reuse the same
+/// byte offsets in the frame payload, keeping frames compact (typically 32–128 bytes).
+namespace compiler;
+
+/// Kind of value stored in a [[ContFrameField]].
+@derive(std.Eq, Copy)
+pub enum ContFieldKind {
+    Reg,
+    Slot,
+}
+
+/// One field inside a synthesized `ContFrame`.
+@derive(std.Eq, Copy)
+pub struct ContFrameField {
+    pub kind: ContFieldKind,
+    pub id: u32,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    /// True when the slot is address-taken and must remain at a stable offset across all states.
+    pub pinned: bool,
+}
+
+/// Complete byte layout of a suspending function's heap-allocated `ContFrame`.
+pub struct ContFrameLayout {
+    pub ptr_size: u32,
+    pub header_size: u32,
+    pub total_size: u32,
+    pub total_align: u32,
+    pub fields: Vec<ContFrameField>,
+}
+
+priv fn coro_align_up(v: u32, align: u32) -> u32 {
+    if align <= 1u32 { return v }
+    let rem = v % align
+    if rem == 0u32 { v } else { v + (align - rem) }
+}
+
+@derive(Copy)
+priv struct ContPlacedSpan {
+    offset: u32,
+    size: u32,
+    /// Bitset of suspend states (`bit k` set iff live across site `k`; `0xFFFF_FFFF_FFFF_FFFF` for pinned/overflow).
+    state_mask: u64,
+}
+
+priv fn coro_state_mask_for_reg(liveness: CoroLiveness, reg: u32) -> u64 {
+    let mask: u64 = 0u64
+    for k in 0u64..liveness.sites.len() {
+        for r in liveness.sites[k].live_regs {
+            if r == reg {
+                if k < 64u64 { mask = mask | (1u64 << k) } else { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+                break
+            }
+        }
+    }
+    mask
+}
+
+priv fn coro_state_mask_for_slot(liveness: CoroLiveness, slot: u32) -> u64 {
+    if liveness.pinned_slots.contains(slot) { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let mask: u64 = 0u64
+    for k in 0u64..liveness.sites.len() {
+        for s in liveness.sites[k].live_slots {
+            if s == slot {
+                if k < 64u64 { mask = mask | (1u64 << k) } else { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+                break
+            }
+        }
+    }
+    mask
+}
+
+priv fn coro_place_field(
+    mut placed: Vec<ContPlacedSpan>,
+    header_size: u32,
+    size: u32,
+    align: u32,
+    mask: u64,
+) -> u32 {
+    let eff_sz = if size == 0u32 { 1u32 } else { size }
+    let eff_al = if align == 0u32 { 1u32 } else { align }
+    // Greedy first-fit union overlay: scan candidate offsets starting at `header_size`.
+    let cand = coro_align_up(header_size, eff_al)
+    loop {
+        let conflict = false
+        let next_cand = cand
+        for sp in placed {
+            // Two fields conflict iff their live-state masks overlap AND their byte ranges overlap.
+            if (sp.state_mask & mask) != 0u64 {
+                let sp_end = sp.offset + sp.size
+                let cand_end = cand + eff_sz
+                if cand < sp_end && sp.offset < cand_end {
+                    conflict = true
+                    let bumped = coro_align_up(sp_end, eff_al)
+                    if bumped > next_cand { next_cand = bumped }
+                }
+            }
+        }
+        if !conflict {
+            placed.push(ContPlacedSpan { offset: cand, size: eff_sz, state_mask: mask })
+            return cand
+        }
+        cand = next_cand
+    }
+}
+
+/// Compute a compact `ContFrameLayout` for `liveness` with `ptr_size` (`4` on wasm32, `8` on 64-bit).
+priv fn coro_compute_frame_layout(liveness: CoroLiveness, ptr_size: u32) -> ContFrameLayout {
+    let header_size = coro_align_up(ptr_size * 3u32 + 4u32, ptr_size)
+    let placed: Vec<ContPlacedSpan> = []
+    let fields: Vec<ContFrameField> = []
+
+    // Collect unique live regs and slots across all sites in deterministic sorted order.
+    let all_regs: Set<u32> = Set.new()
+    let all_slots: Set<u32> = Set.new()
+    for s in liveness.sites {
+        for r in s.live_regs { let _ = all_regs.insert(r) }
+        for sl in s.live_slots { let _ = all_slots.insert(sl) }
+    }
+    let reg_list = coro_sorted_vec(all_regs)
+    let slot_list = coro_sorted_vec(all_slots)
+
+    // Place pinned slots first (they occupy all states), then unpinned slots, then regs.
+    let max_end = header_size
+    let max_align = ptr_size
+    let slot_sz = 8u32
+    let slot_al = 8u32
+    for sl in slot_list {
+        let pinned = liveness.pinned_slots.contains(sl)
+        let mask = coro_state_mask_for_slot(liveness, sl)
+        let off = coro_place_field(mut placed, header_size, slot_sz, slot_al, mask)
+        if off + slot_sz > max_end { max_end = off + slot_sz }
+        if slot_al > max_align { max_align = slot_al }
+        fields.push(ContFrameField { kind: ContFieldKind.Slot, id: sl, offset: off, size: slot_sz, align: slot_al, pinned })
+    }
+    for r in reg_list {
+        let mask = coro_state_mask_for_reg(liveness, r)
+        let off = coro_place_field(mut placed, header_size, slot_sz, slot_al, mask)
+        if off + slot_sz > max_end { max_end = off + slot_sz }
+        if slot_al > max_align { max_align = slot_al }
+        fields.push(ContFrameField { kind: ContFieldKind.Reg, id: r, offset: off, size: slot_sz, align: slot_al, pinned: false })
+    }
+    let total_size = coro_align_up(max_end, max_align)
+    ContFrameLayout { ptr_size, header_size, total_size, total_align: max_align, fields }
+}

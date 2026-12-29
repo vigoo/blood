@@ -1,0 +1,256 @@
+/// Attribute resolution for native Component Model annotations:
+/// - `@component_import("ns:pkg/iface@ver" [, resource: R])`
+/// - `@component_export("ns:pkg/iface@ver" [, resource: R])` or bare `@component_export`
+/// - `@component_resource("ns:pkg/iface@ver" [, name: "kebab-name"])`
+/// - `@wit(name: "kebab-name", constructor, async, flags)`
+namespace blood.resolve;
+
+priv fn component_attr_str(c: Ctx, expr_id: blood.SurfaceExprId, attr_span: blood.TextSpan, what: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    if expr_id.index() >= c.s.exprs.len() {
+        fail gap(attr_span, blood.Feature.Construct { what: blood.Construct.Malformed })
+    }
+    let e = c.s.exprs[expr_id.index()]
+    match e.kind {
+        blood.SurfaceExprKind.Lit { spelling } if blood.is_string_literal(spelling) => attr_text(spelling, e.span)?
+        _ => fail word_reject(blood.Code.Syntax, e.span, "${what} must be a string literal")
+    }
+}
+
+priv fn component_attr_resource_def(mut c: Ctx, expr_id: blood.SurfaceExprId, attr_span: blood.TextSpan) -> std.meta.Def fails { blood.Rejected, blood.Unsupported } {
+    if expr_id.index() >= c.s.exprs.len() {
+        fail gap(attr_span, blood.Feature.Construct { what: blood.Construct.Malformed })
+    }
+    let e = c.s.exprs[expr_id.index()]
+    let Option.Some(parts) = segments(c.s, expr_id) else {
+        fail word_reject(blood.Code.Syntax, e.span, "`resource:` must name a `@component_resource` type")
+    }
+    let path = std.text.join(parts, ".")
+    let m = lookup_dotted_def_mut(mut c, path, e.span)?
+    if m is .Member { .. } {
+        fail unbound_near(e.span, path, near_bound_mut(mut c, path))
+    }
+    meaning_ref(mut c, m, e.span)?
+}
+
+priv fn parse_component_import_or_export(
+    mut c: Ctx,
+    a: blood.SurfaceAttr,
+    is_export: bool,
+    allow_bare: bool,
+) -> blood.DefComponentAttr fails { blood.Rejected, blood.Unsupported } {
+    let label = if is_export { "@component_export" } else { "@component_import" }
+    if a.args.len() == 0 {
+        if allow_bare {
+            return blood.DefComponentAttr.Export { iface: "", resource: Option.None }
+        }
+        fail word_reject(blood.Code.Syntax, a.span, "${label} requires a WIT interface string, e.g. ${label}(\"ns:pkg/iface@0.1.0\")")
+    }
+    if a.args.len() > 2 {
+        fail word_reject(blood.Code.Syntax, a.span, "${label} takes at most 2 arguments: (\"ns:pkg/iface@ver\" [, resource: Type])")
+    }
+    if a.args[0].key != "" {
+        fail word_reject(blood.Code.Syntax, a.span, "${label} expects the WIT interface string as its first positional argument")
+    }
+    let iface = component_attr_str(c, a.args[0].value, a.span, "${label} interface")?
+    if !blood.wit_iface_id_ok(iface) {
+        fail word_reject(blood.Code.Syntax, a.span, "invalid WIT interface identifier `${iface}` in ${label}; expected `ns:pkg/iface@ver`, `ns:pkg/iface`, or a kebab-case name")
+    }
+    let resource: Option<std.meta.Def> = if a.args.len() == 2 {
+        if a.args[1].key != "resource" {
+            fail word_reject(blood.Code.Syntax, a.span, "${label} only accepts `resource: Type` as its second argument")
+        }
+        Option.Some(component_attr_resource_def(mut c, a.args[1].value, a.span)?)
+    } else {
+        Option.None
+    }
+    if is_export {
+        blood.DefComponentAttr.Export { iface, resource }
+    } else {
+        blood.DefComponentAttr.Import { iface, resource }
+    }
+}
+
+priv fn parse_component_resource_attr(c: Ctx, a: blood.SurfaceAttr) -> blood.DefComponentAttr fails { blood.Rejected, blood.Unsupported } {
+    if a.args.len() == 0 || a.args.len() > 2 || a.args[0].key != "" {
+        fail word_reject(blood.Code.Syntax, a.span, "@component_resource expects (\"ns:pkg/iface@ver\" [, name: \"kebab-name\"])")
+    }
+    let iface = component_attr_str(c, a.args[0].value, a.span, "@component_resource interface")?
+    if !blood.wit_iface_id_ok(iface) {
+        fail word_reject(blood.Code.Syntax, a.span, "invalid WIT interface identifier `${iface}` in @component_resource; expected `ns:pkg/iface@ver`, `ns:pkg/iface`, or a kebab-case name")
+    }
+    let wit_name = if a.args.len() == 2 {
+        if a.args[1].key != "name" {
+            fail word_reject(blood.Code.Syntax, a.span, "@component_resource only accepts `name: \"kebab-name\"` as its second argument")
+        }
+        let n = component_attr_str(c, a.args[1].value, a.span, "@component_resource name")?
+        if !blood.wit_kebab_name_ok(n) {
+            fail word_reject(blood.Code.Syntax, a.span, "invalid WIT kebab-case name `${n}` in @component_resource")
+        }
+        n
+    } else {
+        ""
+    }
+    blood.DefComponentAttr.Resource { iface, wit_name }
+}
+
+/// Extract `@wit(...)` metadata from `attrs`, returning `(wit_meta, remaining_attrs)`.
+priv fn extract_wit_meta_attr(
+    c: Ctx,
+    attrs: Vec<blood.SurfaceAttr>,
+    allow_constructor: bool,
+    allow_async: bool,
+    allow_flags: bool,
+    owner: str,
+) -> (Option<blood.WitMeta>, Vec<blood.SurfaceAttr>) fails { blood.Rejected, blood.Unsupported } {
+    let meta = blood.WitMeta {}
+    let seen_span: Option<blood.TextSpan> = Option.None
+    let rest: Vec<blood.SurfaceAttr> = []
+    for a in attrs {
+        if a.path != "wit" {
+            rest.push(a.clone())
+            continue
+        }
+        if seen_span is Option.Some(prev) {
+            fail dup_reject_at(a.span, prev, "duplicate @wit attribute on ${owner}; combine arguments into one @wit(...)")
+        }
+        if a.args.len() == 0 {
+            fail word_reject(blood.Code.Syntax, a.span, "@wit expects at least one argument (e.g. `name: \"kebab-name\"`, `constructor`, `async`, or `flags`)")
+        }
+        for arg in a.args {
+            if arg.key == "name" {
+                if meta.name != "" {
+                    fail word_reject(blood.Code.Syntax, a.span, "duplicate `name:` argument in @wit")
+                }
+                let n = component_attr_str(c, arg.value, a.span, "@wit name")?
+                if !blood.wit_kebab_name_ok(n) {
+                    fail word_reject(blood.Code.Syntax, a.span, "invalid WIT kebab-case name `${n}` in @wit(name: ...)")
+                }
+                meta.name = n
+            } else if arg.key == "" {
+                if arg.value.index() >= c.s.exprs.len() {
+                    fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed })
+                }
+                let e = c.s.exprs[arg.value.index()]
+                let word = match e.kind {
+                    blood.SurfaceExprKind.Path { name } => name
+                    _ => fail word_reject(blood.Code.Syntax, e.span, "unexpected argument in @wit(...); expected `name: \"...\"`, `constructor`, `async`, or `flags`")
+                }
+                if word == "constructor" {
+                    if !allow_constructor {
+                        fail word_reject(blood.Code.Syntax, e.span, "@wit(constructor) is only valid on a resource-scoped service operation")
+                    }
+                    if meta.is_constructor { fail word_reject(blood.Code.Syntax, e.span, "duplicate `constructor` in @wit") }
+                    meta.is_constructor = true
+                } else if word == "async" {
+                    if !allow_async {
+                        fail word_reject(blood.Code.Syntax, e.span, "@wit(async) is only valid on a service operation")
+                    }
+                    if meta.is_async { fail word_reject(blood.Code.Syntax, e.span, "duplicate `async` in @wit") }
+                    meta.is_async = true
+                } else if word == "flags" {
+                    if !allow_flags {
+                        fail word_reject(blood.Code.Syntax, e.span, "@wit(flags) is only valid on a struct")
+                    }
+                    if meta.is_flags { fail word_reject(blood.Code.Syntax, e.span, "duplicate `flags` in @wit") }
+                    meta.is_flags = true
+                } else {
+                    fail word_reject(blood.Code.Syntax, e.span, "unknown @wit flag `${word}`; expected `name: \"...\"`, `constructor`, `async`, or `flags`")
+                }
+            } else {
+                fail word_reject(blood.Code.Syntax, a.span, "unknown @wit key `${arg.key}:`; expected `name:`")
+            }
+        }
+        seen_span = Option.Some(a.span)
+    }
+    if meta.is_constructor && meta.name != "" {
+        let sp = seen_span ?? blood.TextSpan { lo: 0, hi: 0 }
+        fail word_reject(blood.Code.Syntax, sp, "@wit(constructor) cannot be combined with `name:` (WIT constructors are always named `[constructor]<resource>`)")
+    }
+    if meta.is_constructor && meta.is_async {
+        let sp = seen_span ?? blood.TextSpan { lo: 0, hi: 0 }
+        fail word_reject(blood.Code.Syntax, sp, "@wit(constructor) cannot be combined with `async` (use an async static `open` operation instead)")
+    }
+    let out: Option<blood.WitMeta> = if seen_span is Option.Some && !meta.is_empty() { Option.Some(meta) } else { Option.None }
+    (out, rest)
+}
+
+/// Extract `@component_import`, `@component_export`, and `@wit(name: ...)` from a `service` header.
+priv fn extract_service_component_attrs(
+    mut c: Ctx,
+    attrs: Vec<blood.SurfaceAttr>,
+) -> (Option<blood.DefComponentAttr>, Option<blood.WitMeta>, Vec<blood.SurfaceAttr>) fails { blood.Rejected, blood.Unsupported } {
+    let comp: Option<blood.DefComponentAttr> = Option.None
+    let comp_span: Option<blood.TextSpan> = Option.None
+    let non_comp: Vec<blood.SurfaceAttr> = []
+    for a in attrs {
+        if a.path == "component_import" || a.path == "component_export" {
+            if comp_span is Option.Some(prev) {
+                fail dup_reject_at(a.span, prev, "a service may carry at most one @component_import or @component_export attribute")
+            }
+            comp = Option.Some(parse_component_import_or_export(mut c, a, a.path == "component_export", false)?)
+            comp_span = Option.Some(a.span)
+        } else if a.path == "component_resource" {
+            fail word_reject(blood.Code.Syntax, a.span, "@component_resource is only valid on a `struct` or `linear struct`, not a `service`")
+        } else {
+            non_comp.push(a.clone())
+        }
+    }
+    let (wit_meta, rest) = extract_wit_meta_attr(c, non_comp, false, false, false, "a `service`")?
+    (comp, wit_meta, rest)
+}
+
+/// Extract `@component_export` from a `layer` header.
+priv fn extract_layer_component_attrs(
+    mut c: Ctx,
+    attrs: Vec<blood.SurfaceAttr>,
+) -> (Option<blood.DefComponentAttr>, Vec<blood.SurfaceAttr>) fails { blood.Rejected, blood.Unsupported } {
+    let comp: Option<blood.DefComponentAttr> = Option.None
+    let comp_span: Option<blood.TextSpan> = Option.None
+    let rest: Vec<blood.SurfaceAttr> = []
+    for a in attrs {
+        if a.path == "component_export" {
+            if comp_span is Option.Some(prev) {
+                fail dup_reject_at(a.span, prev, "duplicate @component_export attribute on layer")
+            }
+            comp = Option.Some(parse_component_import_or_export(mut c, a, true, true)?)
+            comp_span = Option.Some(a.span)
+        } else if a.path == "component_import" {
+            fail word_reject(blood.Code.Syntax, a.span, "@component_import marks a `service`, not a `layer`")
+        } else if a.path == "component_resource" {
+            fail word_reject(blood.Code.Syntax, a.span, "@component_resource marks a `struct`, not a `layer`")
+        } else {
+            rest.push(a.clone())
+        }
+    }
+    (comp, rest)
+}
+
+/// Extract `@component_resource` (struct only) and `@wit(...)` from a `struct` or `enum` header.
+priv fn extract_nominal_component_attrs(
+    c: Ctx,
+    is_struct: bool,
+    attrs: Vec<blood.SurfaceAttr>,
+) -> (Option<blood.DefComponentAttr>, Option<blood.WitMeta>, Vec<blood.SurfaceAttr>) fails { blood.Rejected, blood.Unsupported } {
+    let comp: Option<blood.DefComponentAttr> = Option.None
+    let comp_span: Option<blood.TextSpan> = Option.None
+    let non_comp: Vec<blood.SurfaceAttr> = []
+    for a in attrs {
+        if a.path == "component_resource" {
+            if !is_struct {
+                fail word_reject(blood.Code.Syntax, a.span, "@component_resource is only valid on a `struct` or `linear struct`, not an `enum`")
+            }
+            if comp_span is Option.Some(prev) {
+                fail dup_reject_at(a.span, prev, "duplicate @component_resource attribute on struct")
+            }
+            comp = Option.Some(parse_component_resource_attr(c, a)?)
+            comp_span = Option.Some(a.span)
+        } else if a.path == "component_import" || a.path == "component_export" {
+            fail word_reject(blood.Code.Syntax, a.span, "@${a.path} is only valid on a `service` or `layer`")
+        } else {
+            non_comp.push(a.clone())
+        }
+    }
+    let owner = if is_struct { "a `struct`" } else { "an `enum`" }
+    let (wit_meta, rest) = extract_wit_meta_attr(c, non_comp, false, false, is_struct, owner)?
+    (comp, wit_meta, rest)
+}

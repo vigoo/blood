@@ -305,6 +305,22 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
             }
             req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || is_os_enum, compiler.VerifyRule.LoadType)?
         }
+        compiler.BirOp.TargetWasmEnv { dst } => {
+            let dt = m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?]
+            let is_env_enum: bool = match dt {
+                compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+                    Option.Some { value: ei } => {
+                        let e = m.enums[ei.to_u64()]
+                        if e.variants.len() != 5 { false } else {
+                            for v in e.variants { if v.fields.len() != 0 { break false } } else { true }
+                        }
+                    }
+                    Option.None => false
+                }
+                _ => false
+            }
+            req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || is_env_enum, compiler.VerifyRule.LoadType)?
+        }
         compiler.BirOp.RtSlicePtr { dst, src } => {
             req_rule(m.types[type_idx_rule(m, regs[src.to_u64()], compiler.VerifyRule.LoadType)?] is compiler.BirTypeNode.Slice, compiler.VerifyRule.LoadType)?
             req_rule(compiler.node_has_scalar(m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?], compiler.BirScalar.U64), compiler.VerifyRule.LoadType)?

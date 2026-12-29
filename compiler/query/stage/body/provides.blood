@@ -209,7 +209,7 @@ priv fn pinned_target_ptr_width<R: blood_core.Reads>(mut ctx: R) -> Option<compi
 priv fn pinned_target_os_mask<R: blood_core.Reads>(mut ctx: R) -> u8 fails { blood_core.ReadFault } {
     let .Some(host) = pinned_host_triple(mut ctx)? else { return 255 }
     let .Some(llvm) = compiler.target_from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
-    let bit = blood.target_os_bit(compiler.target_profile(llvm).os_tag())
+    let bit = compiler.target_profile(llvm).mask_bit()
     if bit != 0 { bit } else { 255 }
 }
 
@@ -253,7 +253,9 @@ priv fn body_layer_target_caps(own_sig: blood.Sig, env: blood.Sigs, own_row: u32
         if blood.row_from(env, own_row, svc) is .Some(r) && r.to_u64() < env.sig_count() {
             let sig = env.sig_view(r.to_u64())
             if sig.node is blood.SigNode.Service { origin, foreign, .. } {
-                caps = caps | blood.service_cap(origin, foreign)
+                if !(foreign && blood.check.provide_wasm_import_only_sig(sig)) {
+                    caps = caps | blood.service_cap(origin, foreign)
+                }
             }
         }
     }

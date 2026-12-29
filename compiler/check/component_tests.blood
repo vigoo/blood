@@ -1,0 +1,413 @@
+/// Phase 4.2 tests: `@component_import`, `@component_export`, `@component_resource`, `@wit(...)`
+/// resolution, canonical codec round-trip, bare `@component_export` layer inheritance, and strict
+/// compile-time WIT type compatibility checking.
+namespace blood.check;
+
+priv fn comp_check_world(src: str) -> Result<BundleWorld, str> {
+    // Provide minimal std.Vec, std.Option, std.Result stubs matching their canonical origins!
+    let w = BundleWorld { env: blood.Sigs.empty(), names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] } }
+    let p0 = blood.TyNode.Param { index: 0u32 }
+    let p1 = blood.TyNode.Param { index: 1u32 }
+    let vec_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [p0.clone(), blood.TyNode.Buf { elem: blood.Ordinal.of(0u64) }] },
+        node: blood.SigNode.Struct {
+            origin: blood.STD_VEC_ORIGIN,
+            fields: [blood.SigField { name: "items", ty: blood.Ordinal.of(1u64), has_default: false, private: false }],
+            ownership: blood.DeclOwnership.Affine,
+        },
+    }
+    let opt_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [p0.clone()] },
+        node: blood.SigNode.Enum {
+            origin: blood.STD_OPTION_ORIGIN,
+            variants: [
+                blood.SigVariant { name: "None", fields: [] },
+                blood.SigVariant { name: "Some", fields: [blood.SigField { name: "value", ty: blood.Ordinal.of(0u64), has_default: false, private: false }] },
+            ],
+            ownership: blood.DeclOwnership.Affine,
+        },
+    }
+    let res_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [blood.SigGeneric { bounds: [] }, blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [p0.clone(), p1.clone()] },
+        node: blood.SigNode.Enum {
+            origin: blood.STD_RESULT_ORIGIN,
+            variants: [
+                blood.SigVariant { name: "Ok", fields: [blood.SigField { name: "value", ty: blood.Ordinal.of(0u64), has_default: false, private: false }] },
+                blood.SigVariant { name: "Err", fields: [blood.SigField { name: "error", ty: blood.Ordinal.of(1u64), has_default: false, private: false }] },
+            ],
+            ownership: blood.DeclOwnership.Affine,
+        },
+    }
+    let h_vec = fx_hash(1)
+    let h_opt = fx_hash(2)
+    let h_res = fx_hash(3)
+    let _ = blood.Sigs.push_instance(mut w.env, h_vec, vec_sig, [])
+    w.env.names.push("Vec")
+    blood.Names.bind(mut w.names, "Vec", h_vec)
+    let _ = blood.Sigs.push_instance(mut w.env, h_opt, opt_sig, [])
+    w.env.names.push("Option")
+    blood.Names.bind(mut w.names, "Option", h_opt)
+    let _ = blood.Sigs.push_instance(mut w.env, h_res, res_sig, [])
+    w.env.names.push("Result")
+    blood.Names.bind(mut w.names, "Result", h_res)
+
+    try {
+        let tree = blood.parse(src)?
+        let rows = blood.resolve.resolve_items_at(tree, [i.to_u32() for i in 0..tree.items.len()], w.names, "test.blood")?
+        for i in 0..rows.len() {
+            let d = rows[i].draft.def
+            // Round-trip through canonical binary codec to verify zero metadata loss!
+            let bytes = try { blood.codec.encode(d)? } catch {
+                _ => fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.Syntax, args: [blood.DiagArg.Word { text: "codec encode failed" }] }] }
+            }
+            let rt = try { blood.codec.decode(bytes[..])? } catch {
+                _ => fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.Syntax, args: [blood.DiagArg.Word { text: "codec decode failed" }] }] }
+            }
+            let (slot, edges) = bundle_rows(rt, w.env)?
+            w.env.slot = slot
+            let sig = blood.check.sig_of(rt, w.env)?
+            let h = blood.resolve.group_plain_hash(rt, tree.items[i].span)?
+            let name = "demo.${tree.items[i].name}"
+            let _ = blood.Sigs.push_instance(mut w.env, h, sig, edges)
+            w.env.names.push(name.clone())
+            blood.Names.bind(mut w.names, name, h)
+            blood.Names.bind(mut w.names, tree.items[i].name.clone(), h)
+        }
+        Result.Ok(w)
+    } catch {
+        blood.Rejected { diags } => {
+            let msg = if diags.len() > 0u64 {
+                for arg in diags[0].args {
+                    if arg is blood.DiagArg.Word { text } { break text.clone() }
+                } else { "rejected" }
+            } else { "rejected" }
+            Result.Err(msg)
+        }
+        blood.Unsupported { .. } => Result.Err("unsupported")
+    }
+}
+
+test "component attributes: valid imports, exports, resources, fails, renames, flags, and bare layer inheritance" {
+    let src = """
+namespace demo;
+
+@wit(name: "user-record")
+pub struct User {
+    pub id: u64
+    @wit(name: "display-name")
+    pub name: str
+    pub tags: Vec<str>
+    pub active: bool
+}
+
+@wit(flags)
+pub struct Perms {
+    pub bits: u32
+}
+
+pub enum Role {
+    Guest
+    Member
+    @wit(name: "super-admin")
+    Admin
+}
+
+pub enum LookupErr {
+    NotFound
+    Denied { reason: str }
+}
+
+@component_resource("demo:app/store@0.1.0")
+pub linear struct Bucket {
+    priv handle: u32
+}
+
+@component_resource("demo:app/store@0.1.0", name: "counter-res")
+pub struct Counter {
+    pub value: u32
+}
+
+@component_import("demo:app/store@0.1.0", resource: Bucket)
+pub service BucketOps {
+    @wit(constructor)
+    fn open_new(name: str) -> Bucket
+    fn get(b: Bucket, key: str) -> Option<Vec<u8>>
+    @wit(name: "put-entry", async)
+    fn put(b: Bucket, key: str, val: Vec<u8>) fails { LookupErr }
+}
+
+@component_import("demo:app/store@0.1.0")
+pub service Store {
+    fn lookup(id: u64, perms: Perms) -> Result<User, LookupErr>
+    fn fetch(id: u64) -> User fails { LookupErr }
+    fn pair(a: i32, b: f64) -> (str, bool)
+}
+
+@component_export("demo:app/api@0.1.0")
+pub service Api {
+    @wit(name: "greet-user")
+    fn greet(u: User, r: Role) -> str fails { LookupErr }
+    fn ping()
+}
+
+@component_export
+pub layer MyApi: Api {
+    fn greet(u: User, r: Role) -> str fails { LookupErr } {
+        let _ = r
+        u.name
+    }
+    fn ping() {}
+}
+
+@component_export("demo:app/store@0.1.0", resource: Counter)
+pub service CounterApi {
+    @wit(constructor)
+    fn create(init: u32) -> Counter
+    fn inc(mut c: Counter, by: u32) -> u32
+    fn get(c: Counter) -> u32
+    fn default_start() -> u32
+}
+
+@component_export
+pub layer MyCounter: CounterApi {
+    fn create(init: u32) -> Counter { Counter { value: init } }
+    fn inc(mut c: Counter, by: u32) -> u32 { c.value = c.value + by; c.value }
+    fn get(c: Counter) -> u32 { c.value }
+    fn default_start() -> u32 { 0u32 }
+}
+"""
+    let r = comp_check_world(src)
+    match r {
+        Result.Ok(w) => {
+            // Verify bare `@component_export` on `MyApi` inherited `"demo:app/api@0.1.0"`!
+            let found_my_api = false
+            let found_my_counter = false
+            for i in 0..w.env.names.len() {
+                if w.env.names[i] == "demo.MyApi" {
+                    let s = w.env.sig_view(i)
+                    assert s.node is blood.SigNode.Layer { component: Option.Some(blood.SigComponentAttr.Export { iface: "demo:app/api@0.1.0", resource: Option.None }), .. }
+                    found_my_api = true
+                }
+                if w.env.names[i] == "demo.MyCounter" {
+                    let s = w.env.sig_view(i)
+                    assert s.node is blood.SigNode.Layer { component: Option.Some(blood.SigComponentAttr.Export { iface: "demo:app/store@0.1.0", resource: Option.Some(_) }), .. }
+                    found_my_counter = true
+                }
+            }
+            assert found_my_api
+            assert found_my_counter
+        }
+        Result.Err(msg) => {
+            assert msg == "EXPECTED_OK"
+        }
+    }
+}
+
+test "component attributes: strict WIT type and annotation rejections" {
+    // 1. Closure parameter rejected
+    let r1 = comp_check_world("""
+namespace demo;
+@component_export("demo:app/bad@0.1.0")
+pub service Bad { fn run(cb: u32 -> u32) -> u32 }
+""")
+    assert r1 is Result.Err(m) && m.contains("closures")
+
+    // 2. Generic struct rejected
+    let r2 = comp_check_world("""
+namespace demo;
+pub struct Boxed<T> { pub v: T }
+@component_export("demo:app/bad@0.1.0")
+pub service Bad { fn f(b: Boxed<u32>) -> u32 }
+""")
+    assert r2 is Result.Err(m) && m.contains("generic struct")
+
+    // 3. Cyclic value type rejected
+    let r3 = comp_check_world("""
+namespace demo;
+pub struct Node { pub next: Option<Node> }
+@component_export("demo:app/bad@0.1.0")
+pub service Bad { fn f(n: Node) }
+""")
+    assert r3 is Result.Err(m) && m.contains("cyclic")
+
+    // 4. Multi-error `fails { A, B }` rejected with enum hint
+    let r4 = comp_check_world("""
+namespace demo;
+pub struct ErrA { pub code: u32 }
+pub struct ErrB { pub msg: str }
+@component_export("demo:app/bad@0.1.0")
+pub service Bad { fn f() -> u32 fails { ErrA, ErrB } }
+""")
+    assert r4 is Result.Err(m) && m.contains("single error type")
+
+    // 5. Fallible `@wit(constructor)` rejected (both `fails` and `Result`)
+    let r5a = comp_check_world("""
+namespace demo;
+pub struct MyErr { pub msg: str }
+@component_resource("demo:app/r@0.1.0")
+pub struct Res { pub id: u32 }
+@component_export("demo:app/r@0.1.0", resource: Res)
+pub service ResOps {
+    @wit(constructor)
+    fn create() -> Res fails { MyErr }
+}
+""")
+    assert r5a is Result.Err(m) && m.contains("constructor") && m.contains("fail")
+
+    let r5b = comp_check_world("""
+namespace demo;
+@component_resource("demo:app/r@0.1.0")
+pub struct Res { pub id: u32 }
+@component_export("demo:app/r@0.1.0", resource: Res)
+pub service ResOps {
+    @wit(constructor)
+    fn create() -> Result<Res, str>
+}
+""")
+    assert r5b is Result.Err(m) && m.contains("constructor") && m.contains("Result")
+
+    // 6. Resource interface mismatch rejected
+    let r6 = comp_check_world("""
+namespace demo;
+@component_resource("demo:app/other@0.1.0")
+pub struct Res { pub id: u32 }
+@component_export("demo:app/mine@0.1.0", resource: Res)
+pub service ResOps { fn get(r: Res) -> u32 }
+""")
+    assert r6 is Result.Err(m) && m.contains("conflicts")
+
+    // 7. Duplicate WIT op name after `@wit(name: ...)` normalization rejected
+    let r7 = comp_check_world("""
+namespace demo;
+@component_export("demo:app/dup@0.1.0")
+pub service Dup {
+    fn foo_bar() -> u32
+    @wit(name: "foo-bar")
+    fn other() -> u32
+}
+""")
+    assert r7 is Result.Err(m) && m.contains("duplicate WIT operation name")
+
+    // 8. Private struct field rejected on record
+    let r8 = comp_check_world("""
+namespace demo;
+pub struct Secret { priv x: u32 }
+@component_export("demo:app/sec@0.1.0")
+pub service Sec { fn f(s: Secret) }
+""")
+    assert r8 is Result.Err(m) && m.contains("must be `pub`")
+
+    // 9. Bare `@component_export` on layer whose service has no `@component_export` rejected
+    let r9 = comp_check_world("""
+namespace demo;
+pub service Plain { fn f() -> u32 }
+@component_export
+pub layer MyPlain: Plain { fn f() -> u32 { 1u32 } }
+""")
+    assert r9 is Result.Err(m) && m.contains("bare `@component_export`")
+
+    // 10. Invalid WIT interface identifier rejected
+    let r10 = comp_check_world("""
+namespace demo;
+@component_export("not valid/interface!")
+pub service BadIface { fn f() }
+""")
+    assert r10 is Result.Err(m) && m.contains("invalid WIT interface")
+
+    // 11. Parameterized `@component_export` layer rejected
+    let r11 = comp_check_world("""
+namespace demo;
+@component_export("demo:app/api@0.1.0")
+pub service Api { fn f() -> u32 }
+@component_export
+pub layer BadLayer(x: u32): Api { fn f() -> u32 { x } }
+""")
+    assert r11 is Result.Err(m) && m.contains("constructor parameters")
+
+    // 12. `@component_export` layer conflicting with service interface rejected
+    let r12 = comp_check_world("""
+namespace demo;
+@component_export("demo:app/a@0.1.0")
+pub service Api { fn f() -> u32 }
+@component_export("demo:app/b@0.1.0")
+pub layer BadLayer: Api { fn f() -> u32 { 1u32 } }
+""")
+    assert r12 is Result.Err(m) && m.contains("conflicts")
+
+    // 13. Duplicate WIT field name after rename rejected
+    let r13 = comp_check_world("""
+namespace demo;
+pub struct BadRec {
+    pub my_field: u32
+    @wit(name: "my-field")
+    pub other: u32
+}
+""")
+    assert r13 is Result.Err(m) && m.contains("duplicate WIT field name")
+
+    // 14. `@wit(flags)` with non-unsigned field rejected
+    let r14 = comp_check_world("""
+namespace demo;
+@wit(flags)
+pub struct BadFlags { pub bits: i32 }
+""")
+    assert r14 is Result.Err(m) && m.contains("@wit(flags)")
+
+    // 15. `Vec<Self>` cyclic record rejected
+    let r15 = comp_check_world("""
+namespace demo;
+pub struct Tree { pub kids: Vec<Tree> }
+@component_export("demo:app/tree@0.1.0")
+pub service TreeApi { fn depth(t: Tree) -> u32 }
+""")
+    assert r15 is Result.Err(m) && m.contains("cyclic")
+
+    // 16. `@wit(constructor, name: ...)` and `@wit(constructor, async)` rejected
+    let r16a = comp_check_world("""
+namespace demo;
+@component_resource("demo:app/r@0.1.0")
+pub struct Res { pub id: u32 }
+@component_export("demo:app/r@0.1.0", resource: Res)
+pub service ResOps {
+    @wit(constructor, name: "mk")
+    fn mk() -> Res
+}
+""")
+    assert r16a is Result.Err(m) && m.contains("constructor") && m.contains("name:")
+
+    let r16b = comp_check_world("""
+namespace demo;
+@component_resource("demo:app/r@0.1.0")
+pub struct Res { pub id: u32 }
+@component_export("demo:app/r@0.1.0", resource: Res)
+pub service ResOps {
+    @wit(constructor, async)
+    fn mk() -> Res
+}
+""")
+    assert r16b is Result.Err(m) && m.contains("constructor") && m.contains("async")
+
+    // 17. Unannotated service exported with explicit `@component_export("...", resource: R)` on layer succeeds!
+    let r17 = comp_check_world("""
+namespace demo;
+@component_resource("demo:app/r@0.1.0")
+pub struct Res { pub id: u32 }
+pub service UnannotatedRes {
+    @wit(constructor)
+    fn mk(id: u32) -> Res
+    fn get(r: Res) -> u32
+}
+@component_export("demo:app/r@0.1.0", resource: Res)
+pub layer MyRes: UnannotatedRes {
+    fn mk(id: u32) -> Res { Res { id } }
+    fn get(r: Res) -> u32 { r.id }
+}
+""")
+    assert r17 is Result.Ok(_)
+}

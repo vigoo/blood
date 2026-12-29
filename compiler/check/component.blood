@@ -1,0 +1,552 @@
+/// Compile-time WebAssembly Component Model validation for `@component_import`,
+/// `@component_export`, `@component_resource`, and `@wit(...)`.
+///
+/// Runs during signature checking (`compiler/check/sig/node.blood`) so every invalid WIT boundary
+/// type, cycle, multi-error `fails`, fallible constructor, duplicate WIT name, or mismatched
+/// resource/layer annotation is rejected at `blood check` time with an actionable diagnostic.
+namespace blood.check;
+
+priv fn component_reject(msg: str) -> blood.Rejected {
+    blood.Rejected {
+        diags: [blood.Diag {
+            site: blood.Site.Whole,
+            code: blood.Code.UnsupportedType,
+            args: [blood.DiagArg.Word { text: msg.clone() }],
+        }],
+    }
+}
+
+/// Convert a Blood identifier (`snake_case` or `UpperCamelCase`) into its default WIT `kebab-case` name.
+pub fn component_default_wit_name(name: str) -> str {
+    let out = ""
+    let n = name.len()
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == 95u8 {
+            if out.len() > 0u64 && out.byte(out.len() - 1u64) != 45u8 {
+                out.push("-")
+            }
+        } else if b >= 65u8 && b <= 90u8 {
+            if i > 0u64 && out.len() > 0u64 && out.byte(out.len() - 1u64) != 45u8 {
+                let prev = name.byte(i - 1u64)
+                if prev >= 97u8 && prev <= 122u8 {
+                    out.push("-")
+                }
+            }
+            out.push(std.text.from_utf8_lossy([(b + 32u8)]))
+        } else {
+            out.push(std.text.from_utf8_lossy([b]))
+        }
+    }
+    out
+}
+
+/// Effective WIT name of an item/op/field/variant after applying `@wit(name: ...)`.
+pub fn component_effective_wit_name(blood_name: str, wit: Option<blood.WitMeta>) -> str {
+    match wit {
+        Option.Some(m) if m.name != "" => m.name.clone()
+        _ => component_default_wit_name(blood_name)
+    }
+}
+
+/// Compose `base` (from enclosing def to `service`) with `sub` (from `service` to `resource`).
+priv fn component_rebase_slot(base: blood.SlotPath, sub: blood.SlotPath) -> Option<blood.SlotPath> {
+    if base.forwarded || sub.forwarded { return Option.None }
+    let slots = base.slots.clone()
+    for s in sub.slots { slots.push(s) }
+    Option.Some(blood.SlotPath { slots, forwarded: false })
+}
+
+/// Resolve a `TyNode.Named` slot in either the current definition's `types` (`owner_row = None`)
+/// or an existing signature row in `deps` (`owner_row = Some(r)`).
+priv fn component_resolve_row(deps: blood.Sigs, owner_row: Option<u32>, slot: blood.SlotPath) -> Option<u32> {
+    match owner_row {
+        Option.None => blood.row_at(deps, slot)
+        Option.Some(r) => blood.sig_walk(deps, r, slot, 0u64)
+    }
+}
+
+/// Check whether `ty` at `(types, owner_row)` resolves to `std.Result<_, _>`.
+priv fn component_ty_is_result(deps: blood.Sigs, types: blood.Types, owner_row: Option<u32>, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return false }
+    if args.len() != 2u64 { return false }
+    let Option.Some(row) = component_resolve_row(deps, owner_row, slot) else { return false }
+    let sig = deps.sig_view(row.to_u64())
+    sig.node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_RESULT_ORIGIN
+}
+
+/// Check whether `ty` at `(types, owner_row)` resolves to the exact nominal origin `want`.
+priv fn component_ty_is_origin(
+    deps: blood.Sigs,
+    types: blood.Types,
+    owner_row: Option<u32>,
+    ty: blood.TyId,
+    want: blood.NominalOrigin,
+) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return false }
+    if args.len() != 0u64 { return false }
+    let Option.Some(row) = component_resolve_row(deps, owner_row, slot) else { return false }
+    let sig = deps.sig_view(row.to_u64())
+    match sig.node {
+        blood.SigNode.Struct { origin, .. } => origin == want
+        _ => false
+    }
+}
+
+/// Recursively validate that `ty` (evaluated in `types` with optional `owner_row`) maps cleanly to
+/// a Component Model WIT type.
+priv fn check_wit_ty(
+    deps: blood.Sigs,
+    types: blood.Types,
+    owner_row: Option<u32>,
+    ty: blood.TyId,
+    allow_unit: bool,
+    allow_borrow: bool,
+    mut visiting: Vec<blood.NominalOrigin>,
+    context: str,
+) fails { blood.Rejected } {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() {
+        fail component_reject("${context}: unresolved type cannot cross a WebAssembly Component Model boundary")
+    }
+    match types.nodes[idx] {
+        blood.TyNode.Unit => {
+            if !allow_unit {
+                fail component_reject("${context}: unit `()` is not a valid WIT value type here")
+            }
+        }
+        blood.TyNode.Bool | blood.TyNode.Str => ()
+        blood.TyNode.Int { bits, .. } => {
+            if bits != 8u8 && bits != 16u8 && bits != 32u8 && bits != 64u8 {
+                fail component_reject("${context}: integer width ${bits} is not supported by WIT (expected 8, 16, 32, or 64)")
+            }
+        }
+        blood.TyNode.Float { bits } => {
+            if bits != 32u8 && bits != 64u8 {
+                fail component_reject("${context}: float width ${bits} is not supported by WIT (expected f32 or f64)")
+            }
+        }
+        blood.TyNode.Tuple { items } => {
+            if items.len() == 0u64 {
+                if !allow_unit {
+                    fail component_reject("${context}: empty tuple `()` is not a valid WIT value type here")
+                }
+            } else {
+                for el in items {
+                    check_wit_ty(deps, types, owner_row, el, false, false, mut visiting, context)?
+                }
+            }
+        }
+        blood.TyNode.Named { slot, args } => {
+            let Option.Some(row) = component_resolve_row(deps, owner_row, slot) else {
+                // In K2's 1-hop `Sigs` view for a `service`, transitive dependencies inside a
+                // referenced struct/enum field (e.g., `Snapshot.payload: Vec<u8>`) may lie outside
+                // the service's direct edge table. Validate any type arguments we can see and allow.
+                if owner_row is Option.Some {
+                    for a in args {
+                        check_wit_ty(deps, types, owner_row, a, true, false, mut visiting, context)?
+                    }
+                    return ()
+                }
+                fail component_reject("${context}: named type could not be resolved for WIT validation")
+            }
+            let sig = deps.sig_view(row.to_u64())
+            match sig.node {
+                blood.SigNode.Struct { origin, fields, ownership, component, wit, .. } => {
+                    // Built-in `std.Vec<T>` -> WIT `list<T>`
+                    if origin == blood.STD_VEC_ORIGIN && args.len() == 1u64 {
+                        check_wit_ty(deps, types, owner_row, args[0], false, false, mut visiting, context)?
+                        return ()
+                    }
+                    // `@component_resource` handle (`own<R>` or `borrow<R>`)
+                    if component is Option.Some(blood.SigComponentAttr.Resource { .. }) {
+                        if args.len() != 0u64 || sig.generics.len() != 0u64 {
+                            fail component_reject("${context}: `@component_resource` types cannot be generic")
+                        }
+                        let _ = allow_borrow
+                        return ()
+                    }
+                    // WASI P3 async handles (`ByteStreamReader`, `StreamReader<T>`, `FutureReader<T>`, `ErrorContext`)
+                    // are `linear struct` types in `std.wasm.p3` whose first field is `handle: u32`.
+                    if ownership is blood.DeclOwnership.Linear && fields.len() >= 1u64 && fields.len() <= 2u64 && fields[0].name == "handle" {
+                        let extra_ok = fields.len() == 1u64 || fields[1].name == "_phantom" || fields[1].name == "touched"
+                        if extra_ok {
+                            if args.len() == 1u64 {
+                                check_wit_ty(deps, types, owner_row, args[0], true, false, mut visiting, context)?
+                                return ()
+                            }
+                            if args.len() == 0u64 && sig.generics.len() == 0u64 {
+                                return ()
+                            }
+                        }
+                    }
+                    if sig.generics.len() != 0u64 || args.len() != 0u64 {
+                        fail component_reject("${context}: generic struct cannot cross a WebAssembly Component Model boundary; define a concrete non-generic struct or use `Vec<T>`, `Option<T>`, or `Result<T, E>`")
+                    }
+                    // Cycle check for value records
+                    for v in visiting {
+                        if v == origin {
+                            fail component_reject("${context}: cyclic value type cannot cross a WebAssembly Component Model boundary (WIT value types must be finite trees)")
+                        }
+                    }
+                    // `@wit(flags)` struct check: single unsigned integer field (`u8`/`u16`/`u32`/`u64`)
+                    if wit is Option.Some(wm) && wm.is_flags {
+                        if fields.len() != 1u64 {
+                            fail component_reject("${context}: `@wit(flags)` struct must have exactly one unsigned integer field (`u8`, `u16`, `u32`, or `u64`)")
+                        }
+                        let fi = blood.Ordinal.index(fields[0].ty)
+                        let ok_bits = fi < sig.types.nodes.len() && match sig.types.nodes[fi] {
+                            blood.TyNode.Int { signed: false, bits } => bits == 8u8 || bits == 16u8 || bits == 32u8 || bits == 64u8
+                            _ => false
+                        }
+                        if !ok_bits {
+                            fail component_reject("${context}: `@wit(flags)` struct field `${fields[0].name}` must be `u8`, `u16`, `u32`, or `u64`")
+                        }
+                        return ()
+                    }
+                    if fields.len() == 0u64 {
+                        fail component_reject("${context}: empty struct has no WIT record representation (WIT records require at least one field)")
+                    }
+                    visiting.push(origin)
+                    defer { let _ = (try visiting.pop()).ok() }
+                    let seen_fields = Set.new<str>()
+                    for f in fields {
+                        if f.private {
+                            fail component_reject("${context}: struct field `${f.name}` must be `pub` to cross a WebAssembly Component Model boundary")
+                        }
+                        let wname = component_effective_wit_name(f.name, f.wit)
+                        if !seen_fields.insert(wname.clone()) {
+                            fail component_reject("${context}: duplicate WIT record field name `${wname}` after `@wit(name: ...)` normalization")
+                        }
+                        check_wit_ty(deps, sig.types, Option.Some(row), f.ty, false, false, mut visiting, "${context} (field `${f.name}`)")?
+                    }
+                }
+                blood.SigNode.Enum { origin, variants, .. } => {
+                    // Built-in `std.Option<T>` -> WIT `option<T>`
+                    if origin == blood.STD_OPTION_ORIGIN && args.len() == 1u64 {
+                        check_wit_ty(deps, types, owner_row, args[0], false, false, mut visiting, context)?
+                        return ()
+                    }
+                    // Built-in `std.Result<T, E>` -> WIT `result<T, E>` (either side may be `()`)
+                    if origin == blood.STD_RESULT_ORIGIN && args.len() == 2u64 {
+                        check_wit_ty(deps, types, owner_row, args[0], true, false, mut visiting, context)?
+                        check_wit_ty(deps, types, owner_row, args[1], true, false, mut visiting, context)?
+                        return ()
+                    }
+                    if sig.generics.len() != 0u64 || args.len() != 0u64 {
+                        fail component_reject("${context}: generic enum cannot cross a WebAssembly Component Model boundary; define a concrete non-generic enum or use `Option<T>` / `Result<T, E>`")
+                    }
+                    for v in visiting {
+                        if v == origin {
+                            fail component_reject("${context}: cyclic value type cannot cross a WebAssembly Component Model boundary (WIT value types must be finite trees)")
+                        }
+                    }
+                    visiting.push(origin)
+                    defer { let _ = (try visiting.pop()).ok() }
+                    let seen_vars = Set.new<str>()
+                    for v in variants {
+                        if v.private {
+                            fail component_reject("${context}: enum variant `${v.name}` must be `pub` to cross a WebAssembly Component Model boundary")
+                        }
+                        let wname = component_effective_wit_name(v.name, v.wit)
+                        if !seen_vars.insert(wname.clone()) {
+                            fail component_reject("${context}: duplicate WIT variant name `${wname}` after `@wit(name: ...)` normalization")
+                        }
+                        if v.fields.len() > 1u64 {
+                            fail component_reject("${context}: WIT variant case `${v.name}` supports at most one payload field (wrap multiple fields in a tuple or record struct)")
+                        }
+                        for f in v.fields {
+                            check_wit_ty(deps, sig.types, Option.Some(row), f.ty, false, false, mut visiting, "${context} (variant `${v.name}`)")?
+                        }
+                    }
+                }
+                blood.SigNode.Refined { base, .. } => {
+                    if sig.generics.len() != 0u64 || args.len() != 0u64 {
+                        fail component_reject("${context}: generic refined type cannot cross a WebAssembly Component Model boundary")
+                    }
+                    check_wit_ty(deps, sig.types, Option.Some(row), base, allow_unit, allow_borrow, mut visiting, context)?
+                }
+                _ => {
+                    fail component_reject("${context}: unsupported nominal kind cannot cross a WebAssembly Component Model boundary")
+                }
+            }
+        }
+        blood.TyNode.Closure { .. } | blood.TyNode.Fn { .. } => {
+            fail component_reject("${context}: closures and function pointers cannot cross a WebAssembly Component Model boundary")
+        }
+        blood.TyNode.Slice { .. } | blood.TyNode.Array { .. } | blood.TyNode.Buf { .. } | blood.TyNode.Simd { .. } => {
+            fail component_reject("${context}: slices, fixed arrays, buffers, and SIMD types cannot cross a WebAssembly Component Model boundary; use `Vec<T>` or `str` instead")
+        }
+        blood.TyNode.View { .. } | blood.TyNode.Mut { .. } => {
+            fail component_reject("${context}: raw reference/view types cannot cross a WebAssembly Component Model boundary; pass values by move/read or use a `@component_resource` handle")
+        }
+        blood.TyNode.Never => {
+            fail component_reject("${context}: never type `!` cannot cross a WebAssembly Component Model boundary")
+        }
+        blood.TyNode.Param { .. } => {
+            fail component_reject("${context}: generic type parameters cannot cross a WebAssembly Component Model boundary")
+        }
+        blood.TyNode.Variant { .. } | blood.TyNode.Infer => {
+            fail component_reject("${context}: type cannot cross a WebAssembly Component Model boundary")
+        }
+    }
+}
+
+/// Validate a `struct` carrying `@component_resource` or `@wit(...)`.
+pub fn check_component_struct(
+    deps: blood.Sigs,
+    generics: Vec<blood.SigGeneric>,
+    types: blood.Types,
+    fields: Vec<blood.SigField>,
+    component: Option<blood.SigComponentAttr>,
+    wit: Option<blood.WitMeta>,
+) fails { blood.Rejected } {
+    if component is Option.Some(blood.SigComponentAttr.Resource { .. }) {
+        if generics.len() != 0u64 {
+            fail component_reject("`@component_resource` struct cannot be generic")
+        }
+        if wit is Option.Some(wm) && wm.is_flags {
+            fail component_reject("`@component_resource` cannot be combined with `@wit(flags)`")
+        }
+    }
+    if wit is Option.Some(wm) && wm.is_flags {
+        if generics.len() != 0u64 {
+            fail component_reject("`@wit(flags)` struct cannot be generic")
+        }
+        if fields.len() != 1u64 {
+            fail component_reject("`@wit(flags)` struct must have exactly one unsigned integer field (`u8`, `u16`, `u32`, or `u64`)")
+        }
+        let fi = blood.Ordinal.index(fields[0].ty)
+        let ok_bits = fi < types.nodes.len() && match types.nodes[fi] {
+            blood.TyNode.Int { signed: false, bits } => bits == 8u8 || bits == 16u8 || bits == 32u8 || bits == 64u8
+            _ => false
+        }
+        if !ok_bits {
+            fail component_reject("`@wit(flags)` struct field `${fields[0].name}` must be `u8`, `u16`, `u32`, or `u64`")
+        }
+    }
+    // Validate no duplicate WIT field names if any field carries `@wit(name: ...)`.
+    let any_field_wit = for f in fields { if f.wit is Option.Some { break true } } else { false }
+    if any_field_wit {
+        let seen = Set.new<str>()
+        for f in fields {
+            let wname = component_effective_wit_name(f.name, f.wit)
+            if !seen.insert(wname.clone()) {
+                fail component_reject("duplicate WIT field name `${wname}` after `@wit(name: ...)` normalization")
+            }
+        }
+    }
+    let _ = deps
+}
+
+/// Validate an `enum` carrying `@wit(...)` on itself or its variants.
+pub fn check_component_enum(variants: Vec<blood.SigVariant>) fails { blood.Rejected } {
+    let any_var_wit = for v in variants { if v.wit is Option.Some { break true } } else { false }
+    if any_var_wit {
+        let seen = Set.new<str>()
+        for v in variants {
+            let wname = component_effective_wit_name(v.name, v.wit)
+            if !seen.insert(wname.clone()) {
+                fail component_reject("duplicate WIT variant name `${wname}` after `@wit(name: ...)` normalization")
+            }
+        }
+    }
+}
+
+priv fn resolve_component_resource_origin(
+    deps: blood.Sigs,
+    owner_row: Option<u32>,
+    resource: Option<blood.SlotPath>,
+    iface: str,
+) -> Option<blood.NominalOrigin> fails { blood.Rejected } {
+    match resource {
+        Option.None => Option.None
+        Option.Some(rslot) => {
+            let Option.Some(rrow) = component_resolve_row(deps, owner_row, rslot) else {
+                fail component_reject("`resource:` target could not be resolved")
+            }
+            let rsig = deps.sig_view(rrow.to_u64())
+            match rsig.node {
+                blood.SigNode.Struct { origin, component: Option.Some(blood.SigComponentAttr.Resource { iface: riface, .. }), .. } => {
+                    if riface != iface {
+                        fail component_reject("`resource:` type belongs to WIT interface `${riface}`, which conflicts with service interface `${iface}`")
+                    }
+                    Option.Some(origin)
+                }
+                _ => fail component_reject("`resource:` argument must name a `struct` or `linear struct` annotated with `@component_resource(\"${iface}\")`")
+            }
+        }
+    }
+}
+
+/// Shared validator for all operations of a Component Model service (used for both annotated
+/// services and layers exporting an unannotated service).
+priv fn check_component_ops(
+    deps: blood.Sigs,
+    types: blood.Types,
+    owner_row: Option<u32>,
+    ops: Vec<blood.SigOp>,
+    iface: str,
+    res_origin: Option<blood.NominalOrigin>,
+) fails { blood.Rejected } {
+
+    let seen_op_names = Set.new<str>()
+    let seen_ctor = false
+    for op in ops {
+        let is_ctor = op.wit is Option.Some(wm) && wm.is_constructor
+        if is_ctor {
+            if res_origin is Option.None {
+                fail component_reject("`@wit(constructor)` on operation `${op.name}` requires `resource: Type` on the enclosing service")
+            }
+            if seen_ctor {
+                fail component_reject("a `@component_resource` interface may declare at most one `@wit(constructor)`")
+            }
+            seen_ctor = true
+            if op.fails.len() != 0u64 || component_ty_is_result(deps, types, owner_row, op.ret) {
+                fail component_reject("`@wit(constructor)` operation `${op.name}` cannot fail or return `Result`: WIT constructors always return `own<R>` directly (hint: use a static `open` operation returning `Result` or using `fails` instead)")
+            }
+            let Option.Some(want_orig) = res_origin else { return () }
+            if !component_ty_is_origin(deps, types, owner_row, op.ret, want_orig) {
+                fail component_reject("`@wit(constructor)` operation `${op.name}` must return the bound `@component_resource` type")
+            }
+            if op.params.len() > 0u64 && !(op.params[0].binder is blood.Binder.Move) && component_ty_is_origin(deps, types, owner_row, op.params[0].ty, want_orig) {
+                fail component_reject("`@wit(constructor)` operation `${op.name}` cannot borrow the resource being constructed")
+            }
+        } else {
+            let wname = component_effective_wit_name(op.name, op.wit)
+            if !seen_op_names.insert(wname.clone()) {
+                fail component_reject("duplicate WIT operation name `${wname}` in interface `${iface}` after `@wit(name: ...)` normalization")
+            }
+        }
+        // Check `fails { E }` row: WIT `result<T, E>` supports at most 1 error type.
+        if op.fails.len() > 1u64 {
+            fail component_reject("operation `${op.name}` declares ${op.fails.len()} error types in `fails { ... }`; WIT `result<T, E>` supports a single error type (hint: wrap them in one `enum` error type)")
+        }
+        if op.fails.len() == 1u64 {
+            let err_slot = op.fails[0]
+            let Option.Some(erow) = component_resolve_row(deps, owner_row, err_slot) else {
+                fail component_reject("operation `${op.name}` error type could not be resolved for WIT validation")
+            }
+            let esig = deps.sig_view(erow.to_u64())
+            // Check error nominal directly by wrapping a synthetic Named TyId against deps.
+            let synth_types = blood.Types { nodes: [blood.TyNode.Named { slot: err_slot.clone(), args: [] }] }
+            let visiting: Vec<blood.NominalOrigin> = []
+            check_wit_ty(deps, synth_types, owner_row, blood.Ordinal.of(0u64), false, false, mut visiting, "operation `${op.name}` `fails` error")?
+            let _ = esig
+        }
+        // Check parameter types
+        for pi in 0..op.params.len() {
+            let p = op.params[pi]
+            let visiting: Vec<blood.NominalOrigin> = []
+            check_wit_ty(deps, types, owner_row, p.ty, false, true, mut visiting, "operation `${op.name}` parameter #${pi + 1u64}")?
+        }
+        // Check return type (unit `()` is allowed as return type!)
+        let ret_visiting: Vec<blood.NominalOrigin> = []
+        check_wit_ty(deps, types, owner_row, op.ret, true, false, mut ret_visiting, "operation `${op.name}` return type")?
+    }
+}
+
+/// Validate a `service` carrying `@component_import` or `@component_export`.
+pub fn check_component_service(
+    deps: blood.Sigs,
+    types: blood.Types,
+    ops: Vec<blood.SigOp>,
+    foreign: bool,
+    component: Option<blood.SigComponentAttr>,
+) fails { blood.Rejected } {
+    let Option.Some(comp) = component else { return () }
+    if foreign {
+        fail component_reject("`@component_import` / `@component_export` cannot be placed on an `extern service`; use a regular `service` (Blood synthesizes the Canonical ABI bridge automatically)")
+    }
+    match comp {
+        blood.SigComponentAttr.Import { iface, resource }
+        | blood.SigComponentAttr.Export { iface, resource } => {
+            if iface == "" {
+                fail component_reject("`@component_import` / `@component_export` on a `service` requires a non-empty WIT interface string")
+            }
+            let res_origin = resolve_component_resource_origin(deps, Option.None, resource, iface)?
+            check_component_ops(deps, types, Option.None, ops, iface, res_origin)?
+        }
+        blood.SigComponentAttr.Resource { .. } => {
+            fail component_reject("`@component_resource` is only valid on a `struct`")
+        }
+    }
+}
+
+/// Validate a `layer` carrying `@component_export` and resolve bare `@component_export` inheritance
+/// from its target `service`. Returns the canonical resolved `Option<blood.SigComponentAttr>`.
+pub fn check_component_layer(
+    deps: blood.Sigs,
+    services: Vec<blood.SlotPath>,
+    params: Vec<blood.SigParam>,
+    component: Option<blood.SigComponentAttr>,
+) -> Option<blood.SigComponentAttr> fails { blood.Rejected } {
+    let Option.Some(comp) = component else { return Option.None }
+    let blood.SigComponentAttr.Export { iface, resource } = comp else {
+        fail component_reject("only `@component_export` is valid on a `layer`")
+    }
+    if params.len() != 0u64 {
+        fail component_reject("`@component_export` layer cannot take constructor parameters; Wasm component exports are invoked directly by the host")
+    }
+    if services.len() != 1u64 {
+        fail component_reject("`@component_export` layer must implement exactly one service")
+    }
+    let svc_path = services[0]
+    let Option.Some(svc_row) = blood.row_at(deps, svc_path) else {
+        fail component_reject("`@component_export` layer target service could not be resolved")
+    }
+    let svc_sig = deps.sig_view(svc_row.to_u64())
+    let blood.SigNode.Service { ops, foreign, component: svc_comp, .. } = svc_sig.node else {
+        fail component_reject("`@component_export` layer must target a `service`")
+    }
+    if foreign {
+        fail component_reject("`@component_export` layer cannot implement an `extern service`")
+    }
+    if iface == "" {
+        // Bare `@component_export`: inherit interface & resource from target service!
+        match svc_comp {
+            Option.Some(blood.SigComponentAttr.Export { iface: s_iface, resource: s_res }) if s_iface != "" => {
+                let rebased: Option<blood.SlotPath> = match s_res {
+                    Option.Some(sr) => component_rebase_slot(svc_path, sr)
+                    Option.None => Option.None
+                }
+                Option.Some(blood.SigComponentAttr.Export { iface: s_iface.clone(), resource: rebased })
+            }
+            Option.Some(blood.SigComponentAttr.Import { .. }) => {
+                fail component_reject("cannot `@component_export` a layer implementing a `@component_import` service")
+            }
+            _ => {
+                fail component_reject("bare `@component_export` on a layer requires its target service to carry `@component_export(\"ns:pkg/iface@ver\")`, or specify the interface directly on the layer")
+            }
+        }
+    } else {
+        // Explicit `@component_export("...")` on the layer: verify no conflict with target service!
+        let eff_res = resource.clone()
+        match svc_comp {
+            Option.Some(blood.SigComponentAttr.Import { .. }) => {
+                fail component_reject("cannot `@component_export` a layer implementing a `@component_import` service")
+            }
+            Option.Some(blood.SigComponentAttr.Export { iface: s_iface, resource: s_res }) => {
+                if s_iface != "" && s_iface != iface {
+                    fail component_reject("`@component_export(\"${iface}\")` on layer conflicts with target service's `@component_export(\"${s_iface}\")`")
+                }
+                if eff_res is Option.None {
+                    eff_res = match s_res {
+                        Option.Some(sr) => component_rebase_slot(svc_path, sr)
+                        Option.None => Option.None
+                    }
+                }
+            }
+            _ => ()
+        }
+        let res_origin = resolve_component_resource_origin(deps, Option.None, eff_res, iface)?
+        if svc_comp is Option.None {
+            check_component_ops(deps, svc_sig.types, Option.Some(svc_row), ops, iface, res_origin)?
+        }
+        Option.Some(blood.SigComponentAttr.Export { iface: iface.clone(), resource: eff_res })
+    }
+}

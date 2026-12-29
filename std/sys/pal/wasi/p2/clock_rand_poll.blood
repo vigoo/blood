@@ -1,0 +1,32 @@
+/// WASI 0.2.6 (`wasm32-wasip2`) clocks, sleep (`pollable`), and cryptographic random implementation.
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_p2` (`wit_p2.blood`).
+namespace std;
+
+/// Current monotonic clock reading in nanoseconds (`wasi:clocks/monotonic-clock#now`).
+pub fn std.rt.wasi_p2_clock_monotonic_ns() -> u64 {
+    if !(std.os.wasm_env() is .WasiP2) { return 0u64 }
+    std.wasi_p2.monotonic_clock_now()
+}
+
+/// Current wall clock reading in Unix epoch nanoseconds (`wasi:clocks/wall-clock#now`).
+pub fn std.rt.wasi_p2_clock_wall_ns() -> i64 {
+    if !(std.os.wasm_env() is .WasiP2) { return 0i64 }
+    let dt = std.wasi_p2.wall_clock_now()
+    dt.seconds.to_i64() * 1_000_000_000i64 + dt.nanoseconds.to_i64()
+}
+
+/// Sleep for `ns` nanoseconds via `wasi:clocks/monotonic-clock#subscribe-duration` + `wasi:io/poll#block`.
+pub fn std.rt.wasi_p2_sleep_ns(ns: u64) {
+    if !(std.os.wasm_env() is .WasiP2) || ns == 0u64 { return }
+    let p = std.wasi_p2.monotonic_clock_subscribe_duration(ns)
+    defer p.close()
+    std.wasi_p2.Pollable.block(p)
+}
+
+/// Generate `n` cryptographically secure random bytes via `wasi:random/random#get-random-bytes`.
+pub fn std.rt.wasi_p2_random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if n == 0u64 { return [] }
+    std.wasi_p2.random_get_random_bytes(n)
+}

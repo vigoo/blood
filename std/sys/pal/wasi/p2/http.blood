@@ -1,0 +1,268 @@
+/// WASI 0.2.6 (`wasm32-wasip2`) HTTP PAL (`wasi:http/types@0.2.6` + `outgoing-handler@0.2.6`).
+///
+/// Built purely on top of the generated Component Model WIT bindings in `std.wasi_http_p2`
+/// (`http_wit.blood`), exposing safe, zero-`Unsafe`, zero-`Ffi`, zero-raw-ABI primitives
+/// (`std.wasm.http_*`) to pure-Blood `pkg/http`.
+namespace std;
+
+/// One HTTP header key-value pair passed across `std.wasm.http_*`.
+pub struct std.wasm.WasiHttpHeader {
+    pub name: str,
+    pub value: Vec<u8>,
+}
+
+/// Opened outgoing HTTP response head + open body/stream handles.
+pub struct std.wasm.WasiHttpOpened {
+    pub status: u16,
+    pub headers: Vec<std.wasm.WasiHttpHeader>,
+    pub body_h: u32,
+    pub stream_h: u32,
+}
+
+/// Lifted incoming HTTP request for `wasi:http/proxy@0.2.6` (`incoming-handler#handle`).
+pub struct std.wasm.WasiHttpIncomingReq {
+    pub method_disc: u8,
+    pub path: str,
+    pub headers: Vec<std.wasm.WasiHttpHeader>,
+    pub body: Vec<u8>,
+}
+
+priv fn wit_method_from_disc(disc: u32) -> std.wasi_p2.Method {
+    match disc {
+        0u32 => std.wasi_p2.Method.Get
+        1u32 => std.wasi_p2.Method.Head
+        2u32 => std.wasi_p2.Method.Post
+        3u32 => std.wasi_p2.Method.Put
+        4u32 => std.wasi_p2.Method.Delete
+        5u32 => std.wasi_p2.Method.Connect
+        6u32 => std.wasi_p2.Method.Options
+        7u32 => std.wasi_p2.Method.Trace
+        8u32 => std.wasi_p2.Method.Patch
+        _ => std.wasi_p2.Method.Get
+    }
+}
+
+priv fn wit_method_to_disc(m: std.wasi_p2.Method) -> u8 {
+    match m {
+        std.wasi_p2.Method.Get => 0u8
+        std.wasi_p2.Method.Head => 1u8
+        std.wasi_p2.Method.Post => 2u8
+        std.wasi_p2.Method.Put => 3u8
+        std.wasi_p2.Method.Delete => 4u8
+        std.wasi_p2.Method.Connect => 5u8
+        std.wasi_p2.Method.Options => 6u8
+        std.wasi_p2.Method.Trace => 7u8
+        std.wasi_p2.Method.Patch => 8u8
+        std.wasi_p2.Method.Other { .. } => 9u8
+    }
+}
+
+priv fn wit_scheme_from_disc(disc: u32) -> std.wasi_p2.Scheme {
+    match disc {
+        1u32 => std.wasi_p2.Scheme.HTTPS
+        _ => std.wasi_p2.Scheme.HTTP
+    }
+}
+
+priv fn build_wasi_http_fields(headers: [std.wasm.WasiHttpHeader]) -> std.wasi_p2.Fields {
+    let f = std.wasi_p2.Fields.new()
+    for entry in headers {
+        let _ = std.wasi_p2.Fields.append(f, entry.name, entry.value)
+    }
+    move f
+}
+
+priv fn lift_wasi_http_fields(f: std.wasi_p2.Fields) -> Vec<std.wasm.WasiHttpHeader> {
+    let entries = std.wasi_p2.Fields.entries(f)
+    let out: Vec<std.wasm.WasiHttpHeader> = Vec.with_capacity(entries.len())
+    for (name, value) in entries {
+        out.push(std.wasm.WasiHttpHeader { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+priv fn close_stream_error(move se: std.wasi_p2.StreamError) {
+    match move se {
+        std.wasi_p2.StreamError.LastOperationFailed { value } => value.close()
+        std.wasi_p2.StreamError.Closed => ()
+    }
+}
+
+priv fn write_all_http_stream(ost: std.wasi_p2.OutputStream, body: [u8]) {
+    let off: u64 = 0u64
+    while off < body.len() {
+        let end = if off + 4096u64 < body.len() { off + 4096u64 } else { body.len() }
+        let chunk: Vec<u8> = Vec.with_capacity(end - off)
+        for i in off..end { chunk.push(body[i]) }
+        match std.wasi_p2.OutputStream.blocking_write_and_flush(ost, chunk) {
+            Result.Ok(_) => { off = end }
+            Result.Err(se) => {
+                close_stream_error(move se)
+                break
+            }
+        }
+    }
+}
+
+/// Send an outgoing HTTP/HTTPS request via `wasi:http/outgoing-handler@0.2.6#handle` and return
+/// the response head + open body stream handles.
+pub fn std.wasm.http_open(
+    method_disc: u32,
+    scheme_disc: u32,
+    authority: str,
+    target: str,
+    headers: [std.wasm.WasiHttpHeader],
+    body: [u8],
+) -> std.wasm.WasiHttpOpened fails { std.os.Errno } {
+    if !(std.os.wasm_env() is .WasiP2) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let fh = build_wasi_http_fields(headers)
+    let req = std.wasi_p2.OutgoingRequest.new(move fh)
+    let m_ok = std.wasi_p2.OutgoingRequest.set_method(req, wit_method_from_disc(method_disc)) is Result.Ok(_)
+    let s_ok = std.wasi_p2.OutgoingRequest.set_scheme(req, Option.Some(wit_scheme_from_disc(scheme_disc))) is Result.Ok(_)
+    let a_ok = std.wasi_p2.OutgoingRequest.set_authority(req, Option.Some(authority.clone())) is Result.Ok(_)
+    let p_ok = std.wasi_p2.OutgoingRequest.set_path_with_query(req, Option.Some(target.clone())) is Result.Ok(_)
+    if !m_ok || !s_ok || !a_ok || !p_ok {
+        req.close()
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+
+    if body.len() > 0u64 {
+        if std.wasi_p2.OutgoingRequest.body(req) is Result.Ok(obody) {
+            if std.wasi_p2.OutgoingBody.write(obody) is Result.Ok(ost) {
+                write_all_http_stream(ost, body)
+                ost.close()
+            }
+            let _ = std.wasi_p2.OutgoingBody.finish(move obody, Option.None)
+        }
+    }
+
+    let fut = match std.wasi_p2.outgoing_handler_handle(move req, Option.None) {
+        Result.Ok(f) => move f
+        Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+    }
+    defer fut.close()
+
+    let resp = loop {
+        match std.wasi_p2.FutureIncomingResponse.get(fut) {
+            Option.None => {
+                let p = std.wasi_p2.FutureIncomingResponse.subscribe(fut)
+                std.wasi_p2.Pollable.block(p)
+                p.close()
+                continue
+            }
+            Option.Some(outer) => match move outer {
+                Result.Ok(inner) => match move inner {
+                    Result.Ok(r) => break move r
+                    Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+                }
+                Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+            }
+        }
+    }
+    defer resp.close()
+
+    let status = std.wasi_p2.IncomingResponse.status(resp)
+    let rfh = std.wasi_p2.IncomingResponse.headers(resp)
+    let rheaders = lift_wasi_http_fields(rfh)
+    rfh.close()
+
+    let ibody = match std.wasi_p2.IncomingResponse.consume(resp) {
+        Result.Ok(b) => move b
+        Result.Err(_) => fail std.os.Errno { code: std.os.EIO }
+    }
+    let ist = match std.wasi_p2.IncomingBody.stream(ibody) {
+        Result.Ok(s) => move s
+        Result.Err(_) => {
+            ibody.close()
+            fail std.os.Errno { code: std.os.EIO }
+        }
+    }
+    std.wasm.WasiHttpOpened {
+        status,
+        headers: rheaders,
+        body_h: std.wasi_p2.IncomingBody.into_raw_handle(move ibody),
+        stream_h: std.wasi_p2.InputStream.into_raw_handle(move ist),
+    }
+}
+
+/// Read up to `max_bytes` from an open WASI HTTP response body stream; returns `(chunk, done)`.
+pub fn std.wasm.http_read_chunk(stream_h: u32, max_bytes: u64) -> (Vec<u8>, bool) {
+    let s = std.wasi_p2.InputStream.from_raw_handle(stream_h)
+    let res: (Vec<u8>, bool) = match std.wasi_p2.InputStream.blocking_read(s, max_bytes) {
+        Result.Ok(bytes) => if bytes.len() == 0u64 { (Vec.new(), true) } else { (bytes, false) }
+        Result.Err(se) => {
+            close_stream_error(move se)
+            (Vec.new(), true)
+        }
+    }
+    let _ = std.wasi_p2.InputStream.into_raw_handle(move s)
+    res
+}
+
+/// Close and drop an open WASI HTTP response body + stream.
+pub fn std.wasm.http_close_body(body_h: u32, stream_h: u32) {
+    let s = std.wasi_p2.InputStream.from_raw_handle(stream_h)
+    s.close()
+    let b = std.wasi_p2.IncomingBody.from_raw_handle(body_h)
+    b.close()
+}
+
+/// Lift a WASI 0.2.6 `incoming-request` handle into method, path, headers, and body, dropping `req_h`.
+pub fn std.wasm.http_lift_incoming(req_h: u32) -> std.wasm.WasiHttpIncomingReq {
+    let req = std.wasi_p2.IncomingRequest.from_raw_handle(req_h)
+    defer req.close()
+    let method_disc = wit_method_to_disc(std.wasi_p2.IncomingRequest.method(req))
+    let path = std.wasi_p2.IncomingRequest.path_with_query(req) ?? "/"
+    let rfh = std.wasi_p2.IncomingRequest.headers(req)
+    let headers = lift_wasi_http_fields(rfh)
+    rfh.close()
+
+    let body: Vec<u8> = []
+    if std.wasi_p2.IncomingRequest.consume(req) is Result.Ok(ib) {
+        defer ib.close()
+        if std.wasi_p2.IncomingBody.stream(ib) is Result.Ok(ist) {
+            defer ist.close()
+            loop {
+                match std.wasi_p2.InputStream.blocking_read(ist, 16384u64) {
+                    Result.Ok(chunk) => {
+                        if chunk.len() == 0u64 { break }
+                        for b in chunk { body.push(b) }
+                    }
+                    Result.Err(se) => {
+                        close_stream_error(move se)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    std.wasm.WasiHttpIncomingReq { method_disc, path, headers, body }
+}
+
+/// Complete a WASI 0.2.6 `response-outparam` with `(status, headers, body)`.
+pub fn std.wasm.http_send_outgoing_response(
+    response_out_h: u32,
+    status: u16,
+    headers: [std.wasm.WasiHttpHeader],
+    body: [u8],
+) {
+    let ofh = build_wasi_http_fields(headers)
+    let oresp = std.wasi_p2.OutgoingResponse.new(move ofh)
+    let _ = std.wasi_p2.OutgoingResponse.set_status_code(oresp, status)
+    let obody_opt: Option<std.wasi_p2.OutgoingBody> = match std.wasi_p2.OutgoingResponse.body(oresp) {
+        Result.Ok(b) => Option.Some(move b)
+        Result.Err(_) => Option.None
+    }
+    let outparam = std.wasi_p2.ResponseOutparam.from_raw_handle(response_out_h)
+    std.wasi_p2.ResponseOutparam.set(move outparam, Result.Ok(move oresp))
+
+    if move obody_opt is Option.Some(obody) {
+        if body.len() > 0u64 {
+            if std.wasi_p2.OutgoingBody.write(obody) is Result.Ok(ost) {
+                write_all_http_stream(ost, body)
+                ost.close()
+            }
+        }
+        let _ = std.wasi_p2.OutgoingBody.finish(move obody, Option.None)
+    }
+}

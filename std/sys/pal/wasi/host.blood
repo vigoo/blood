@@ -1,0 +1,126 @@
+/// WASI environment, argv, and stdio facade (`std/sys/pal/wasi/host.blood`).
+///
+/// Centralizes `std.os.wasm_env()` dispatch for `std.rt` args/env and `std.sys.SystemEnv` /
+/// `std.sys.SystemStdio` so callers dispatch once on `std.os.target() is .Wasm` and future
+/// WASI Preview 2/3 backends plug in here.
+namespace std;
+
+pub fn std.rt.wasi_arg_at(index: u64) -> Option<str> {
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
+        _ => return .None,
+    }
+    if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
+    .Some(std.text.from_utf8_lossy(args[index + 1u64].view_of()))
+}
+
+pub fn std.rt.wasi_arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
+        _ => return .None,
+    }
+    if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
+    .Some(args[index + 1u64].clone())
+}
+
+pub fn std.rt.wasi_arg0_bytes() -> Option<std.bytes.Bytes> {
+    let args = match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_args()
+        .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
+        _ => return .None,
+    }
+    if args.len() == 0u64 { return .None }
+    .Some(args[0u64].clone())
+}
+
+pub fn std.rt.wasi_env_var(name: str) -> Option<str> {
+    let .Some(b) = std.rt.wasi_env_var_bytes(name) else { return .None }
+    try { .Some(std.text.from_utf8_slice(b.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn std.rt.wasi_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_env_var_bytes(name)
+        .WasiP2 => std.rt.wasi_p2_env_var_bytes(name)
+        .WasiP3 => std.rt.wasi_p3_env_var_bytes(name)
+        _ => .None,
+    }
+}
+
+pub fn std.rt.wasi_env_vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_environ()
+        .WasiP2 => std.rt.wasi_p2_environ()
+        .WasiP3 => std.rt.wasi_p3_environ()
+        _ => [],
+    }
+}
+
+priv fn wasi_stdio_write(fd: i32, label: str, bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            let off: u64 = 0u64
+            try {
+                while off < bytes.len() {
+                    let n = std.rt.wasi_p1_fd_write(fd, bytes[off..bytes.len()])?
+                    if n == 0u64 { fail std.os.Errno { code: std.os.EIO } }
+                    off += n
+                    written = off
+                }
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, label),
+            }
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_stdio_write(fd, bytes, mut written)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, label),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_stdio_write(fd, bytes, mut written)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, label),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, label),
+    }
+}
+
+priv fn wasi_stdio_read(want: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    match std.os.wasm_env() {
+        .WasiP1 => {
+            let buf: Vec<u8> = Vec.filled(want, 0u8)
+            let n = try {
+                std.rt.wasi_p1_fd_read(0i32, mut buf[..])?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+            if n > 0u64 { into.push_bytes(buf[0..n]) }
+            n
+        }
+        .WasiP2 => {
+            try { std.rt.wasi_p2_stdio_read(want, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        }
+        .WasiP3 => {
+            try { std.rt.wasi_p3_stdio_read(want, mut into)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        }
+        _ => fail std.sys.io_of(std.os.ENOSYS, "<stdin>"),
+    }
+}
+
+priv fn wasi_stdio_is_tty(fd: i32) -> bool {
+    match std.os.wasm_env() {
+        .WasiP1 => std.rt.wasi_p1_fd_is_tty(fd)
+        .WasiP2 => std.rt.wasi_p2_is_tty(fd)
+        .WasiP3 => std.rt.wasi_p3_is_tty(fd)
+        _ => false,
+    }
+}

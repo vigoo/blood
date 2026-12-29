@@ -651,7 +651,8 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
     target_mask_attr(mut o, f.target_mask, true)?
     target_features_attr(mut o, f.target_features)?
     if f.export_name is Option.Some(value) {
-        if f.signal_safe { put_word_attr("c_fn", "${quoted_item(value)}, signal_safe: true", mut o) }
+        if blood.wasm_export_strip(value) is Option.Some(wname) { put_str_attr("wasm_export", wname, mut o) }
+        else if f.signal_safe { put_word_attr("c_fn", "${quoted_item(value)}, signal_safe: true", mut o) }
         else if blood.is_internal_export_hook(value) { put_str_attr("c_fn", value, mut o) }
         else { put_str_attr("export", value, mut o) }
     }

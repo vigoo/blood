@@ -157,7 +157,7 @@ priv fn item_symbol(mut c: ParseCursor, mut tree: Surface, variadic_from: Option
     if parts.len() != 1 { fail parse_gap(t.span.lo, "expected a literal C symbol") }
     item_end(mut c, "end of extern signature")?
     let SurfaceStringPart.Text { decoded } = parts.pop() ?? fail parse_gap(t.span.lo, "expected a literal C symbol") else { fail parse_gap(t.span.lo, "expected a literal C symbol") }
-    if !(ffi_binding(decoded) is FfiBinding.Plain) { fail parse_gap(t.span.lo, "a C symbol cannot spell an @indirect, @c_symbol, @objc, @objc_super, @objc_class or @objc_block binding; write the attribute") }
+    if !(ffi_binding(decoded) is FfiBinding.Plain) { fail parse_gap(t.span.lo, "a C symbol cannot spell an @indirect, @c_symbol, @wasm_import, @objc, @objc_super, @objc_class or @objc_block binding; write the attribute") }
     if !c_symbol_ok(decoded) { fail parse_gap(t.span.lo, "a C symbol is a letter or `_`, then letters, digits, `_`, `$` or `.`") }
     SurfaceSymbol { name: decoded, variadic_from, ptr_params }
 }

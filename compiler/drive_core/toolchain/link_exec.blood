@@ -1078,6 +1078,149 @@ priv fn link_objects_staged(
         }
     }
     if link_is_image(plan.kind) && apple { link_sign_apple(plan, link_out)? }
+    if (target.spec is compiler.TargetSpec.Wasm32(.WasiP2) | compiler.TargetSpec.Wasm32(.WasiP3))
+        && (plan.kind is LinkKind.Executable || plan.kind is LinkKind.Component)
+    {
+        let disk = system_disk()
+        let core_bytes = try { disk_read(mut disk, link_out)? } catch {
+            IoFailed { code, .. } => fail std.os.Errno { code }
+            std.NotFound { .. } => fail std.os.Errno { code: std.os.ENOENT }
+        }
+        let is_p3 = target.spec is compiler.TargetSpec.Wasm32(.WasiP3)
+        let custom_world_opt: Option<(blood.wit.WitResolve, u32)> = if plan.wit_path is Option.Some(wp) {
+            let base_res = provide { std.sys.SystemFs } {
+                try { blood.wit.resolve_wit_path(wp)? } catch {
+                    blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: message }
+                    std.sys.IoError { path, .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "I/O error reading '${path}'" }
+                    std.Malformed { .. } => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "invalid UTF-8 in '${wp}'" }
+                }
+            }
+            let base_wid: u32 = match plan.wit_world {
+                Option.Some(wn) => match base_res.find_world(wn) {
+                    Option.Some(wid) => wid
+                    Option.None => fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "world '${wn}' not found in '${wp}'" }
+                }
+                Option.None => if base_res.worlds.len() == 1u64 {
+                    0u32
+                } else {
+                    fail LinkFault.Cc { at: "wit ${wp}", exit: 1, stderr: "'${wp}' defines ${base_res.worlds.len()} worlds; pass --world NAME to select one" }
+                }
+            }
+            if plan.wit_invert {
+                base_res = blood.wit.invert_wit_world(base_res, base_wid)
+            }
+            // Hybrid mode: merge Code-First synthesized world into external WIT-First world!
+            if plan.wit_text is Option.Some(wt) {
+                let extra_res = try { blood.wit.resolve_wit(wt)? } catch {
+                    blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "component wit", exit: 1, stderr: message }
+                }
+                let (merged_res, merged_wid) = try { blood.wit.merge_wit_resolves(base_res, base_wid, extra_res, 0u32)? } catch {
+                    blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "wit merge", exit: 1, stderr: message }
+                }
+                Option.Some((merged_res, merged_wid))
+            } else {
+                Option.Some((base_res, base_wid))
+            }
+        } else if plan.wit_text is Option.Some(wt) {
+            let wit_res = try { blood.wit.resolve_wit(wt)? } catch {
+                blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "component wit", exit: 1, stderr: message }
+            }
+            let world_id: u32 = match plan.wit_world {
+                Option.Some(wn) => wit_res.find_world(wn) ?? 0u32
+                Option.None => 0u32
+            }
+            Option.Some((wit_res, world_id))
+        } else {
+            Option.None
+        }
+
+        let encoded_opt: Option<Vec<u8>> = if custom_world_opt is Option.Some((raw_res, world_id)) {
+            // Auto-include any reached WASI stdlib imports (`wasi:clocks`, `wasi:cli`, `wasi:io`, etc.)
+            // referenced by the linked core module so components can freely call Blood stdlib!
+            let wit_res = raw_res
+            if (try blood.wasm.read_core_module(core_bytes.view_of())).ok() is Option.Some(cinfo) {
+                let core_mods: Vec<str> = []
+                let seen_cm = Set.new<str>()
+                for cimp in cinfo.imports {
+                    if cimp.module.starts_with("wasi:") && seen_cm.insert(cimp.module.clone()) {
+                        core_mods.push(cimp.module.clone())
+                    }
+                }
+                if core_mods.len() > 0u64 {
+                    let std_wit_text = if is_p3 { blood.wasm.wasi_p3_standard_wit() } else { blood.wasm.wasi_p2_standard_wit() }
+                    if (try blood.wit.resolve_wit(std_wit_text)).ok() is Option.Some(wasi_corpus) {
+                        wit_res = try { blood.wit.merge_reached_wasi_imports(wit_res, world_id, core_mods[..], wasi_corpus)? } catch {
+                            blood.wit.WitError { message, .. } => fail LinkFault.Cc { at: "wit wasi merge", exit: 1, stderr: message }
+                        }
+                    }
+                }
+            }
+            if plan.emit_wit is Option.Some(emit_path) {
+                let printed_wit = blood.wit.print_wit(wit_res, Option.Some(world_id))
+                std.os.unlink_quiet(emit_path)
+                write_file_bytes(emit_path, printed_wit)?
+            }
+            let comp_bytes = try { blood.wasm.encode_component(core_bytes.view_of(), wit_res, world_id)? } catch {
+                blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+            }
+            Option.Some(comp_bytes)
+        } else if is_p3 {
+            if plan.kind is LinkKind.Executable {
+                if plan.emit_wit is Option.Some(emit_path) {
+                    std.os.unlink_quiet(emit_path)
+                    write_file_bytes(emit_path, blood.wasm.wasi_p3_standard_wit())?
+                }
+                let comp_bytes = try { blood.wasm.encode_wasi_p3_command_component(core_bytes.view_of())? } catch {
+                    blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+                }
+                Option.Some(comp_bytes)
+            } else {
+                let info_ok = (try blood.wasm.read_core_module(core_bytes.view_of())).ok()
+                if info_ok is Option.Some(cinfo) && (
+                    cinfo.has_export("[async-lift]wasi:http/handler@0.3.0#handle", blood.wasm.CoreExternKind.Func)
+                    || cinfo.has_export("wasi:http/handler@0.3.0#handle", blood.wasm.CoreExternKind.Func)
+                ) {
+                    if plan.emit_wit is Option.Some(emit_path) {
+                        std.os.unlink_quiet(emit_path)
+                        write_file_bytes(emit_path, blood.wasm.wasi_p3_standard_wit())?
+                    }
+                    let comp_bytes = try { blood.wasm.encode_wasi_p3_http_service_component(core_bytes.view_of())? } catch {
+                        blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+                    }
+                    Option.Some(comp_bytes)
+                } else {
+                    Option.None
+                }
+            }
+        } else if plan.kind is LinkKind.Executable {
+            if plan.emit_wit is Option.Some(emit_path) {
+                std.os.unlink_quiet(emit_path)
+                write_file_bytes(emit_path, blood.wasm.wasi_p2_standard_wit())?
+            }
+            let comp_bytes = try { blood.wasm.encode_wasi_p2_command_component(core_bytes.view_of())? } catch {
+                blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+            }
+            Option.Some(comp_bytes)
+        } else {
+            let info_ok = (try blood.wasm.read_core_module(core_bytes.view_of())).ok()
+            if info_ok is Option.Some(cinfo) && cinfo.has_export("wasi:http/incoming-handler@0.2.6#handle", blood.wasm.CoreExternKind.Func) {
+                if plan.emit_wit is Option.Some(emit_path) {
+                    std.os.unlink_quiet(emit_path)
+                    write_file_bytes(emit_path, blood.wasm.wasi_p2_standard_wit())?
+                }
+                let comp_bytes = try { blood.wasm.encode_wasi_p2_http_proxy_component(core_bytes.view_of())? } catch {
+                    blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+                }
+                Option.Some(comp_bytes)
+            } else {
+                Option.None
+            }
+        }
+        if encoded_opt is Option.Some(comp_bytes) {
+            std.os.unlink_quiet(link_out)
+            write_file_bytes(link_out, comp_bytes.view_of())?
+        }
+    }
     let dsym_stage: Option<str> = Option<str>.None
     let warnings: Vec<str> = []
     if plan.debug_symbols && apple && std.os.target() is .MacOs && link_is_image(plan.kind) {

@@ -1586,6 +1586,10 @@ test "wasm CDylib emits --export-memory explicitly and keeps --allow-undefined o
         let opt_in = link_wasm_argv(plan, LinkInputs { ld_flags: ["--allow-undefined"] }, "r.rsp", "r.tmp")
         assert opt_in.contains("--export-memory") && opt_in.contains("--allow-undefined")
     }
+    for kind in [LinkKind.Executable, LinkKind.Component, LinkKind.CDylib] {
+        let p2 = link_wasm_args(WASM32_WASIP2, kind, EmitPurpose.Release, false, .None)
+        assert p2.contains("--no-entry") && p2.contains("--export-memory") && !p2.contains("--export-if-defined=main")
+    }
 }
 
 test "link_knobs_of_flags extracts last -O0..-O3 and link_wasm_args/argv honor it on Release" {

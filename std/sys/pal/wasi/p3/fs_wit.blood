@@ -1,0 +1,937 @@
+/// Generated WIT world bindings for `wasi:pal/fs-imports@0.3.0`.
+namespace std.wasi_p3_fs;
+
+pub struct Instant {
+    pub seconds: i64,
+    pub nanoseconds: u32,
+}
+
+pub enum DescriptorType {
+    BlockDevice,
+    CharacterDevice,
+    Directory,
+    Fifo,
+    SymbolicLink,
+    RegularFile,
+    Socket,
+    Other { value: Option<str> },
+}
+
+@derive(std.Eq, Copy)
+pub struct DescriptorFlags {
+    pub bits: u8,
+}
+pub const DescriptorFlags.READ: u8 = 1u8
+pub const DescriptorFlags.WRITE: u8 = 2u8
+pub const DescriptorFlags.FILE_INTEGRITY_SYNC: u8 = 4u8
+pub const DescriptorFlags.DATA_INTEGRITY_SYNC: u8 = 8u8
+pub const DescriptorFlags.REQUESTED_WRITE_SYNC: u8 = 16u8
+pub const DescriptorFlags.MUTATE_DIRECTORY: u8 = 32u8
+
+@derive(std.Eq, Copy)
+pub struct PathFlags {
+    pub bits: u8,
+}
+pub const PathFlags.SYMLINK_FOLLOW: u8 = 1u8
+
+@derive(std.Eq, Copy)
+pub struct OpenFlags {
+    pub bits: u8,
+}
+pub const OpenFlags.CREATE: u8 = 1u8
+pub const OpenFlags.DIRECTORY: u8 = 2u8
+pub const OpenFlags.EXCLUSIVE: u8 = 4u8
+pub const OpenFlags.TRUNCATE: u8 = 8u8
+
+pub struct DescriptorStat {
+    pub r#type: DescriptorType,
+    pub link_count: u64,
+    pub size: u64,
+    pub data_access_timestamp: Option<Instant>,
+    pub data_modification_timestamp: Option<Instant>,
+    pub status_change_timestamp: Option<Instant>,
+}
+
+pub enum NewTimestamp {
+    NoChange,
+    Now,
+    Timestamp { value: Instant },
+}
+
+pub struct DirectoryEntry {
+    pub r#type: DescriptorType,
+    pub name: str,
+}
+
+pub enum ErrorCode {
+    Access,
+    Already,
+    BadDescriptor,
+    Busy,
+    Deadlock,
+    Quota,
+    Exist,
+    FileTooLarge,
+    IllegalByteSequence,
+    InProgress,
+    Interrupted,
+    Invalid,
+    Io,
+    IsDirectory,
+    Loop,
+    TooManyLinks,
+    MessageSize,
+    NameTooLong,
+    NoDevice,
+    NoEntry,
+    NoLock,
+    InsufficientMemory,
+    InsufficientSpace,
+    NotDirectory,
+    NotEmpty,
+    NotRecoverable,
+    Unsupported,
+    NoTty,
+    NoSuchDevice,
+    Overflow,
+    NotPermitted,
+    Pipe,
+    ReadOnly,
+    InvalidSeek,
+    TextFileBusy,
+    CrossDevice,
+    Other { value: Option<str> },
+}
+
+@derive(std.Eq, Copy)
+pub enum Advice {
+    Normal,
+    Sequential,
+    Random,
+    WillNeed,
+    DontNeed,
+    NoReuse,
+}
+
+pub struct MetadataHashValue {
+    pub lower: u64,
+    pub upper: u64,
+}
+
+pub linear struct Descriptor {
+    priv handle: u32,
+}
+
+pub fn Descriptor.raw_handle(r: Descriptor) -> u32 { r.handle }
+pub fn Descriptor.from_raw_handle(handle: u32) -> Descriptor { Descriptor { handle } }
+pub fn Descriptor.into_raw_handle(move r: Descriptor) -> u32 {
+    let Descriptor { handle } = move r
+    handle
+}
+pub fn Descriptor.close(move r: Descriptor) {
+    let Descriptor { handle } = move r
+    if std.os.wasm_env() is .WasiP3 {
+        provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.drop_descriptor(handle) }
+    }
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiFilesystemTypes030 {
+    @wasm_import("wasi:filesystem/types@0.3.0", "[method]descriptor.read-via-stream")
+    fn descriptor_read_via_stream(p0: i32, p1: i64, p2: i32);
+    @wasm_import("wasi:filesystem/types@0.3.0", "[method]descriptor.write-via-stream")
+    fn descriptor_write_via_stream(p0: i32, p1: i32, p2: i64) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[method]descriptor.append-via-stream")
+    fn descriptor_append_via_stream(p0: i32, p1: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.advise")
+    fn async_descriptor_advise(p0: i32, p1: i64, p2: i64, p3: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.sync-data")
+    fn async_descriptor_sync_data(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.get-flags")
+    fn async_descriptor_get_flags(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.get-type")
+    fn async_descriptor_get_type(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.set-size")
+    fn async_descriptor_set_size(p0: i32, p1: i64, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.set-times")
+    fn async_descriptor_set_times(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[method]descriptor.read-directory")
+    fn descriptor_read_directory(p0: i32, p1: i32);
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.sync")
+    fn async_descriptor_sync(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.create-directory-at")
+    fn async_descriptor_create_directory_at(p0: i32, p1: i32, p2: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.stat")
+    fn async_descriptor_stat(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.stat-at")
+    fn async_descriptor_stat_at(p0: i32, p1: i32, p2: i32, p3: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.set-times-at")
+    fn async_descriptor_set_times_at(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.link-at")
+    fn async_descriptor_link_at(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.open-at")
+    fn async_descriptor_open_at(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.readlink-at")
+    fn async_descriptor_readlink_at(p0: i32, p1: i32, p2: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.remove-directory-at")
+    fn async_descriptor_remove_directory_at(p0: i32, p1: i32, p2: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.rename-at")
+    fn async_descriptor_rename_at(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.symlink-at")
+    fn async_descriptor_symlink_at(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.unlink-file-at")
+    fn async_descriptor_unlink_file_at(p0: i32, p1: i32, p2: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.is-same-object")
+    fn async_descriptor_is_same_object(p0: i32, p1: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.metadata-hash")
+    fn async_descriptor_metadata_hash(p0: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[async-lower][method]descriptor.metadata-hash-at")
+    fn async_descriptor_metadata_hash_at(p0: i32, p1: i32, p2: i32, p3: i32, retptr: i32) -> i32;
+    @wasm_import("wasi:filesystem/types@0.3.0", "[resource-drop]descriptor")
+    fn drop_descriptor(handle: u32);
+}
+
+pub fn Descriptor.read_via_stream(self_res: Descriptor, offset: u64) -> (std.wasm.p3.ByteStreamReader, std.wasm.p3.FutureReader<Result<(), ErrorCode>>) {
+    let __ret_2 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_2.free()
+    provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.descriptor_read_via_stream((Descriptor.raw_handle(self_res)).to_i32(), (offset).to_i64(), __ret_2.ptr32().to_i32()) }
+    let __rsl_3 = __ret_2.slice()
+    let __ld_5 = std.wasm.p3.ByteStreamReader.wrap((try __rsl_3.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_6 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((try __rsl_3.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_4 = (move __ld_5, move __ld_6)
+    move __ld_4
+}
+
+pub fn Descriptor.write_via_stream(self_res: Descriptor, move data: std.wasm.p3.ByteStreamReader, offset: u64) -> std.wasm.p3.FutureReader<Result<(), ErrorCode>> {
+    let __raw_ret_10 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.descriptor_write_via_stream((Descriptor.raw_handle(self_res)).to_i32(), ((data).into_drop_handle()).to_i32(), (offset).to_i64()) }
+    let __lf_11 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((__raw_ret_10).to_u32())
+    move __lf_11
+}
+
+pub fn Descriptor.append_via_stream(self_res: Descriptor, move data: std.wasm.p3.ByteStreamReader) -> std.wasm.p3.FutureReader<Result<(), ErrorCode>> {
+    let __raw_ret_15 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.descriptor_append_via_stream((Descriptor.raw_handle(self_res)).to_i32(), ((data).into_drop_handle()).to_i32()) }
+    let __lf_16 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((__raw_ret_15).to_u32())
+    move __lf_16
+}
+
+pub fn Descriptor.advise(self_res: Descriptor, offset: u64, length: u64, advice: Advice) -> Result<(), ErrorCode> {
+    let __ed_19: i32 = match advice {
+        Advice.Normal => 0i32
+        Advice.Sequential => 1i32
+        Advice.Random => 2i32
+        Advice.WillNeed => 3i32
+        Advice.DontNeed => 4i32
+        Advice.NoReuse => 5i32
+    }
+    let __ret_20 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_20.free()
+    let __ast_21 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_advise((Descriptor.raw_handle(self_res)).to_i32(), (offset).to_i64(), (length).to_i64(), __ed_19, __ret_20.ptr32().to_i32()) }
+    let (__acode_22, __asub_23) = std.wasm.p3.decode_subtask_result(__ast_21.to_u32())
+    if !(__acode_22 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_23)
+    }
+    let __rsl_24 = __ret_20.slice()
+    let __disc_26 = ((try __rsl_24.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_25: Result<(), ErrorCode> = if __disc_26 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_27 = __cabi_load_t32(__rsl_24, (0u64) + 4u64)
+        Result.Err(__ld_27)
+    }
+    __ld_25
+}
+
+pub fn Descriptor.sync_data(self_res: Descriptor) -> Result<(), ErrorCode> {
+    let __ret_36 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_36.free()
+    let __ast_37 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_sync_data((Descriptor.raw_handle(self_res)).to_i32(), __ret_36.ptr32().to_i32()) }
+    let (__acode_38, __asub_39) = std.wasm.p3.decode_subtask_result(__ast_37.to_u32())
+    if !(__acode_38 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_39)
+    }
+    let __rsl_40 = __ret_36.slice()
+    let __disc_42 = ((try __rsl_40.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_41: Result<(), ErrorCode> = if __disc_42 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_43 = __cabi_load_t32(__rsl_40, (0u64) + 4u64)
+        Result.Err(__ld_43)
+    }
+    __ld_41
+}
+
+pub fn Descriptor.get_flags(self_res: Descriptor) -> Result<DescriptorFlags, ErrorCode> {
+    let __ret_46 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_46.free()
+    let __ast_47 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_get_flags((Descriptor.raw_handle(self_res)).to_i32(), __ret_46.ptr32().to_i32()) }
+    let (__acode_48, __asub_49) = std.wasm.p3.decode_subtask_result(__ast_47.to_u32())
+    if !(__acode_48 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_49)
+    }
+    let __rsl_50 = __ret_46.slice()
+    let __disc_52 = ((try __rsl_50.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_51: Result<DescriptorFlags, ErrorCode> = if __disc_52 == 0u32 {
+        let __ld_53 = DescriptorFlags { bits: (try __rsl_50.read_u8((0u64) + 4u64)).ok() ?? 0u8 }
+        Result.Ok(__ld_53)
+    } else {
+        let __ld_54 = __cabi_load_t32(__rsl_50, (0u64) + 4u64)
+        Result.Err(__ld_54)
+    }
+    __ld_51
+}
+
+pub fn Descriptor.get_type(self_res: Descriptor) -> Result<DescriptorType, ErrorCode> {
+    let __ret_57 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_57.free()
+    let __ast_58 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_get_type((Descriptor.raw_handle(self_res)).to_i32(), __ret_57.ptr32().to_i32()) }
+    let (__acode_59, __asub_60) = std.wasm.p3.decode_subtask_result(__ast_58.to_u32())
+    if !(__acode_59 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_60)
+    }
+    let __rsl_61 = __ret_57.slice()
+    let __disc_63 = ((try __rsl_61.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_62: Result<DescriptorType, ErrorCode> = if __disc_63 == 0u32 {
+        let __ld_64 = __cabi_load_t24(__rsl_61, (0u64) + 4u64)
+        Result.Ok(__ld_64)
+    } else {
+        let __ld_71 = __cabi_load_t32(__rsl_61, (0u64) + 4u64)
+        Result.Err(__ld_71)
+    }
+    __ld_62
+}
+
+pub fn Descriptor.set_size(self_res: Descriptor, size: u64) -> Result<(), ErrorCode> {
+    let __ret_74 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_74.free()
+    let __ast_75 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_set_size((Descriptor.raw_handle(self_res)).to_i32(), (size).to_i64(), __ret_74.ptr32().to_i32()) }
+    let (__acode_76, __asub_77) = std.wasm.p3.decode_subtask_result(__ast_75.to_u32())
+    if !(__acode_76 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_77)
+    }
+    let __rsl_78 = __ret_74.slice()
+    let __disc_80 = ((try __rsl_78.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_79: Result<(), ErrorCode> = if __disc_80 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_81 = __cabi_load_t32(__rsl_78, (0u64) + 4u64)
+        Result.Err(__ld_81)
+    }
+    __ld_79
+}
+
+pub fn Descriptor.set_times(self_res: Descriptor, data_access_timestamp: NewTimestamp, data_modification_timestamp: NewTimestamp) -> Result<(), ErrorCode> {
+    let __cleanup_82: Vec<(u32, u32)> = []
+    let __pblk_83 = std.wasm.cabi.Block.alloc_zeroed(56u64, 8u64)
+    defer __pblk_83.free()
+    let __psl_84 = __pblk_83.slice()
+    let _ = (try __psl_84.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    __cabi_store_t_t30(data_access_timestamp, __psl_84, 8u64, mut __cleanup_82)
+    __cabi_store_t_t30(data_modification_timestamp, __psl_84, 32u64, mut __cleanup_82)
+    let __ret_86 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_86.free()
+    let __ast_87 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_set_times(__pblk_83.ptr32().to_i32(), __ret_86.ptr32().to_i32()) }
+    let (__acode_88, __asub_89) = std.wasm.p3.decode_subtask_result(__ast_87.to_u32())
+    if !(__acode_88 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_89)
+    }
+    for (cp, cl) in __cleanup_82 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_90 = __ret_86.slice()
+    let __disc_92 = ((try __rsl_90.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_91: Result<(), ErrorCode> = if __disc_92 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_93 = __cabi_load_t32(__rsl_90, (0u64) + 4u64)
+        Result.Err(__ld_93)
+    }
+    __ld_91
+}
+
+pub fn Descriptor.read_directory(self_res: Descriptor) -> (std.wasm.p3.StreamReader<DirectoryEntry>, std.wasm.p3.FutureReader<Result<(), ErrorCode>>) {
+    let __ret_96 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_96.free()
+    provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.descriptor_read_directory((Descriptor.raw_handle(self_res)).to_i32(), __ret_96.ptr32().to_i32()) }
+    let __rsl_97 = __ret_96.slice()
+    let __ld_99 = std.wasm.p3.StreamReader.wrap<DirectoryEntry>((try __rsl_97.read_u32_le((0u64) + 0u64)).ok() ?? 0u32)
+    let __ld_100 = std.wasm.p3.FutureReader.wrap<Result<(), ErrorCode>>((try __rsl_97.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+    let __ld_98 = (move __ld_99, move __ld_100)
+    move __ld_98
+}
+
+pub fn Descriptor.sync(self_res: Descriptor) -> Result<(), ErrorCode> {
+    let __ret_103 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_103.free()
+    let __ast_104 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_sync((Descriptor.raw_handle(self_res)).to_i32(), __ret_103.ptr32().to_i32()) }
+    let (__acode_105, __asub_106) = std.wasm.p3.decode_subtask_result(__ast_104.to_u32())
+    if !(__acode_105 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_106)
+    }
+    let __rsl_107 = __ret_103.slice()
+    let __disc_109 = ((try __rsl_107.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_108: Result<(), ErrorCode> = if __disc_109 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_110 = __cabi_load_t32(__rsl_107, (0u64) + 4u64)
+        Result.Err(__ld_110)
+    }
+    __ld_108
+}
+
+pub fn Descriptor.create_directory_at(self_res: Descriptor, path: str) -> Result<(), ErrorCode> {
+    let __cleanup_111: Vec<(u32, u32)> = []
+    let __sblk_113 = std.wasm.cabi.lower_str(path)
+    let (__sp_114, __sl_115) = __sblk_113.into_raw32()
+    __cleanup_111.push((__sp_114, __sl_115))
+    let __ret_116 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_116.free()
+    let __ast_117 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_create_directory_at((Descriptor.raw_handle(self_res)).to_i32(), __sp_114.to_i32(), __sl_115.to_i32(), __ret_116.ptr32().to_i32()) }
+    let (__acode_118, __asub_119) = std.wasm.p3.decode_subtask_result(__ast_117.to_u32())
+    if !(__acode_118 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_119)
+    }
+    for (cp, cl) in __cleanup_111 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_120 = __ret_116.slice()
+    let __disc_122 = ((try __rsl_120.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_121: Result<(), ErrorCode> = if __disc_122 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_123 = __cabi_load_t32(__rsl_120, (0u64) + 4u64)
+        Result.Err(__ld_123)
+    }
+    __ld_121
+}
+
+pub fn Descriptor.stat(self_res: Descriptor) -> Result<DescriptorStat, ErrorCode> {
+    let __ret_126 = std.wasm.cabi.Block.alloc_zeroed(112u64, 8u64)
+    defer __ret_126.free()
+    let __ast_127 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_stat((Descriptor.raw_handle(self_res)).to_i32(), __ret_126.ptr32().to_i32()) }
+    let (__acode_128, __asub_129) = std.wasm.p3.decode_subtask_result(__ast_127.to_u32())
+    if !(__acode_128 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_129)
+    }
+    let __rsl_130 = __ret_126.slice()
+    let __disc_132 = ((try __rsl_130.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_131: Result<DescriptorStat, ErrorCode> = if __disc_132 == 0u32 {
+        let __ld_133 = __cabi_load_t29(__rsl_130, (0u64) + 8u64)
+        Result.Ok(__ld_133)
+    } else {
+        let __ld_148 = __cabi_load_t32(__rsl_130, (0u64) + 8u64)
+        Result.Err(__ld_148)
+    }
+    __ld_131
+}
+
+pub fn Descriptor.stat_at(self_res: Descriptor, path_flags: PathFlags, path: str) -> Result<DescriptorStat, ErrorCode> {
+    let __cleanup_149: Vec<(u32, u32)> = []
+    let __sblk_151 = std.wasm.cabi.lower_str(path)
+    let (__sp_152, __sl_153) = __sblk_151.into_raw32()
+    __cleanup_149.push((__sp_152, __sl_153))
+    let __ret_154 = std.wasm.cabi.Block.alloc_zeroed(112u64, 8u64)
+    defer __ret_154.free()
+    let __ast_155 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_stat_at((Descriptor.raw_handle(self_res)).to_i32(), (path_flags).bits.to_i32(), __sp_152.to_i32(), __sl_153.to_i32(), __ret_154.ptr32().to_i32()) }
+    let (__acode_156, __asub_157) = std.wasm.p3.decode_subtask_result(__ast_155.to_u32())
+    if !(__acode_156 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_157)
+    }
+    for (cp, cl) in __cleanup_149 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_158 = __ret_154.slice()
+    let __disc_160 = ((try __rsl_158.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_159: Result<DescriptorStat, ErrorCode> = if __disc_160 == 0u32 {
+        let __ld_161 = __cabi_load_t29(__rsl_158, (0u64) + 8u64)
+        Result.Ok(__ld_161)
+    } else {
+        let __ld_162 = __cabi_load_t32(__rsl_158, (0u64) + 8u64)
+        Result.Err(__ld_162)
+    }
+    __ld_159
+}
+
+pub fn Descriptor.set_times_at(self_res: Descriptor, path_flags: PathFlags, path: str, data_access_timestamp: NewTimestamp, data_modification_timestamp: NewTimestamp) -> Result<(), ErrorCode> {
+    let __cleanup_163: Vec<(u32, u32)> = []
+    let __pblk_164 = std.wasm.cabi.Block.alloc_zeroed(64u64, 8u64)
+    defer __pblk_164.free()
+    let __psl_165 = __pblk_164.slice()
+    let _ = (try __psl_165.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    let _ = (try __psl_165.write_u8(4u64, (path_flags).bits)).ok()
+    let __sblk_166 = std.wasm.cabi.lower_str(path)
+    let (__sp_167, __sl_168) = __sblk_166.into_raw32()
+    __cleanup_163.push((__sp_167, __sl_168))
+    let _ = (try __psl_165.write_u32(8u64, __sp_167)).ok()
+    let _ = (try __psl_165.write_u32((8u64) + 4u64, __sl_168)).ok()
+    __cabi_store_t_t30(data_access_timestamp, __psl_165, 16u64, mut __cleanup_163)
+    __cabi_store_t_t30(data_modification_timestamp, __psl_165, 40u64, mut __cleanup_163)
+    let __ret_169 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_169.free()
+    let __ast_170 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_set_times_at(__pblk_164.ptr32().to_i32(), __ret_169.ptr32().to_i32()) }
+    let (__acode_171, __asub_172) = std.wasm.p3.decode_subtask_result(__ast_170.to_u32())
+    if !(__acode_171 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_172)
+    }
+    for (cp, cl) in __cleanup_163 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_173 = __ret_169.slice()
+    let __disc_175 = ((try __rsl_173.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_174: Result<(), ErrorCode> = if __disc_175 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_176 = __cabi_load_t32(__rsl_173, (0u64) + 4u64)
+        Result.Err(__ld_176)
+    }
+    __ld_174
+}
+
+pub fn Descriptor.link_at(self_res: Descriptor, old_path_flags: PathFlags, old_path: str, new_descriptor: Descriptor, new_path: str) -> Result<(), ErrorCode> {
+    let __cleanup_177: Vec<(u32, u32)> = []
+    let __pblk_178 = std.wasm.cabi.Block.alloc_zeroed(28u64, 4u64)
+    defer __pblk_178.free()
+    let __psl_179 = __pblk_178.slice()
+    let _ = (try __psl_179.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    let _ = (try __psl_179.write_u8(4u64, (old_path_flags).bits)).ok()
+    let __sblk_180 = std.wasm.cabi.lower_str(old_path)
+    let (__sp_181, __sl_182) = __sblk_180.into_raw32()
+    __cleanup_177.push((__sp_181, __sl_182))
+    let _ = (try __psl_179.write_u32(8u64, __sp_181)).ok()
+    let _ = (try __psl_179.write_u32((8u64) + 4u64, __sl_182)).ok()
+    let _ = (try __psl_179.write_u32(16u64, Descriptor.raw_handle(new_descriptor))).ok()
+    let __sblk_183 = std.wasm.cabi.lower_str(new_path)
+    let (__sp_184, __sl_185) = __sblk_183.into_raw32()
+    __cleanup_177.push((__sp_184, __sl_185))
+    let _ = (try __psl_179.write_u32(20u64, __sp_184)).ok()
+    let _ = (try __psl_179.write_u32((20u64) + 4u64, __sl_185)).ok()
+    let __ret_186 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_186.free()
+    let __ast_187 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_link_at(__pblk_178.ptr32().to_i32(), __ret_186.ptr32().to_i32()) }
+    let (__acode_188, __asub_189) = std.wasm.p3.decode_subtask_result(__ast_187.to_u32())
+    if !(__acode_188 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_189)
+    }
+    for (cp, cl) in __cleanup_177 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_190 = __ret_186.slice()
+    let __disc_192 = ((try __rsl_190.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_191: Result<(), ErrorCode> = if __disc_192 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_193 = __cabi_load_t32(__rsl_190, (0u64) + 4u64)
+        Result.Err(__ld_193)
+    }
+    __ld_191
+}
+
+pub fn Descriptor.open_at(self_res: Descriptor, path_flags: PathFlags, path: str, open_flags: OpenFlags, flags: DescriptorFlags) -> Result<Descriptor, ErrorCode> {
+    let __cleanup_194: Vec<(u32, u32)> = []
+    let __pblk_195 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __pblk_195.free()
+    let __psl_196 = __pblk_195.slice()
+    let _ = (try __psl_196.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    let _ = (try __psl_196.write_u8(4u64, (path_flags).bits)).ok()
+    let __sblk_197 = std.wasm.cabi.lower_str(path)
+    let (__sp_198, __sl_199) = __sblk_197.into_raw32()
+    __cleanup_194.push((__sp_198, __sl_199))
+    let _ = (try __psl_196.write_u32(8u64, __sp_198)).ok()
+    let _ = (try __psl_196.write_u32((8u64) + 4u64, __sl_199)).ok()
+    let _ = (try __psl_196.write_u8(16u64, (open_flags).bits)).ok()
+    let _ = (try __psl_196.write_u8(17u64, (flags).bits)).ok()
+    let __ret_200 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_200.free()
+    let __ast_201 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_open_at(__pblk_195.ptr32().to_i32(), __ret_200.ptr32().to_i32()) }
+    let (__acode_202, __asub_203) = std.wasm.p3.decode_subtask_result(__ast_201.to_u32())
+    if !(__acode_202 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_203)
+    }
+    for (cp, cl) in __cleanup_194 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_204 = __ret_200.slice()
+    let __disc_206 = ((try __rsl_204.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_205: Result<Descriptor, ErrorCode> = if __disc_206 == 0u32 {
+        let __ld_207 = Descriptor.from_raw_handle((try __rsl_204.read_u32_le((0u64) + 4u64)).ok() ?? 0u32)
+        Result.Ok(move __ld_207)
+    } else {
+        let __ld_208 = __cabi_load_t32(__rsl_204, (0u64) + 4u64)
+        Result.Err(__ld_208)
+    }
+    move __ld_205
+}
+
+pub fn Descriptor.readlink_at(self_res: Descriptor, path: str) -> Result<str, ErrorCode> {
+    let __cleanup_209: Vec<(u32, u32)> = []
+    let __sblk_211 = std.wasm.cabi.lower_str(path)
+    let (__sp_212, __sl_213) = __sblk_211.into_raw32()
+    __cleanup_209.push((__sp_212, __sl_213))
+    let __ret_214 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_214.free()
+    let __ast_215 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_readlink_at((Descriptor.raw_handle(self_res)).to_i32(), __sp_212.to_i32(), __sl_213.to_i32(), __ret_214.ptr32().to_i32()) }
+    let (__acode_216, __asub_217) = std.wasm.p3.decode_subtask_result(__ast_215.to_u32())
+    if !(__acode_216 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_217)
+    }
+    for (cp, cl) in __cleanup_209 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_218 = __ret_214.slice()
+    let __disc_220 = ((try __rsl_218.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_219: Result<str, ErrorCode> = if __disc_220 == 0u32 {
+        let __sp_222 = (try __rsl_218.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+        let __sl_223 = (try __rsl_218.read_u32_le(((0u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_221 = (try std.wasm.cabi.lift_str(__sp_222, __sl_223)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_222, __sl_223)
+        Result.Ok(__ld_221)
+    } else {
+        let __ld_224 = __cabi_load_t32(__rsl_218, (0u64) + 4u64)
+        Result.Err(__ld_224)
+    }
+    __ld_219
+}
+
+pub fn Descriptor.remove_directory_at(self_res: Descriptor, path: str) -> Result<(), ErrorCode> {
+    let __cleanup_225: Vec<(u32, u32)> = []
+    let __sblk_227 = std.wasm.cabi.lower_str(path)
+    let (__sp_228, __sl_229) = __sblk_227.into_raw32()
+    __cleanup_225.push((__sp_228, __sl_229))
+    let __ret_230 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_230.free()
+    let __ast_231 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_remove_directory_at((Descriptor.raw_handle(self_res)).to_i32(), __sp_228.to_i32(), __sl_229.to_i32(), __ret_230.ptr32().to_i32()) }
+    let (__acode_232, __asub_233) = std.wasm.p3.decode_subtask_result(__ast_231.to_u32())
+    if !(__acode_232 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_233)
+    }
+    for (cp, cl) in __cleanup_225 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_234 = __ret_230.slice()
+    let __disc_236 = ((try __rsl_234.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_235: Result<(), ErrorCode> = if __disc_236 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_237 = __cabi_load_t32(__rsl_234, (0u64) + 4u64)
+        Result.Err(__ld_237)
+    }
+    __ld_235
+}
+
+pub fn Descriptor.rename_at(self_res: Descriptor, old_path: str, new_descriptor: Descriptor, new_path: str) -> Result<(), ErrorCode> {
+    let __cleanup_238: Vec<(u32, u32)> = []
+    let __pblk_239 = std.wasm.cabi.Block.alloc_zeroed(24u64, 4u64)
+    defer __pblk_239.free()
+    let __psl_240 = __pblk_239.slice()
+    let _ = (try __psl_240.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    let __sblk_241 = std.wasm.cabi.lower_str(old_path)
+    let (__sp_242, __sl_243) = __sblk_241.into_raw32()
+    __cleanup_238.push((__sp_242, __sl_243))
+    let _ = (try __psl_240.write_u32(4u64, __sp_242)).ok()
+    let _ = (try __psl_240.write_u32((4u64) + 4u64, __sl_243)).ok()
+    let _ = (try __psl_240.write_u32(12u64, Descriptor.raw_handle(new_descriptor))).ok()
+    let __sblk_244 = std.wasm.cabi.lower_str(new_path)
+    let (__sp_245, __sl_246) = __sblk_244.into_raw32()
+    __cleanup_238.push((__sp_245, __sl_246))
+    let _ = (try __psl_240.write_u32(16u64, __sp_245)).ok()
+    let _ = (try __psl_240.write_u32((16u64) + 4u64, __sl_246)).ok()
+    let __ret_247 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_247.free()
+    let __ast_248 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_rename_at(__pblk_239.ptr32().to_i32(), __ret_247.ptr32().to_i32()) }
+    let (__acode_249, __asub_250) = std.wasm.p3.decode_subtask_result(__ast_248.to_u32())
+    if !(__acode_249 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_250)
+    }
+    for (cp, cl) in __cleanup_238 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_251 = __ret_247.slice()
+    let __disc_253 = ((try __rsl_251.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_252: Result<(), ErrorCode> = if __disc_253 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_254 = __cabi_load_t32(__rsl_251, (0u64) + 4u64)
+        Result.Err(__ld_254)
+    }
+    __ld_252
+}
+
+pub fn Descriptor.symlink_at(self_res: Descriptor, old_path: str, new_path: str) -> Result<(), ErrorCode> {
+    let __cleanup_255: Vec<(u32, u32)> = []
+    let __pblk_256 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __pblk_256.free()
+    let __psl_257 = __pblk_256.slice()
+    let _ = (try __psl_257.write_u32(0u64, Descriptor.raw_handle(self_res))).ok()
+    let __sblk_258 = std.wasm.cabi.lower_str(old_path)
+    let (__sp_259, __sl_260) = __sblk_258.into_raw32()
+    __cleanup_255.push((__sp_259, __sl_260))
+    let _ = (try __psl_257.write_u32(4u64, __sp_259)).ok()
+    let _ = (try __psl_257.write_u32((4u64) + 4u64, __sl_260)).ok()
+    let __sblk_261 = std.wasm.cabi.lower_str(new_path)
+    let (__sp_262, __sl_263) = __sblk_261.into_raw32()
+    __cleanup_255.push((__sp_262, __sl_263))
+    let _ = (try __psl_257.write_u32(12u64, __sp_262)).ok()
+    let _ = (try __psl_257.write_u32((12u64) + 4u64, __sl_263)).ok()
+    let __ret_264 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_264.free()
+    let __ast_265 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_symlink_at(__pblk_256.ptr32().to_i32(), __ret_264.ptr32().to_i32()) }
+    let (__acode_266, __asub_267) = std.wasm.p3.decode_subtask_result(__ast_265.to_u32())
+    if !(__acode_266 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_267)
+    }
+    for (cp, cl) in __cleanup_255 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_268 = __ret_264.slice()
+    let __disc_270 = ((try __rsl_268.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_269: Result<(), ErrorCode> = if __disc_270 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_271 = __cabi_load_t32(__rsl_268, (0u64) + 4u64)
+        Result.Err(__ld_271)
+    }
+    __ld_269
+}
+
+pub fn Descriptor.unlink_file_at(self_res: Descriptor, path: str) -> Result<(), ErrorCode> {
+    let __cleanup_272: Vec<(u32, u32)> = []
+    let __sblk_274 = std.wasm.cabi.lower_str(path)
+    let (__sp_275, __sl_276) = __sblk_274.into_raw32()
+    __cleanup_272.push((__sp_275, __sl_276))
+    let __ret_277 = std.wasm.cabi.Block.alloc_zeroed(20u64, 4u64)
+    defer __ret_277.free()
+    let __ast_278 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_unlink_file_at((Descriptor.raw_handle(self_res)).to_i32(), __sp_275.to_i32(), __sl_276.to_i32(), __ret_277.ptr32().to_i32()) }
+    let (__acode_279, __asub_280) = std.wasm.p3.decode_subtask_result(__ast_278.to_u32())
+    if !(__acode_279 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_280)
+    }
+    for (cp, cl) in __cleanup_272 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_281 = __ret_277.slice()
+    let __disc_283 = ((try __rsl_281.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_282: Result<(), ErrorCode> = if __disc_283 == 0u32 {
+        Result.Ok(())
+    } else {
+        let __ld_284 = __cabi_load_t32(__rsl_281, (0u64) + 4u64)
+        Result.Err(__ld_284)
+    }
+    __ld_282
+}
+
+pub fn Descriptor.is_same_object(self_res: Descriptor, other: Descriptor) -> bool {
+    let __ret_287 = std.wasm.cabi.Block.alloc_zeroed(1u64, 1u64)
+    defer __ret_287.free()
+    let __ast_288 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_is_same_object((Descriptor.raw_handle(self_res)).to_i32(), (Descriptor.raw_handle(other)).to_i32(), __ret_287.ptr32().to_i32()) }
+    let (__acode_289, __asub_290) = std.wasm.p3.decode_subtask_result(__ast_288.to_u32())
+    if !(__acode_289 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_290)
+    }
+    let __rsl_291 = __ret_287.slice()
+    let __ld_292 = (try __rsl_291.read_bool(0u64)).ok() ?? false
+    __ld_292
+}
+
+pub fn Descriptor.metadata_hash(self_res: Descriptor) -> Result<MetadataHashValue, ErrorCode> {
+    let __ret_295 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_295.free()
+    let __ast_296 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_metadata_hash((Descriptor.raw_handle(self_res)).to_i32(), __ret_295.ptr32().to_i32()) }
+    let (__acode_297, __asub_298) = std.wasm.p3.decode_subtask_result(__ast_296.to_u32())
+    if !(__acode_297 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_298)
+    }
+    let __rsl_299 = __ret_295.slice()
+    let __disc_301 = ((try __rsl_299.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_300: Result<MetadataHashValue, ErrorCode> = if __disc_301 == 0u32 {
+        let __ld_302 = __cabi_load_t34(__rsl_299, (0u64) + 8u64)
+        Result.Ok(__ld_302)
+    } else {
+        let __ld_305 = __cabi_load_t32(__rsl_299, (0u64) + 8u64)
+        Result.Err(__ld_305)
+    }
+    __ld_300
+}
+
+pub fn Descriptor.metadata_hash_at(self_res: Descriptor, path_flags: PathFlags, path: str) -> Result<MetadataHashValue, ErrorCode> {
+    let __cleanup_306: Vec<(u32, u32)> = []
+    let __sblk_308 = std.wasm.cabi.lower_str(path)
+    let (__sp_309, __sl_310) = __sblk_308.into_raw32()
+    __cleanup_306.push((__sp_309, __sl_310))
+    let __ret_311 = std.wasm.cabi.Block.alloc_zeroed(24u64, 8u64)
+    defer __ret_311.free()
+    let __ast_312 = provide { RawWasiFilesystemTypes030 } { RawWasiFilesystemTypes030.async_descriptor_metadata_hash_at((Descriptor.raw_handle(self_res)).to_i32(), (path_flags).bits.to_i32(), __sp_309.to_i32(), __sl_310.to_i32(), __ret_311.ptr32().to_i32()) }
+    let (__acode_313, __asub_314) = std.wasm.p3.decode_subtask_result(__ast_312.to_u32())
+    if !(__acode_313 is std.wasm.p3.SubtaskStatus.Returned) {
+        std.wasm.p3.wait_subtask(__asub_314)
+    }
+    for (cp, cl) in __cleanup_306 { std.wasm.cabi.free_raw32(cp, cl) }
+    let __rsl_315 = __ret_311.slice()
+    let __disc_317 = ((try __rsl_315.read_u8(0u64)).ok() ?? 0u8).to_u32()
+    let __ld_316: Result<MetadataHashValue, ErrorCode> = if __disc_317 == 0u32 {
+        let __ld_318 = __cabi_load_t34(__rsl_315, (0u64) + 8u64)
+        Result.Ok(__ld_318)
+    } else {
+        let __ld_319 = __cabi_load_t32(__rsl_315, (0u64) + 8u64)
+        Result.Err(__ld_319)
+    }
+    __ld_316
+}
+
+@target(os: "wasip3")
+priv shareable extern service RawWasiFilesystemPreopens030 {
+    @wasm_import("wasi:filesystem/preopens@0.3.0", "get-directories")
+    fn get_directories(p0: i32);
+}
+
+pub service Preopens default Preopens.Live {
+    fn get_directories() -> Vec<(Descriptor, str)>;
+}
+
+pub layer Preopens.Live: Preopens {
+    fn get_directories() -> Vec<(Descriptor, str)> {
+    let __ret_322 = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer __ret_322.free()
+    provide { RawWasiFilesystemPreopens030 } { RawWasiFilesystemPreopens030.get_directories(__ret_322.ptr32().to_i32()) }
+    let __rsl_323 = __ret_322.slice()
+    let __lp_325 = (try __rsl_323.read_u32_le(0u64)).ok() ?? 0u32
+    let __ll_326 = (try __rsl_323.read_u32_le((0u64) + 4u64)).ok() ?? 0u32
+    let __ld_324: Vec<(Descriptor, str)> = Vec.with_capacity(__ll_326.to_u64())
+    let __esl_327 = std.wasm.cabi.Slice.from_raw32(__lp_325, __ll_326 * 12u32)
+    for __i_328 in 0..__ll_326.to_u64() {
+        let __ld_330 = Descriptor.from_raw_handle((try __esl_327.read_u32_le((__i_328 * 12u64) + 0u64)).ok() ?? 0u32)
+        let __sp_332 = (try __esl_327.read_u32_le((__i_328 * 12u64) + 4u64)).ok() ?? 0u32
+        let __sl_333 = (try __esl_327.read_u32_le(((__i_328 * 12u64) + 4u64) + 4u64)).ok() ?? 0u32
+        let __ld_331 = (try std.wasm.cabi.lift_str(__sp_332, __sl_333)).ok() ?? ""
+        std.wasm.cabi.free_raw32(__sp_332, __sl_333)
+        let __ld_329 = (move __ld_330, __ld_331)
+        __ld_324.push(move __ld_329)
+    }
+    std.wasm.cabi.free_raw32(__lp_325, __ll_326 * 12u32)
+    move __ld_324
+    }
+}
+
+pub fn preopens_get_directories() -> Vec<(Descriptor, str)> {
+    provide { Preopens.Live } { Preopens.get_directories() }
+}
+
+priv fn __cabi_load_t32(__sl: std.wasm.cabi.Slice, __off: u64) -> ErrorCode {
+    let __disc_28 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_28 {
+        0u32 => ErrorCode.Access
+        1u32 => ErrorCode.Already
+        2u32 => ErrorCode.BadDescriptor
+        3u32 => ErrorCode.Busy
+        4u32 => ErrorCode.Deadlock
+        5u32 => ErrorCode.Quota
+        6u32 => ErrorCode.Exist
+        7u32 => ErrorCode.FileTooLarge
+        8u32 => ErrorCode.IllegalByteSequence
+        9u32 => ErrorCode.InProgress
+        10u32 => ErrorCode.Interrupted
+        11u32 => ErrorCode.Invalid
+        12u32 => ErrorCode.Io
+        13u32 => ErrorCode.IsDirectory
+        14u32 => ErrorCode.Loop
+        15u32 => ErrorCode.TooManyLinks
+        16u32 => ErrorCode.MessageSize
+        17u32 => ErrorCode.NameTooLong
+        18u32 => ErrorCode.NoDevice
+        19u32 => ErrorCode.NoEntry
+        20u32 => ErrorCode.NoLock
+        21u32 => ErrorCode.InsufficientMemory
+        22u32 => ErrorCode.InsufficientSpace
+        23u32 => ErrorCode.NotDirectory
+        24u32 => ErrorCode.NotEmpty
+        25u32 => ErrorCode.NotRecoverable
+        26u32 => ErrorCode.Unsupported
+        27u32 => ErrorCode.NoTty
+        28u32 => ErrorCode.NoSuchDevice
+        29u32 => ErrorCode.Overflow
+        30u32 => ErrorCode.NotPermitted
+        31u32 => ErrorCode.Pipe
+        32u32 => ErrorCode.ReadOnly
+        33u32 => ErrorCode.InvalidSeek
+        34u32 => ErrorCode.TextFileBusy
+        35u32 => ErrorCode.CrossDevice
+        36u32 => {
+            let __disc_30 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_29: Option<str> = if __disc_30 == 0u32 {
+                Option.None
+            } else {
+                let __sp_32 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_33 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_31 = (try std.wasm.cabi.lift_str(__sp_32, __sl_33)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_32, __sl_33)
+                Option.Some(__ld_31)
+            }
+            ErrorCode.Other { value: __ld_29 }
+        }
+        _ => ErrorCode.Access
+    }
+}
+
+priv fn __cabi_load_t24(__sl: std.wasm.cabi.Slice, __off: u64) -> DescriptorType {
+    let __disc_65 = ((try __sl.read_u8(__off)).ok() ?? 0u8).to_u32()
+    match __disc_65 {
+        0u32 => DescriptorType.BlockDevice
+        1u32 => DescriptorType.CharacterDevice
+        2u32 => DescriptorType.Directory
+        3u32 => DescriptorType.Fifo
+        4u32 => DescriptorType.SymbolicLink
+        5u32 => DescriptorType.RegularFile
+        6u32 => DescriptorType.Socket
+        7u32 => {
+            let __disc_67 = ((try __sl.read_u8(__off + 4u64)).ok() ?? 0u8).to_u32()
+            let __ld_66: Option<str> = if __disc_67 == 0u32 {
+                Option.None
+            } else {
+                let __sp_69 = (try __sl.read_u32_le((__off + 4u64) + 4u64)).ok() ?? 0u32
+                let __sl_70 = (try __sl.read_u32_le(((__off + 4u64) + 4u64) + 4u64)).ok() ?? 0u32
+                let __ld_68 = (try std.wasm.cabi.lift_str(__sp_69, __sl_70)).ok() ?? ""
+                std.wasm.cabi.free_raw32(__sp_69, __sl_70)
+                Option.Some(__ld_68)
+            }
+            DescriptorType.Other { value: __ld_66 }
+        }
+        _ => DescriptorType.BlockDevice
+    }
+}
+
+priv fn __cabi_store_t_t22(__val: Instant, __sl: std.wasm.cabi.Slice, __off: u64, mut __cln: Vec<(u32, u32)>) {
+    let _ = (try __sl.write_i64(__off + 0u64, __val.seconds)).ok()
+    let _ = (try __sl.write_u32(__off + 8u64, __val.nanoseconds)).ok()
+}
+
+priv fn __cabi_store_t_t30(__val: NewTimestamp, __sl: std.wasm.cabi.Slice, __off: u64, mut __cln: Vec<(u32, u32)>) {
+    match __val {
+        NewTimestamp.NoChange => {
+            let _ = (try __sl.write_u8(__off, (0u32).to_u8())).ok()
+        }
+        NewTimestamp.Now => {
+            let _ = (try __sl.write_u8(__off, (1u32).to_u8())).ok()
+        }
+        NewTimestamp.Timestamp { value: __vp_85 } => {
+            let _ = (try __sl.write_u8(__off, (2u32).to_u8())).ok()
+            __cabi_store_t_t22(__vp_85, __sl, __off + 8u64, mut __cln)
+        }
+    }
+}
+
+priv fn __cabi_load_t22(__sl: std.wasm.cabi.Slice, __off: u64) -> Instant {
+    let __ld_140 = (try __sl.read_i64(__off + 0u64)).ok() ?? 0i64
+    let __ld_141 = (try __sl.read_u32_le(__off + 8u64)).ok() ?? 0u32
+    Instant { seconds: __ld_140, nanoseconds: __ld_141 }
+}
+
+priv fn __cabi_load_t29(__sl: std.wasm.cabi.Slice, __off: u64) -> DescriptorStat {
+    let __ld_134 = __cabi_load_t24(__sl, __off + 0u64)
+    let __ld_135 = (try __sl.read_u64_le(__off + 16u64)).ok() ?? 0u64
+    let __ld_136 = (try __sl.read_u64_le(__off + 24u64)).ok() ?? 0u64
+    let __disc_138 = ((try __sl.read_u8(__off + 32u64)).ok() ?? 0u8).to_u32()
+    let __ld_137: Option<Instant> = if __disc_138 == 0u32 {
+        Option.None
+    } else {
+        let __ld_139 = __cabi_load_t22(__sl, (__off + 32u64) + 8u64)
+        Option.Some(__ld_139)
+    }
+    let __disc_143 = ((try __sl.read_u8(__off + 56u64)).ok() ?? 0u8).to_u32()
+    let __ld_142: Option<Instant> = if __disc_143 == 0u32 {
+        Option.None
+    } else {
+        let __ld_144 = __cabi_load_t22(__sl, (__off + 56u64) + 8u64)
+        Option.Some(__ld_144)
+    }
+    let __disc_146 = ((try __sl.read_u8(__off + 80u64)).ok() ?? 0u8).to_u32()
+    let __ld_145: Option<Instant> = if __disc_146 == 0u32 {
+        Option.None
+    } else {
+        let __ld_147 = __cabi_load_t22(__sl, (__off + 80u64) + 8u64)
+        Option.Some(__ld_147)
+    }
+    DescriptorStat { r#type: __ld_134, link_count: __ld_135, size: __ld_136, data_access_timestamp: __ld_137, data_modification_timestamp: __ld_142, status_change_timestamp: __ld_145 }
+}
+
+priv fn __cabi_load_t34(__sl: std.wasm.cabi.Slice, __off: u64) -> MetadataHashValue {
+    let __ld_303 = (try __sl.read_u64_le(__off + 0u64)).ok() ?? 0u64
+    let __ld_304 = (try __sl.read_u64_le(__off + 8u64)).ok() ?? 0u64
+    MetadataHashValue { lower: __ld_303, upper: __ld_304 }
+}
+

@@ -195,7 +195,7 @@ pub fn entry_service_sig_gate(sig: blood.Sig, name: str, label: str, auth: Entry
             (origin, ops.len() == 0u64, foreign, entry_service_sig_indirect(ops))
         _ => (blood.check.sn_origin([0u8; 16]), true, false, false)
     }
-    let form = if indirect { blood.check.ServiceCost.Indirect } else if foreign { blood.check.ServiceCost.Extern } else { blood.check.ServiceCost.Blood }
+    let form = if indirect { blood.check.ServiceCost.Indirect } else if foreign && !blood.check.provide_wasm_import_only_sig(sig) { blood.check.ServiceCost.Extern } else { blood.check.ServiceCost.Blood }
     let cost = blood.check.provide_root_service_cost(origin, form)
     let missing = cost & ~auth.ceiling
     if missing != 0u32 {
