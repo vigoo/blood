@@ -1500,18 +1500,18 @@ test "target OS words come from the std.os.Os-keyed table and resolve to their b
     let oses: [std.os.Os; 4] = [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows, std.os.Os.Wasm]
     let words: [str; 4] = ["linux", "macos", "windows", "wasm"]
     let bits: [u8; 4] = [1u8, 2u8, 4u8, blood.TARGET_WASM_ALL_MASK]
-    assert blood.TARGET_OS_WORDS.len() == 4 && blood.TARGET_OS_MASK == 63u8
+    assert blood.TARGET_OS_WORDS.len() == 4 && blood.TARGET_OS_MASK == 127u8
     for i in 0..4 {
         assert blood.TARGET_OS_WORDS[i].os == oses[i]
         assert blood.TARGET_OS_WORDS[i].word == words[i]
         assert blood.TARGET_OS_WORDS[i].bit == bits[i]
     }
-    for n in 1..64u64 {
+    for n in 1..128u64 {
         let mask = n.to_u8()
         let attrs: str = ""
-        let all_words: [str; 6] = ["linux", "macos", "windows", "wasm-freestanding", "wasip1", "wasip2"]
-        let all_bits: [u8; 6] = [1u8, 2u8, 4u8, blood.TARGET_WASM_FREESTANDING_BIT, blood.TARGET_WASIP1_BIT, blood.TARGET_WASIP2_BIT]
-        for i in 0..6 {
+        let all_words: [str; 7] = ["linux", "macos", "windows", "wasm-freestanding", "wasip1", "wasip2", "wasip3"]
+        let all_bits: [u8; 7] = [1u8, 2u8, 4u8, blood.TARGET_WASM_FREESTANDING_BIT, blood.TARGET_WASIP1_BIT, blood.TARGET_WASIP2_BIT, blood.TARGET_WASIP3_BIT]
+        for i in 0..7 {
             if (mask & all_bits[i]) != 0u8 {
                 if attrs.len() > 0 { attrs.push(", ") }
                 attrs.push("os = \"${all_words[i]}\"")
@@ -1527,7 +1527,7 @@ test "target OS words come from the std.os.Os-keyed table and resolve to their b
         false
     } catch {
         blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnsupportedType && match diags[0].args[0] {
-            blood.DiagArg.Word { text } => text == "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\", \"wasm-freestanding\", \"wasip1\" or \"wasip2\", one or more times"
+            blood.DiagArg.Word { text } => text == "@target takes os = \"linux\", \"macos\", \"windows\", \"wasm\", \"wasm-freestanding\", \"wasip1\", \"wasip2\" or \"wasip3\", one or more times"
             _ => false
         }
         blood.Unsupported { .. } => false
@@ -2136,7 +2136,7 @@ test "built-in attributes reject invalid literal and mode arguments with user-fa
 
 test "unknown and misplaced function attributes report clear diagnostics" {
     let mem = "`@inline`, `@cold`, `@overflow`, `@budget`"
-    let top = "${mem}, `@export`, `@c_fn`, `@target`, `@interpolator`, `@derive`"
+    let top = "${mem}, `@export`, `@wasm_export`, `@c_fn`, `@target`, `@interpolator`, `@derive`"
     let intr = "`@inline`, `@overflow`, `@budget`"
     let app_names = spec_names(["t.T", "t.S"])
     let std_names = spec_names(["std.x.T", "std.x.S"])

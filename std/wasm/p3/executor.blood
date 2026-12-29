@@ -1,0 +1,171 @@
+/// WASI Preview 3 (`wasm32-wasip3`) cooperative stackless fiber executor (`TaskGroup`).
+///
+/// Each inbound Component Model Async export owns one `TaskGroup` (stored via `context_set` /
+/// `context_get`) that multiplexes Blood stackless continuations, waitables (subtasks, streams,
+/// futures, monotonic-clock timers), early `task.return` background stream drains, cooperative
+/// fairness yielding (`MAX_FAST_POLLS`), and host cancellation (`EVENT_TASK_CANCELLED`).
+namespace std.wasm.p3;
+
+/// Maximum consecutive fast-path polls before yielding cooperatively (`CALLBACK_YIELD`) so
+/// sibling async exports and host tasks are never starved.
+pub const MAX_FAST_POLLS: u32 = 64u32
+
+/// Suspension leaf recognized by `compiler/bir/suspends.blood` (`SUSPEND_LEAF_SYMS`).
+/// Calling this function marks the enclosing call chain as `may_suspend` for Path A lowering.
+pub fn suspend_current() {
+    ()
+}
+
+/// One fiber slot managed by a [[TaskGroup]].
+@derive(std.Eq, Copy)
+pub struct FiberSlot {
+    pub live: bool = false,
+    pub parked: bool = false,
+    pub cancelled: bool = false,
+    pub done: bool = false,
+    pub waitable: u32 = 0u32,
+}
+
+/// Per-export cooperative executor owning a Component Model `waitable-set`, ready queue,
+/// waitable-to-fiber wakeup map, background stream drain list, and cancellation state.
+pub linear struct TaskGroup {
+    priv waitable_set: WaitableSet,
+    pub fibers: Vec<FiberSlot> = [],
+    pub ready_queue: Vec<u32> = [],
+    pub waiters: Map<u32, u32> = Map.new(),
+    pub bg_drains: Vec<u32> = [],
+    pub fast_polls: u32 = 0u32,
+    pub returned: bool = false,
+    pub cancelled: bool = false,
+}
+
+/// Create a fresh [[TaskGroup]] backed by a new Component Model `waitable-set`.
+pub fn TaskGroup.new() -> TaskGroup {
+    TaskGroup { waitable_set: WaitableSet.new() }
+}
+
+/// Raw handle of this group's `waitable-set`.
+pub fn TaskGroup.waitable_set_raw(g: TaskGroup) -> u32 {
+    g.waitable_set.raw()
+}
+
+/// Spawn a new fiber slot in `g`, enqueue it as ready, and return its `FiberId`.
+pub fn TaskGroup.spawn_fiber(mut g: TaskGroup) -> u32 {
+    let fid = g.fibers.len().to_u32()
+    g.fibers.push(FiberSlot { live: true })
+    g.ready_queue.push(fid)
+    fid
+}
+
+/// Pop the next runnable `FiberId` from the FIFO ready queue, if any.
+pub fn TaskGroup.pop_ready(mut g: TaskGroup) -> Option<u32> {
+    if g.ready_queue.len() == 0u64 { return Option.None }
+    let fid = g.ready_queue[0u64]
+    let next: Vec<u32> = []
+    for i in 1u64..g.ready_queue.len() { next.push(g.ready_queue[i]) }
+    g.ready_queue = next
+    Option.Some(fid)
+}
+
+/// Park fiber `fid` on `waitable`, joining `waitable` to `g.waitable_set`.
+pub fn TaskGroup.park_on_waitable(mut g: TaskGroup, fid: u32, waitable: u32) {
+    let idx = fid.to_u64()
+    if idx < g.fibers.len() {
+        g.fibers[idx].parked = true
+        g.fibers[idx].waitable = waitable
+    }
+    g.waiters.insert(waitable, fid)
+    g.waitable_set.join(waitable)
+}
+
+/// Mark fiber `fid` as completed.
+pub fn TaskGroup.finish_fiber(mut g: TaskGroup, fid: u32) {
+    let idx = fid.to_u64()
+    if idx < g.fibers.len() {
+        g.fibers[idx].live = false
+        g.fibers[idx].parked = false
+        g.fibers[idx].done = true
+    }
+}
+
+/// Register a background stream handle that continues draining after early `task.return`.
+pub fn TaskGroup.register_bg_drain(mut g: TaskGroup, stream_h: u32) {
+    g.bg_drains.push(stream_h)
+    g.waitable_set.join(stream_h)
+}
+
+/// Remove a completed background stream handle from `g.bg_drains`.
+pub fn TaskGroup.finish_bg_drain(mut g: TaskGroup, stream_h: u32) {
+    waitable_detach(stream_h)
+    let next: Vec<u32> = []
+    for h in g.bg_drains {
+        if h != stream_h { next.push(h) }
+    }
+    g.bg_drains = next
+}
+
+/// Record that `[task-return]` has been delivered for this async export.
+pub fn TaskGroup.mark_returned(mut g: TaskGroup) {
+    g.returned = true
+}
+
+/// Deliver one Component Model Async callback event `(code, waitable, payload)` into `g`.
+/// Returns the woken `FiberId` (if any); propagates `EVENT_TASK_CANCELLED` to all live fibers.
+pub fn TaskGroup.deliver_event(mut g: TaskGroup, ev: WaitEvent) -> Option<u32> {
+    if ev.code == EVENT_TASK_CANCELLED {
+        g.cancelled = true
+        for i in 0u64..g.fibers.len() {
+            if g.fibers[i].live {
+                g.fibers[i].cancelled = true
+                if g.fibers[i].parked {
+                    g.fibers[i].parked = false
+                    waitable_detach(g.fibers[i].waitable)
+                    g.ready_queue.push(i.to_u32())
+                }
+            }
+        }
+        g.waiters = Map.new()
+        if !g.returned {
+            task_cancel()
+        }
+        return Option.None
+    }
+    if ev.code == EVENT_NONE { return Option.None }
+    match g.waiters.get_cloned(ev.waitable) {
+        Option.Some(fid) => {
+            let _ = g.waiters.remove(ev.waitable)
+            waitable_detach(ev.waitable)
+            let idx = fid.to_u64()
+            if idx < g.fibers.len() {
+                g.fibers[idx].parked = false
+                g.fibers[idx].waitable = 0u32
+            }
+            g.ready_queue.push(fid)
+            Option.Some(fid)
+        }
+        Option.None => Option.None
+    }
+}
+
+/// Compute the next Component Model callback return code (`CALLBACK_EXIT`, `CALLBACK_YIELD`, or
+/// `callback_wait_code(waitable_set)`), enforcing cooperative fairness via [[MAX_FAST_POLLS]].
+pub fn TaskGroup.next_callback_code(mut g: TaskGroup) -> i32 {
+    if g.ready_queue.len() > 0u64 {
+        g.fast_polls += 1u32
+        if g.fast_polls >= MAX_FAST_POLLS {
+            g.fast_polls = 0u32
+        }
+        return CALLBACK_YIELD
+    }
+    if g.waiters.len() > 0u64 || g.bg_drains.len() > 0u64 {
+        g.fast_polls = 0u32
+        return callback_wait_code(g.waitable_set.raw())
+    }
+    CALLBACK_EXIT
+}
+
+/// Consume `g` and drop its `waitable-set`.
+pub fn TaskGroup.close(move g: TaskGroup) {
+    let TaskGroup { waitable_set, .. } = move g
+    waitable_set.close()
+}

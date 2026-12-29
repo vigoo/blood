@@ -45,6 +45,7 @@ pub enum CanonOpt {
     Realloc { idx: u32 },
     PostReturn { idx: u32 },
     Async,
+    Callback { idx: u32 },
 }
 
 priv fn push_canon_opt(mut out: Vec<u8>, opt: CanonOpt) {
@@ -56,6 +57,7 @@ priv fn push_canon_opt(mut out: Vec<u8>, opt: CanonOpt) {
         CanonOpt.Realloc { idx } => { out.push(0x04u8); push_u32_leb(mut out, idx) }
         CanonOpt.PostReturn { idx } => { out.push(0x05u8); push_u32_leb(mut out, idx) }
         CanonOpt.Async => out.push(0x06u8)
+        CanonOpt.Callback { idx } => { out.push(0x07u8); push_u32_leb(mut out, idx) }
     }
 }
 
@@ -301,10 +303,112 @@ pub fn ComponentBuilder.canon_lower(mut cb: ComponentBuilder, comp_func_idx: u32
 pub fn ComponentBuilder.canon_resource_drop(mut cb: ComponentBuilder, res_type_idx: u32) -> u32 {
     let body: Vec<u8> = [0x03u8]
     push_u32_leb(mut body, res_type_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+priv fn cb_push_canon_core(mut cb: ComponentBuilder, body: [u8]) -> u32 {
     let idx = cb.next_core_func
     cb.next_core_func += 1u32
-    push_vec_section(mut cb.bytes, SEC_CANON, 1u32, body[..])
+    push_vec_section(mut cb.bytes, SEC_CANON, 1u32, body)
     idx
+}
+
+/// Emit `canon task.cancel` (`0x05`), returning the new core function index.
+pub fn ComponentBuilder.canon_task_cancel(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x05u8][..])
+}
+
+/// Emit `canon subtask.cancel` (`0x06`), returning the new core function index.
+pub fn ComponentBuilder.canon_subtask_cancel(mut cb: ComponentBuilder, is_async: bool) -> u32 {
+    cb_push_canon_core(mut cb, [0x06u8, if is_async { 1u8 } else { 0u8 }][..])
+}
+
+/// Emit `canon task.return` (`0x09` + pre-encoded resultlist + options), returning the new core function index.
+pub fn ComponentBuilder.canon_task_return(mut cb: ComponentBuilder, resultlist: [u8], opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x09u8]
+    for b in resultlist { body.push(b) }
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon context.get` (`0x0a`), returning the new core function index.
+pub fn ComponentBuilder.canon_context_get(mut cb: ComponentBuilder, val_byte: u8, slot: u32) -> u32 {
+    let body: Vec<u8> = [0x0Au8, val_byte]
+    push_u32_leb(mut body, slot)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon context.set` (`0x0b`), returning the new core function index.
+pub fn ComponentBuilder.canon_context_set(mut cb: ComponentBuilder, val_byte: u8, slot: u32) -> u32 {
+    let body: Vec<u8> = [0x0Bu8, val_byte]
+    push_u32_leb(mut body, slot)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon subtask.drop` (`0x0d`), returning the new core function index.
+pub fn ComponentBuilder.canon_subtask_drop(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x0Du8][..])
+}
+
+/// Emit `canon error-context.new` (`0x1c`), returning the new core function index.
+pub fn ComponentBuilder.canon_error_context_new(mut cb: ComponentBuilder, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x1Cu8]
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon error-context.debug-message` (`0x1d`), returning the new core function index.
+pub fn ComponentBuilder.canon_error_context_debug_message(mut cb: ComponentBuilder, opts: [CanonOpt]) -> u32 {
+    let body: Vec<u8> = [0x1Du8]
+    push_u32_leb(mut body, opts.len().to_u32())
+    for opt in opts { push_canon_opt(mut body, opt) }
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon error-context.drop` (`0x1e`), returning the new core function index.
+pub fn ComponentBuilder.canon_error_context_drop(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x1Eu8][..])
+}
+
+/// Emit `canon waitable-set.new` (`0x1f`), returning the new core function index.
+pub fn ComponentBuilder.canon_waitable_set_new(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x1Fu8][..])
+}
+
+/// Emit `canon waitable-set.wait` (`0x20`), returning the new core function index.
+pub fn ComponentBuilder.canon_waitable_set_wait(mut cb: ComponentBuilder, mem_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x20u8, 0x00u8]
+    push_u32_leb(mut body, mem_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon waitable-set.poll` (`0x21`), returning the new core function index.
+pub fn ComponentBuilder.canon_waitable_set_poll(mut cb: ComponentBuilder, mem_idx: u32) -> u32 {
+    let body: Vec<u8> = [0x21u8, 0x00u8]
+    push_u32_leb(mut body, mem_idx)
+    cb_push_canon_core(mut cb, body[..])
+}
+
+/// Emit `canon waitable-set.drop` (`0x22`), returning the new core function index.
+pub fn ComponentBuilder.canon_waitable_set_drop(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x22u8][..])
+}
+
+/// Emit `canon waitable.join` (`0x23`), returning the new core function index.
+pub fn ComponentBuilder.canon_waitable_join(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x23u8][..])
+}
+
+/// Emit `canon backpressure.inc` (`0x24`), returning the new core function index.
+pub fn ComponentBuilder.canon_backpressure_inc(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x24u8][..])
+}
+
+/// Emit `canon backpressure.dec` (`0x25`), returning the new core function index.
+pub fn ComponentBuilder.canon_backpressure_dec(mut cb: ComponentBuilder) -> u32 {
+    cb_push_canon_core(mut cb, [0x25u8][..])
 }
 
 /// Create a component instance from `(name, CompSort, index)` exports, returning its instance index.

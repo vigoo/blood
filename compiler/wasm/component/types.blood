@@ -210,14 +210,9 @@ priv fn encode_wit_typedef(res: blood.wit.WitResolve, mut scope: TypeScope, id: 
     idx
 }
 
-priv fn encode_func_type(res: blood.wit.WitResolve, mut scope: TypeScope, f: blood.wit.ResolvedFunc, is_inst: bool) -> u32 fails { ComponentError } {
-    let enc: Vec<u8> = [0x40u8]
-    push_u32_leb(mut enc, f.params.len().to_u32())
-    for p in f.params {
-        push_wasm_str(mut enc, p.name)
-        push_comp_valtype(mut enc, res, mut scope, p.ty, is_inst)?
-    }
-    match f.result {
+priv fn encode_resultlist(res: blood.wit.WitResolve, mut scope: TypeScope, result: Option<blood.wit.ResolvedType>, is_inst: bool) -> Vec<u8> fails { ComponentError } {
+    let enc: Vec<u8> = []
+    match result {
         Option.Some(rt) => {
             enc.push(0x00u8)
             push_comp_valtype(mut enc, res, mut scope, rt, is_inst)?
@@ -227,6 +222,18 @@ priv fn encode_func_type(res: blood.wit.WitResolve, mut scope: TypeScope, f: blo
             enc.push(0x00u8)
         }
     }
+    enc
+}
+
+priv fn encode_func_type(res: blood.wit.WitResolve, mut scope: TypeScope, f: blood.wit.ResolvedFunc, is_inst: bool) -> u32 fails { ComponentError } {
+    let enc: Vec<u8> = [if f.is_async { 0x43u8 } else { 0x40u8 }]
+    push_u32_leb(mut enc, f.params.len().to_u32())
+    for p in f.params {
+        push_wasm_str(mut enc, p.name)
+        push_comp_valtype(mut enc, res, mut scope, p.ty, is_inst)?
+    }
+    let rl = encode_resultlist(res, mut scope, f.result, is_inst)?
+    for b in rl { enc.push(b) }
     scope.emit_defined(enc, is_inst)
 }
 

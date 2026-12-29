@@ -19,6 +19,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | WASI Preview 1 (`Stdio`, `Env`, `Fs`, `Clock`, `Random`, `Poll` via `wasi_snapshot_preview1`); needs `wasm-ld` |
 | `wasm32-wasip2` | `wasm32-wasip2` | `exe`, `component`, `cdylib`, `ir` | WASI Preview 2 (`0.2.6` Component Model: `Stdio`, `Env`, `Fs`, `Clock`, `Random`, `Poll`, `Net`, `Dns`, `http`); needs `wasm-ld` |
+| `wasm32-wasip3` | `wasm32-wasip3` | `exe`, `component`, `cdylib`, `ir` | WASI Preview 3 (`0.3.0` Component Model Async: `Env`, `Clock`, `Random`, `Poll`, `Tty`, `std.wasm.p3` async intrinsics & cooperative `TaskGroup`); needs `wasm-ld` |
 | `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `ios-sim-arm64` | `arm64-apple-ios17.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `maccatalyst-arm64` | `arm64-apple-ios17.4-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -32,7 +33,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Other accepted spellings
 
-- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`; `wasip2` maps to `wasm32-wasip2`.
+- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`; `wasip2` maps to `wasm32-wasip2`; `wasip3` maps to `wasm32-wasip3`.
 - **Linux triples:** Vendor tokens from `clang -dumpmachine`, `amd64`, and `arm64` are accepted.
 - **Apple triples:** Omitted or newer versions normalize to the floor (macOS 15.0 / `darwin24`); lower `macos`/`macosx`, `darwin<N>` and Apple app versions are refused. Override macOS with `MACOSX_DEPLOYMENT_TARGET` ([defaults](blood-defaults.md#macos-version)). `arm64_32`, `arm64e` and 32-bit Apple targets are unsupported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.

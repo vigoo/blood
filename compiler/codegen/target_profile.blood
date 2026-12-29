@@ -193,6 +193,7 @@ pub enum LlvmTarget {
     Wasm32Unknown,
     Wasm32Wasi,
     Wasm32WasiP2,
+    Wasm32WasiP3,
     Aarch64Ios,
     Aarch64IosSimulator,
     Aarch64MacCatalyst,
@@ -333,13 +334,13 @@ pub struct TargetProfile {
     endian: Endian,
 }
 
-/// All nineteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 19] = [
+/// All twenty machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 20] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
     target_profile(.Wasm32Unknown), target_profile(.Wasm32Wasi),
-    target_profile(.Wasm32WasiP2),
+    target_profile(.Wasm32WasiP2), target_profile(.Wasm32WasiP3),
     target_profile(.Aarch64Ios), target_profile(.Aarch64IosSimulator),
     target_profile(.Aarch64MacCatalyst), target_profile(.Aarch64Tvos),
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
@@ -364,6 +365,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Wasm32Unknown => ("wasm32-unknown", "wasm32-unknown-unknown"),
         LlvmTarget.Wasm32Wasi => ("wasm32-wasi", "wasm32-wasip1"),
         LlvmTarget.Wasm32WasiP2 => ("wasm32-wasip2", "wasm32-wasip2"),
+        LlvmTarget.Wasm32WasiP3 => ("wasm32-wasip3", "wasm32-wasip3"),
         LlvmTarget.Aarch64Ios => ("ios-arm64", "arm64-apple-ios17.4"),
         LlvmTarget.Aarch64IosSimulator => ("ios-sim-arm64", "arm64-apple-ios17.4-simulator"),
         LlvmTarget.Aarch64MacCatalyst => ("maccatalyst-arm64", "arm64-apple-ios17.4-macabi"),
@@ -430,13 +432,15 @@ pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
 }
 
 /// The `std.os.WasmEnv` tag: `0` non-WASM (native), `1` freestanding `wasm32-unknown-unknown`,
-/// `2` WASI Preview 1 (`wasm32-wasip1`), `3` WASI Preview 2 (`wasm32-wasip2`).
+/// `2` WASI Preview 1 (`wasm32-wasip1`), `3` WASI Preview 2 (`wasm32-wasip2`),
+/// `4` WASI Preview 3 (`wasm32-wasip3`).
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.wasm_env_tag(p: TargetProfile) -> u8 {
     match p.target {
         .Wasm32Unknown => 1,
         .Wasm32Wasi => 2,
         .Wasm32WasiP2 => 3,
+        .Wasm32WasiP3 => 4,
         .Aarch64MacOs | .X86_64MacOs | .X86_64Linux | .Aarch64Linux
         | .X86_64Windows | .Aarch64Windows
         | .Aarch64Ios | .Aarch64IosSimulator | .Aarch64MacCatalyst
@@ -458,6 +462,7 @@ pub fn TargetProfile.mask_bit(p: TargetProfile) -> u8 {
         .Wasm32Unknown => 8u8,
         .Wasm32Wasi => 16u8,
         .Wasm32WasiP2 => 32u8,
+        .Wasm32WasiP3 => 64u8,
     }
 }
 
@@ -592,7 +597,7 @@ pub enum DarwinTarget { MacOs(NativeArch), App(AppleApp) }
 
 /// 32-bit WebAssembly runtime environment.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
-pub enum WasmEnv { Freestanding, WasiP1, WasiP2 }
+pub enum WasmEnv { Freestanding, WasiP1, WasiP2, WasiP3 }
 
 /// Closed, valid-by-construction compilation target.
 /// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 1 Android + 2 Wasm32 = 20.
@@ -636,6 +641,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Wasm32Unknown => TargetSpec.wasm32(.Freestanding),
         .Wasm32Wasi => TargetSpec.wasm32(.WasiP1),
         .Wasm32WasiP2 => TargetSpec.wasm32(.WasiP2),
+        .Wasm32WasiP3 => TargetSpec.wasm32(.WasiP3),
         .Aarch64Ios => TargetSpec.apple_app(.Ios(.Device)),
         .Aarch64IosSimulator => TargetSpec.apple_app(.Ios(.Simulator)),
         .Aarch64MacCatalyst => TargetSpec.apple_app(.MacCatalyst),
@@ -671,6 +677,7 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
         .Wasm32(.WasiP2) => .Wasm32WasiP2,
+        .Wasm32(.WasiP3) => .Wasm32WasiP3,
     }
 }
 
@@ -703,7 +710,7 @@ priv fn TargetSpec.errno(s: TargetSpec) -> ErrnoKind {
         .Linux => .GlibcLocation,
         .Windows => .MsvcErrno,
         .Android => .BionicErrno,
-        .Wasm32(.WasiP1) | .Wasm32(.WasiP2) => .WasiWeakLocation,
+        .Wasm32(.WasiP1) | .Wasm32(.WasiP2) | .Wasm32(.WasiP3) => .WasiWeakLocation,
         .Wasm32(.Freestanding) => .FreestandingStub,
     }
 }
@@ -776,7 +783,7 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.Android, .Aapcs64, .None, .None, .ElfComdat, .DotBloodBlame),
         .Wasm32(.Freestanding) =>
             (.Unknown, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .Omitted),
-        .Wasm32(.WasiP1) | .Wasm32(.WasiP2) =>
+        .Wasm32(.WasiP1) | .Wasm32(.WasiP2) | .Wasm32(.WasiP3) =>
             (.Wasi, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .DotBloodBlame),
     }
     TargetProfile {
@@ -953,6 +960,7 @@ priv fn triple_shortcut(name: str) -> Option<LlvmTarget> {
     if name == "wasm32" { return .Some(LlvmTarget.Wasm32Unknown) }
     if name == "wasi" || name == "wasip1" { return .Some(LlvmTarget.Wasm32Wasi) }
     if name == "wasip2" { return .Some(LlvmTarget.Wasm32WasiP2) }
+    if name == "wasip3" { return .Some(LlvmTarget.Wasm32WasiP3) }
     for p in TARGET_PROFILES {
         if p.triple() == name {
             break Option.Some(p.target)
@@ -1115,6 +1123,8 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
             }
             let base = if os is TargetOsKind.Wasi && os_part == "wasip2" {
                 TargetSpec.wasm32(.WasiP2)
+            } else if os is TargetOsKind.Wasi && os_part == "wasip3" {
+                TargetSpec.wasm32(.WasiP3)
             } else {
                 TargetSpec.from_llvm(p.target)
             }

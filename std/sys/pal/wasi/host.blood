@@ -9,6 +9,7 @@ pub fn std.rt.wasi_arg_at(index: u64) -> Option<str> {
     let args = match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_args()
         .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
         _ => return .None,
     }
     if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
@@ -19,6 +20,7 @@ pub fn std.rt.wasi_arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
     let args = match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_args()
         .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
         _ => return .None,
     }
     if index == std.u64.MAX || index + 1u64 >= args.len() { return .None }
@@ -29,6 +31,7 @@ pub fn std.rt.wasi_arg0_bytes() -> Option<std.bytes.Bytes> {
     let args = match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_args()
         .WasiP2 => std.rt.wasi_p2_args()
+        .WasiP3 => std.rt.wasi_p3_args()
         _ => return .None,
     }
     if args.len() == 0u64 { return .None }
@@ -44,6 +47,7 @@ pub fn std.rt.wasi_env_var_bytes(name: str) -> Option<std.bytes.Bytes> {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_env_var_bytes(name)
         .WasiP2 => std.rt.wasi_p2_env_var_bytes(name)
+        .WasiP3 => std.rt.wasi_p3_env_var_bytes(name)
         _ => .None,
     }
 }
@@ -52,6 +56,7 @@ pub fn std.rt.wasi_env_vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_environ()
         .WasiP2 => std.rt.wasi_p2_environ()
+        .WasiP3 => std.rt.wasi_p3_environ()
         _ => [],
     }
 }
@@ -105,6 +110,7 @@ priv fn wasi_stdio_is_tty(fd: i32) -> bool {
     match std.os.wasm_env() {
         .WasiP1 => std.rt.wasi_p1_fd_is_tty(fd)
         .WasiP2 => std.rt.wasi_p2_is_tty(fd)
+        .WasiP3 => std.rt.wasi_p3_is_tty(fd)
         _ => false,
     }
 }

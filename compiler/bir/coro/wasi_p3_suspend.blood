@@ -1,0 +1,50 @@
+/// WASI P3 async suspension adapter isolated in `compiler/bir/coro/`.
+///
+/// Wraps the upstream `compiler/bir/suspends.blood` analysis without modifying it,
+/// injecting the `std.wasm.p3.suspend_current` leaf via `SuspendConfig.leaf_syms` and
+/// providing WASI P3's summary projection, diagnostic formatting, and LLVM unit check.
+namespace compiler
+
+/// Compact per-function suspension summary for WASI P3 continuation lowering.
+@derive(std.Eq, Copy)
+pub struct WasiP3SuspendSummary {
+    pub may_suspend: bool,
+    pub is_leaf: bool,
+    pub site_count: u32,
+}
+
+/// Build the [[SuspendConfig]] used for WASI P3 units, registering `std.wasm.p3.suspend_current`
+/// as a leaf suspend primitive without mutating upstream `SUSPEND_LEAF_SYMS`.
+priv fn wasi_p3_suspend_config() -> SuspendConfig {
+    let config = SuspendConfig { unknown_extern_suspends: false }
+    let _ = config.leaf_syms.insert(symbol_hash(public_symbol("std.wasm.p3.suspend_current")))
+    config
+}
+
+/// Format a human-readable compiler diagnostic for a [[SuspendBarrierViolation]].
+priv fn wasi_p3_format_suspend_violation(v: SuspendBarrierViolation, fn_name: str) -> str {
+    match v.kind {
+        .Arena => "cannot suspend inside `provide { std.mem.Arena }` in `${fn_name}` (block ${v.block_id}, inst ${v.inst_idx}) — arena watermarks cannot cross a task yield",
+        .SyncCallback => "cannot suspend inside synchronous callback or synchronous export `${fn_name}` (block ${v.block_id}, inst ${v.inst_idx})",
+        .ForeignCallback => "cannot suspend across foreign C callback frame in `${fn_name}` (block ${v.block_id}, inst ${v.inst_idx})",
+    }
+}
+
+/// Project a compact [[WasiP3SuspendSummary]] for function index `idx` of `a`.
+priv fn wasi_p3_suspend_summary_at(a: SuspendAnalysis, idx: u64) -> WasiP3SuspendSummary {
+    let ms = a.may_suspend[idx]
+    let leaf = match a.reasons[idx] {
+        .LeafPark | .LeafSymbol { .. } | .LeafDef { .. } => true,
+        _ => false,
+    }
+    let sc = (a.site_start[idx + 1u64] - a.site_start[idx]).to_u32()
+    WasiP3SuspendSummary { may_suspend: ms, is_leaf: leaf, site_count: sc }
+}
+
+/// Single compiler-pipeline entry point for checking WASI P3 suspend barriers on a BIR unit.
+priv fn wasi_p3_check_unit_suspends(m: BirModule, fn_name: str) fails { BodyGap } {
+    let sa = suspend_analysis_run(m, wasi_p3_suspend_config())
+    if sa.violations.len() > 0u64 {
+        fail BodyGap { reason: wasi_p3_format_suspend_violation(sa.violations[0u64], fn_name) }
+    }
+}

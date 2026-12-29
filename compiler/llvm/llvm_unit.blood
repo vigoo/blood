@@ -196,6 +196,7 @@ priv fn emit_unit_on_target(
     }
     let syms = build_emit_syms(input)
     let m = unit_input_module_owned(mut input, f, self_called)
+    if target is LlvmTarget.Wasm32WasiP3 { wasi_p3_check_unit_suspends(m, input.self_sym.unit_name)? }
     let memo = unit_emit_memo_for(m, target, move syms)
     memo.arena_drops = Option<bool>.Some(true)
     begin_tracking(mut memo, target)

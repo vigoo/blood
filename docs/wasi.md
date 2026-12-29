@@ -1,6 +1,6 @@
-# WebAssembly & WASI (`wasm32-wasip1`, `wasm32-wasip2`)
+# WebAssembly & WASI (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3`)
 
-Blood compiles directly to WebAssembly with **zero `wasi-libc` or C sysroot dependency**. The compiler ships a self-contained 32-bit linear-memory allocator over `memory.size`/`memory.grow`, a pure-Blood WIT 0.2 parser/resolver/binding generator, a typed WebAssembly Component Model binary encoder, and native WASI Preview 1 (`wasi_snapshot_preview1`) and WASI Preview 2 (`0.2.6` Component Model) backends in `std`.
+Blood compiles directly to WebAssembly with **zero `wasi-libc` or C sysroot dependency**. The compiler ships a self-contained 32-bit linear-memory allocator over `memory.size`/`memory.grow`, a pure-Blood WIT 0.2/0.3 parser/resolver/binding generator, a typed WebAssembly Component Model & Component Model Async binary encoder, colourless BIR stackless continuation lowering (`compiler/bir/coro/`), and native WASI Preview 1 (`wasi_snapshot_preview1`), WASI Preview 2 (`0.2.6`), and WASI Preview 3 (`0.3.0`) backends in `std`.
 
 ## Prerequisites
 
@@ -16,11 +16,15 @@ Override tool paths with `BLOOD_CC` and `BLOOD_WASM_LD` when needed.
 
 | Target alias | Canonical triple | Output format |
 | --- | --- | --- |
+| `wasm32-wasip3`, `wasip3` | `wasm32-wasip3` | WebAssembly Component Model Async binary (`wasi:cli/command@0.3.0`) |
 | `wasm32-wasip2`, `wasip2` | `wasm32-wasip2` | WebAssembly Component Model binary (`\0asm\x0d\x00\x01\x00`) |
 | `wasm32-wasip1`, `wasm32-wasi`, `wasi`, `wasip1` | `wasm32-wasip1` | Core WebAssembly module (`wasi_snapshot_preview1`) |
 | `wasm32-unknown`, `wasm32` | `wasm32-unknown-unknown` | Freestanding core WebAssembly module |
 
 ```sh
+# Build a WASI Preview 3 Async CLI Command Component (wasi:cli/command@0.3.0)
+blood build app.main --target wasm32-wasip3 -o app-p3.wasm
+
 # Build a WASI Preview 2 CLI Command Component (wasi:cli/command@0.2.6)
 blood build app.main --target wasm32-wasip2 -o app.wasm
 
@@ -53,6 +57,7 @@ Blood keeps `std.os.target()` as a 4-way OS enum (`Linux`, `MacOs`, `Windows`, `
 
 ```blood
 match std.os.wasm_env() {
+    .WasiP3 => { /* wasm32-wasip3 (Component Model Async) */ }
     .WasiP2 => { /* wasm32-wasip2 (Component Model) */ }
     .WasiP1 => { /* wasm32-wasip1 (core module) */ }
     .Freestanding => { /* wasm32-unknown-unknown */ }
@@ -66,6 +71,7 @@ Use `@target(...)` to scope platform-specific foreign declarations:
 
 | Attribute | Matches |
 | --- | --- |
+| `@target(os = "wasip3")` | `wasm32-wasip3` only |
 | `@target(os = "wasip2")` | `wasm32-wasip2` only |
 | `@target(os = "wasip1")` | `wasm32-wasip1` only |
 | `@target(os = "wasm-freestanding")` | `wasm32-unknown-unknown` only |
@@ -74,6 +80,20 @@ Use `@target(...)` to scope platform-specific foreign declarations:
 ## Standard Library (`std.sys`) & `pkg/http` Support
 
 All portable `std.sys.*` services keep Blood's standard capability model (`needs { std.sys.Fs, ... }`) and `std.sys.Host` bundle — your application code does not need WASI-specific imports.
+
+### WASI Preview 3 (`wasm32-wasip3`, WASI 0.3.0 & Component Model Async)
+
+On `wasm32-wasip3`, Blood targets the Component Model Async callback ABI (`[async-lift]`, `[callback][async-lift]`, `[task-return]`, `[task-cancel]`, `[async-lower]`) with colourless BIR suspend analysis (`compiler/bir/suspends.blood`) and stackless continuation lowering (`compiler/bir/coro/`) — zero `async`/`await` syntax, zero Asyncify, and zero shadow stacks:
+
+| Module / Service | Backing |
+| --- | --- |
+| `std.wasm.p3` intrinsics | `$root` (`waitable-set`, `subtask`, `context`, `backpressure`, `error-context`) and `[export]$root` (`task-cancel`) |
+| `std.wasm.p3` handles & executor | Linear `WaitableSet`, `Subtask`, `ErrorContext`, `ByteStreamReader`/`Writer`, `FutureReader<T>`/`FutureWriter<T>`, and cooperative `TaskGroup` executor |
+| `std.sys.Env` / `std.os.args` | `wasi:cli/environment@0.3.0` |
+| `std.sys.Stdio.is_tty` | `wasi:cli/terminal-{stdin,stdout,stderr}@0.3.0` |
+| `std.sys.Clock` & `std.sys.Poll` | `wasi:clocks/monotonic-clock@0.3.0` (`now`, `wait-for`) and `wasi:clocks/system-clock@0.3.0` (`now`) |
+| `std.sys.Random` | `wasi:random/random@0.3.0` (`get-random-bytes`, `get-random-u64`) |
+| CLI entry (`--emit exe`) | Automatically packaged as `wasi:cli/command@0.3.0` (`wasi:cli/run@0.3.0#run`) |
 
 ### WASI Preview 2 (`wasm32-wasip2`, WASI 0.2.6)
 

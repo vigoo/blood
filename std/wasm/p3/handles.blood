@@ -1,0 +1,128 @@
+/// Safe Component Model Async (`wasm32-wasip3`) status decoders and linear handle types
+/// (`ByteStreamReader`, `ByteStreamWriter`, `FutureReader`, `FutureWriter`).
+namespace std.wasm.p3;
+
+/// Decoded result of a Component Model Async `stream.{read,write}` or `future.{read,write}` call.
+@derive(std.Eq, Copy)
+pub enum AsyncOpStatus {
+    /// Operation did not complete immediately; wait on the handle in a `waitable-set`.
+    Blocked,
+    /// Operation completed cleanly with `count` items transferred.
+    Completed { count: u32 },
+    /// Peer endpoint was dropped after transferring `count` items (clean EOF for streams).
+    Dropped { count: u32 },
+    /// Operation was explicitly cancelled after transferring `count` items.
+    Cancelled { count: u32 },
+}
+
+/// Decode a packed Canonical ABI v3 stream/future return code (`STREAM_BLOCKED` or `(count << 4) | code`).
+pub fn decode_async_op_status(packed: u32) -> AsyncOpStatus {
+    if packed == STREAM_BLOCKED {
+        return AsyncOpStatus.Blocked
+    }
+    let code = packed & 0xFu32
+    let count = packed >> 4u32
+    match code {
+        0u32 => AsyncOpStatus.Completed { count }
+        1u32 => AsyncOpStatus.Dropped { count }
+        _ => AsyncOpStatus.Cancelled { count }
+    }
+}
+
+/// Decoded status of an `[async-lower]` subtask return code (`(subtask << 4) | state`).
+@derive(std.Eq, Copy)
+pub enum SubtaskStatus {
+    Starting,
+    Started,
+    Returned,
+    StartedCancelled,
+    ReturnedCancelled,
+}
+
+/// Decode a packed `[async-lower]` return value into `(SubtaskStatus, subtask_handle)`.
+pub fn decode_subtask_result(packed: u32) -> (SubtaskStatus, u32) {
+    let code = packed & 0xFu32
+    let handle = packed >> 4u32
+    let st = match code {
+        0u32 => SubtaskStatus.Starting
+        1u32 => SubtaskStatus.Started
+        2u32 => SubtaskStatus.Returned
+        3u32 => SubtaskStatus.StartedCancelled
+        _ => SubtaskStatus.ReturnedCancelled
+    }
+    (st, handle)
+}
+
+/// Owned readable endpoint of a Component Model `stream<u8>`.
+pub linear struct ByteStreamReader {
+    priv handle: u32,
+    priv touched: bool,
+}
+
+pub fn ByteStreamReader.wrap(handle: u32) -> ByteStreamReader {
+    ByteStreamReader { handle, touched: false }
+}
+
+pub fn ByteStreamReader.raw(r: ByteStreamReader) -> u32 { r.handle }
+
+pub fn ByteStreamReader.mark_touched(mut r: ByteStreamReader) { r.touched = true }
+
+/// Transfer an untouched stream handle for zero-copy forwarding to another component.
+/// Fails if the reader has already been partially read/buffered.
+pub fn ByteStreamReader.into_raw_handle(move r: ByteStreamReader) -> u32 fails { std.os.Errno } {
+    let ByteStreamReader { handle, touched } = move r
+    if touched { fail std.os.Errno { code: std.os.EINVAL } }
+    handle
+}
+
+/// Consume this reader handle; callers with a per-type `[stream-drop-readable]` invoke it with the returned raw handle.
+pub fn ByteStreamReader.into_drop_handle(move r: ByteStreamReader) -> u32 {
+    let ByteStreamReader { handle, .. } = move r
+    handle
+}
+
+/// Owned writable endpoint of a Component Model `stream<u8>`.
+pub linear struct ByteStreamWriter {
+    priv handle: u32,
+}
+
+pub fn ByteStreamWriter.wrap(handle: u32) -> ByteStreamWriter { ByteStreamWriter { handle } }
+pub fn ByteStreamWriter.raw(w: ByteStreamWriter) -> u32 { w.handle }
+pub fn ByteStreamWriter.into_drop_handle(move w: ByteStreamWriter) -> u32 {
+    let ByteStreamWriter { handle } = move w
+    handle
+}
+
+/// Owned readable endpoint of a Component Model `future<T>`.
+pub linear struct FutureReader<T> {
+    priv handle: u32,
+    priv _phantom: Option<T> = Option.None,
+}
+
+pub fn FutureReader.wrap<T>(handle: u32) -> FutureReader<T> {
+    FutureReader<T> { handle }
+}
+
+pub fn FutureReader.raw<T>(r: FutureReader<T>) -> u32 { r.handle }
+
+pub fn FutureReader.into_drop_handle<T>(move r: FutureReader<T>) -> u32 {
+    let FutureReader { handle, .. } = move r
+    handle
+}
+
+/// Owned writable endpoint of a Component Model `future<T>`.
+pub linear struct FutureWriter<T> {
+    priv handle: u32,
+    priv _phantom: Option<T> = Option.None,
+}
+
+pub fn FutureWriter.wrap<T>(handle: u32) -> FutureWriter<T> {
+    FutureWriter<T> { handle }
+}
+
+pub fn FutureWriter.raw<T>(w: FutureWriter<T>) -> u32 { w.handle }
+
+pub fn FutureWriter.into_drop_handle<T>(move w: FutureWriter<T>) -> u32 {
+    let FutureWriter { handle, .. } = move w
+    handle
+}

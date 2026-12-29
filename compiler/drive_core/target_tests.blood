@@ -25,6 +25,7 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         TargetSpecCase { target: WASM32_UNKNOWN, llvm_target: compiler.LlvmTarget.Wasm32Unknown, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Unknown, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-unknown", triple: "wasm32-unknown-unknown" },
         TargetSpecCase { target: WASM32_WASI, llvm_target: compiler.LlvmTarget.Wasm32Wasi, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Wasi, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-wasi", triple: "wasm32-wasip1" },
         TargetSpecCase { target: WASM32_WASIP2, llvm_target: compiler.LlvmTarget.Wasm32WasiP2, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Wasi, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-wasip2", triple: "wasm32-wasip2" },
+        TargetSpecCase { target: WASM32_WASIP3, llvm_target: compiler.LlvmTarget.Wasm32WasiP3, arch: compiler.TargetArch.Wasm32, os: compiler.TargetOsKind.Wasi, obj_format: compiler.ObjFormat.Wasm, env: compiler.ParsedEnv.Wasm, short: "wasm32-wasip3", triple: "wasm32-wasip3" },
         TargetSpecCase {
             target: IOS_ARM64, llvm_target: .Aarch64Ios,
             arch: .Aarch64, os: .Ios,
@@ -489,7 +490,7 @@ test "all twenty-one canonical targets differ in equality, ordering, hash, Show,
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 21
+    assert all.len() == 22
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti

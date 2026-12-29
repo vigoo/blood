@@ -6,14 +6,14 @@ namespace std.sys;
 
 priv fn wasi_poll_open() -> std.sys.Poller fails { std.sys.IoError } {
     match std.os.wasm_env() {
-        .WasiP1 | .WasiP2 => poller_of(0i32)
+        .WasiP1 | .WasiP2 | .WasiP3 => poller_of(0i32)
         _ => fail std.sys.io_of(std.os.ENOSYS, ""),
     }
 }
 
 priv fn wasi_poll_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
     match std.os.wasm_env() {
-        .WasiP1 | .WasiP2 => {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
             if fd < 0i32 { fail std.sys.io_of(std.os.EBADF, "") }
             if !interest.contains(.Readable) && !interest.contains(.Writable) {
                 fail std.sys.io_of(std.os.EINVAL, "")
@@ -29,7 +29,7 @@ priv fn wasi_poll_register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token,
 
 priv fn wasi_poll_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
     match std.os.wasm_env() {
-        .WasiP1 | .WasiP2 => {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
             if fd < 0i32 { fail std.sys.io_of(std.os.EBADF, "") }
             if !interest.contains(.Readable) && !interest.contains(.Writable) {
                 fail std.sys.io_of(std.os.EINVAL, "")
@@ -48,7 +48,7 @@ priv fn wasi_poll_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, i
 
 priv fn wasi_poll_deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
     match std.os.wasm_env() {
-        .WasiP1 | .WasiP2 => {
+        .WasiP1 | .WasiP2 | .WasiP3 => {
             for i in 0..p.regs.len() {
                 if p.regs[i].fd == fd {
                     try {
@@ -78,6 +78,15 @@ priv fn wasi_poll_wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent
             }
             if timeout_ns is std.Option.Some { value: ns } && ns > 0u64 {
                 std.rt.wasi_p2_sleep_ns(ns)
+            }
+            0u64
+        }
+        .WasiP3 => {
+            if p.regs.len() > 0u64 {
+                fail std.sys.io_of(std.os.ENOSYS, "")
+            }
+            if timeout_ns is std.Option.Some { value: ns } && ns > 0u64 {
+                std.rt.wasi_p3_sleep_ns(ns)
             }
             0u64
         }

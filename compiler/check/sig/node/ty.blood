@@ -183,7 +183,7 @@ pub fn sn_target_os_enum_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
 
 /// Whether `node` names canonical `std.os.WasmEnv` (unit variants in `wasm_env_tag` order).
 pub fn sn_target_wasm_env_enum_holds(deps: blood.Sigs, node: blood.TyNode) -> bool {
-    sn_unit_enum_holds(deps, node, blood.STD_WASM_ENV_ORIGIN, ["None", "Freestanding", "WasiP1", "WasiP2"])
+    sn_unit_enum_holds(deps, node, blood.STD_WASM_ENV_ORIGIN, ["None", "Freestanding", "WasiP1", "WasiP2", "WasiP3"])
 }
 
 /// Whether `node` is an `i64` or a struct of one `i64` field (`std.time.Timestamp`).

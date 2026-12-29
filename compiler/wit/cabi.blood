@@ -369,6 +369,16 @@ pub fn cabi_post_name(export_name: str) -> str {
     "cabi_post_${export_name}"
 }
 
+/// Canonical ABI v3 async-lift core export name (`[async-lift]<export_name>`).
+pub fn cabi_async_export_name(iface_full: str, core_name: str) -> str {
+    "[async-lift]${cabi_export_name(iface_full, core_name)}"
+}
+
+/// Canonical ABI v3 async callback core export name (`[callback][async-lift]<export_name>`).
+pub fn cabi_async_callback_name(iface_full: str, core_name: str) -> str {
+    "[callback][async-lift]${cabi_export_name(iface_full, core_name)}"
+}
+
 priv fn resource_name_of(res: WitResolve, rid: Option<u32>) -> str {
     match rid {
         Option.Some(id) => match res.types[id.to_u64()].name {

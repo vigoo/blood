@@ -291,6 +291,7 @@ priv fn target_os_mask_text(mask: u8) -> str {
         if (wb & blood.TARGET_WASM_FREESTANDING_BIT) != 0u8 { out.push("\"wasm-freestanding\"") }
         if (wb & blood.TARGET_WASIP1_BIT) != 0u8 { out.push("\"wasip1\"") }
         if (wb & blood.TARGET_WASIP2_BIT) != 0u8 { out.push("\"wasip2\"") }
+        if (wb & blood.TARGET_WASIP3_BIT) != 0u8 { out.push("\"wasip3\"") }
     }
     std.text.join(out, ", os = ")
 }

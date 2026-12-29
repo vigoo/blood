@@ -427,3 +427,58 @@ test "encode_wasi_p2_http_proxy_component produces a valid wasi:http/proxy@0.2.6
         }
     }
 }
+
+test "encode_wasi_p3_command_component produces a valid wasi:cli/command@0.3.0 async component and runs on wasmtime -S p3=y" {
+    let m = CoreModuleBuilder.new()
+    let ty_task_ret = m.add_type(CoreFuncType { params: [CoreValType.I32], results: [] })
+    let ty_run = m.add_type(CoreFuncType { params: [], results: [CoreValType.I32] })
+    let ty_cb = m.add_type(CoreFuncType { params: [CoreValType.I32, CoreValType.I32, CoreValType.I32], results: [CoreValType.I32] })
+    let f_task_ret = m.import_func("[export]wasi:cli/run@0.3.0", "[task-return]run", ty_task_ret)
+    // run body: i32.const 0; call f_task_ret; i32.const 0 (CODE_EXIT); end
+    let f_run = m.add_func(ty_run, [0x00u8, 0x41u8, 0x00u8, 0x10u8, f_task_ret.to_u8(), 0x41u8, 0x00u8, 0x0Bu8][..])
+    // callback body: i32.const 0 (CODE_EXIT); end
+    let f_cb = m.add_func(ty_cb, [0x00u8, 0x41u8, 0x00u8, 0x0Bu8][..])
+    let mem = core_module_add_memory(mut m, 1u32)
+    m.add_export("memory", CoreKind.Memory, mem)
+    m.add_export("[async-lift]wasi:cli/run@0.3.0#run", CoreKind.Func, f_run)
+    m.add_export("[callback][async-lift]wasi:cli/run@0.3.0#run", CoreKind.Func, f_cb)
+    let core = m.finish()
+    let comp = encode_wasi_p3_command_component(core[..])?
+    assert comp.len() > 8u64 && comp[4] == 0x0Du8 && comp[6] == 0x01u8
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = blood.drive_core.scratch_work_dir("comp-wasi-p3-cmd")?
+        defer { std.os.remove_all(dir) ?? () }
+        let p = "${dir}/p3_cmd.wasm"
+        std.sys.Fs.write(p, comp)?
+        let home = std.sys.Env.var("HOME") ?? ""
+        let wt_bin = if home != "" { "${home}/.cargo/bin/wasm-tools" } else { "" }
+        if wt_bin != "" && std.sys.Fs.exists(wt_bin)? {
+            let r = std.sys.Process.run_status(std.sys.Command {
+                program: wt_bin,
+                args: ["validate", "--features", "all", p.clone()],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(r.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasi:cli/command@0.3.0 wasm-tools validate failed: ${std.text.from_utf8_lossy(r.stderr[..])}")
+            }
+            assert r.status is std.sys.Exit.Code { code: 0 }
+        }
+        if blood.drive_core.find_wasmtime() is Option.Some(wt) {
+            let rr = std.sys.Process.run_status(std.sys.Command {
+                program: wt,
+                args: ["run", "-S", "p3=y", p],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            })?
+            if !(rr.status is std.sys.Exit.Code { code: 0 }) {
+                std.sys.Stdio.eprintln("wasi:cli/command@0.3.0 wasmtime run -S p3=y failed: ${std.text.from_utf8_lossy(rr.stderr[..])}")
+            }
+            assert rr.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}

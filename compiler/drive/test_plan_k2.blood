@@ -618,6 +618,7 @@ priv fn k2_target_os_label(mask: u8) -> str {
         if (wb & blood.TARGET_WASM_FREESTANDING_BIT) != 0u8 { words.push("wasm-freestanding") }
         if (wb & blood.TARGET_WASIP1_BIT) != 0u8 { words.push("wasip1") }
         if (wb & blood.TARGET_WASIP2_BIT) != 0u8 { words.push("wasip2") }
+        if (wb & blood.TARGET_WASIP3_BIT) != 0u8 { words.push("wasip3") }
     }
     std.text.join(words, ", ")
 }

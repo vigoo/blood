@@ -115,3 +115,30 @@ test "Wasm32WasiP2 entry IR exports wasi:cli/run@0.2.6#run and omits _start" {
     assert !em.ir.contains("@_start")
     assert !em.ir.contains("wasi_snapshot_preview1")
 }
+
+test "Wasm32WasiP3 entry IR exports async-lift wasi:cli/run@0.3.0#run, callback, and task-return" {
+    let w = test_program_entry_wire(TestProgCfg { ret: EntryReturn.ExitCode, arena: EntryArena.Off, process: EntryProcess.Off, flush: TestToggle.Off, trap: TestToggle.Off, caller_site: EntryCallerSite.Off })
+    let es = fixture_fn_syms(w.module, 1)?
+    let blames = test_direct_blames(w.module)?
+    let em = unit_entry_ir_tracked(EntryIrSpec {
+        target: "wasm32-wasip3",
+        rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32WasiP3),
+        arena: EntryArena.Off,
+        arena_pre_adopt: false,
+        process: EntryProcess.Off,
+        buf_flush_sym: Option<UnitSym>.None,
+        const_trap: Option<EntryConstTrap>.None,
+        blames,
+        kind: EntryIrKind.Program {
+            entry_sym: es.fn_sym,
+            entry_blame: es.blame_sym,
+            ret: EntryProgramRet.ExitCode,
+            caller_site: EntryCallerSite.Off,
+        },
+    })?
+    assert em.ir.contains("\"wasm-import-module\"=\"[export]wasi:cli/run@0.3.0\" \"wasm-import-name\"=\"[task-return]run\"")
+    assert em.ir.contains("\"wasm-export-name\"=\"[async-lift]wasi:cli/run@0.3.0#run\"")
+    assert em.ir.contains("\"wasm-export-name\"=\"[callback][async-lift]wasi:cli/run@0.3.0#run\"")
+    assert !em.ir.contains("@_start")
+    assert !em.ir.contains("wasi_snapshot_preview1")
+}

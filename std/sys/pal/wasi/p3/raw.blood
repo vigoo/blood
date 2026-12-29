@@ -1,0 +1,74 @@
+/// Per-WIT-interface raw WASI 0.3 (`wasm32-wasip3`) `@wasm_import` services.
+///
+/// Strict 1:1 mapping per WASI 0.3 WIT interface, all scoped to `@target(os: "wasip3")`.
+namespace std;
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliEnv {
+    @wasm_import("wasi:cli/environment@0.3.0", "get-arguments")
+    fn get_arguments(retptr: u32);
+    @wasm_import("wasi:cli/environment@0.3.0", "get-environment")
+    fn get_environment(retptr: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliExit {
+    @wasm_import("wasi:cli/exit@0.3.0", "exit")
+    fn exit(status: i32);
+    @wasm_import("wasi:cli/exit@0.3.0", "exit-with-code")
+    fn exit_with_code(code: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliTerminalInput {
+    @wasm_import("wasi:cli/terminal-input@0.3.0", "[resource-drop]terminal-input")
+    fn drop_terminal_input(handle: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliTerminalOutput {
+    @wasm_import("wasi:cli/terminal-output@0.3.0", "[resource-drop]terminal-output")
+    fn drop_terminal_output(handle: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliTerminalStdin {
+    @wasm_import("wasi:cli/terminal-stdin@0.3.0", "get-terminal-stdin")
+    fn get_terminal_stdin(retptr: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliTerminalStdout {
+    @wasm_import("wasi:cli/terminal-stdout@0.3.0", "get-terminal-stdout")
+    fn get_terminal_stdout(retptr: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3CliTerminalStderr {
+    @wasm_import("wasi:cli/terminal-stderr@0.3.0", "get-terminal-stderr")
+    fn get_terminal_stderr(retptr: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3MonotonicClock {
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "now")
+    fn now() -> u64;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "get-resolution")
+    fn get_resolution() -> u64;
+    @wasm_import("wasi:clocks/monotonic-clock@0.3.0", "wait-for")
+    fn wait_for(how_long: u64);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3SystemClock {
+    @wasm_import("wasi:clocks/system-clock@0.3.0", "now")
+    fn now(retptr: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3Random {
+    @wasm_import("wasi:random/random@0.3.0", "get-random-bytes")
+    fn get_random_bytes(max_len: u64, retptr: u32);
+    @wasm_import("wasi:random/random@0.3.0", "get-random-u64")
+    fn get_random_u64() -> u64;
+}

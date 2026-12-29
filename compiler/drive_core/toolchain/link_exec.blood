@@ -1078,13 +1078,24 @@ priv fn link_objects_staged(
         }
     }
     if link_is_image(plan.kind) && apple { link_sign_apple(plan, link_out)? }
-    if target.spec is compiler.TargetSpec.Wasm32(.WasiP2) && (plan.kind is LinkKind.Executable || plan.kind is LinkKind.Component) {
+    if (target.spec is compiler.TargetSpec.Wasm32(.WasiP2) | compiler.TargetSpec.Wasm32(.WasiP3))
+        && (plan.kind is LinkKind.Executable || plan.kind is LinkKind.Component)
+    {
         let disk = system_disk()
         let core_bytes = try { disk_read(mut disk, link_out)? } catch {
             IoFailed { code, .. } => fail std.os.Errno { code }
             std.NotFound { .. } => fail std.os.Errno { code: std.os.ENOENT }
         }
-        let encoded_opt: Option<Vec<u8>> = if plan.kind is LinkKind.Executable {
+        let encoded_opt: Option<Vec<u8>> = if target.spec is compiler.TargetSpec.Wasm32(.WasiP3) {
+            if plan.kind is LinkKind.Executable {
+                let comp_bytes = try { blood.wasm.encode_wasi_p3_command_component(core_bytes.view_of())? } catch {
+                    blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
+                }
+                Option.Some(comp_bytes)
+            } else {
+                Option.None
+            }
+        } else if plan.kind is LinkKind.Executable {
             let comp_bytes = try { blood.wasm.encode_wasi_p2_command_component(core_bytes.view_of())? } catch {
                 blood.wasm.ComponentError { message } => fail LinkFault.Cc { at: "componentize ${plan.out_path}", exit: 1, stderr: message }
             }

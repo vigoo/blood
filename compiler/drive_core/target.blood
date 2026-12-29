@@ -54,6 +54,8 @@ pub const WASM32_UNKNOWN: Target = Target { spec: compiler.TargetSpec.wasm32(.Fr
 pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP1) }
 /// 32-bit WebAssembly Component Model on WASI 0.2 (`wasm32-wasip2`).
 pub const WASM32_WASIP2: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP2) }
+/// 32-bit WebAssembly Component Model Async on WASI 0.3 (`wasm32-wasip3`).
+pub const WASM32_WASIP3: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP3) }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
 

@@ -1,0 +1,202 @@
+/// Unit tests for BIR stackless continuation liveness, frame layout union overlay, and dual-path splitting.
+namespace compiler;
+
+priv fn coro_test_inst(move op: BirOp) -> BirInst {
+    BirInst { origin: Option.None, op: move op, body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn coro_test_fn(move blocks: Vec<BirBlock>) -> BirFunction {
+    BirFunction {
+        def: 1u32,
+        always_inline: false,
+        budget: Option.None,
+        overflow: Option.None,
+        params: [],
+        return_type: 0u32,
+        slots: [],
+        reg_types: [0u32, 0u32, 0u32, 0u32],
+        blocks: move blocks,
+        uses_arena: false,
+        fails: Option.None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+    }
+}
+
+test "coro liveness and frame layout: disjoint suspend states reuse frame offsets" {
+    // Block 0:
+    //   inst 0: reg 1 = const 10
+    //   inst 1: call suspend #0 (reg 1 live across site 0)
+    //   inst 2: reg 2 = copy reg 1  (last use of reg 1; reg 2 defined)
+    //   inst 3: call suspend #1 (reg 2 live across site 1; reg 1 DEAD!)
+    //   term:   return reg 2
+    let blk = BirBlock {
+        id: 0u32,
+        label: "entry",
+        insts: [
+            coro_test_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Bool { value: true } }),
+            coro_test_inst(BirOp.Call { dst: 10u32, callee: 99u32, args: [] }),
+            coro_test_inst(BirOp.Copy { dst: 2u32, src: 1u32 }),
+            coro_test_inst(BirOp.Call { dst: 11u32, callee: 99u32, args: [] }),
+        ],
+        term: BirTerminator.Return { value: 2u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let f = coro_test_fn([blk])
+    let sites: Vec<SuspendSite> = [
+        SuspendSite { site: SuspendCallSite { fn_def: 1u32, block_id: 0u32, inst_idx: 1u32 }, reason: SuspendReason.LeafPark },
+        SuspendSite { site: SuspendCallSite { fn_def: 1u32, block_id: 0u32, inst_idx: 3u32 }, reason: SuspendReason.LeafPark },
+    ]
+    let res = coro_split_function(f, sites[..], 4u32)
+    assert res.state_count == 2u32
+    assert res.liveness.sites[0u64].live_regs == [1u32]
+    assert res.liveness.sites[1u64].live_regs == [2u32]
+
+    // Union overlay: reg 1 (live only at state 0) and reg 2 (live only at state 1) MUST share the same offset!
+    assert res.layout.header_size == 16u32
+    assert res.layout.fields.len() == 2u64
+    assert res.layout.fields[0u64].offset == res.layout.fields[1u64].offset
+    assert res.layout.total_size == 24u32
+
+    // Dual-path split produced start_fn (3 blocks), resume_fn (dispatch + 3 + trap), and cancel_fn (dispatch + done + 2).
+    assert res.start_fn.blocks.len() == 3u64
+    assert res.resume_fn.blocks.len() == 5u64
+    assert res.cancel_fn.blocks.len() == 4u64
+}
+
+test "coro liveness: pinned address-taken slot keeps dedicated offset and emits LIFO cancel DropSlot" {
+    // Block 0:
+    //   inst 0: reg 1 = LendPlace(slot 0)
+    //   inst 1: StorePlace(slot 1, reg 1)
+    //   inst 2: call suspend #0 (slot 0 and slot 1 live across site 0; slot 0 is pinned!)
+    //   inst 3: reg 2 = LoadPlace(slot 0)
+    //   inst 4: reg 3 = LoadPlace(slot 1)
+    //   term:   return reg 2
+    let p0 = BirPlace { root: 0u32, projections: [] }
+    let p1 = BirPlace { root: 1u32, projections: [] }
+    let blk = BirBlock {
+        id: 0u32,
+        label: "entry",
+        insts: [
+            coro_test_inst(BirOp.LendPlace { dst: 1u32, place: p0.clone() }),
+            coro_test_inst(BirOp.StorePlace { place: p1.clone(), src: 1u32 }),
+            coro_test_inst(BirOp.Call { dst: 10u32, callee: 99u32, args: [] }),
+            coro_test_inst(BirOp.LoadPlace { dst: 2u32, place: p0 }),
+            coro_test_inst(BirOp.LoadPlace { dst: 3u32, place: p1 }),
+        ],
+        term: BirTerminator.Return { value: 2u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let f = coro_test_fn([blk])
+    let sites: Vec<SuspendSite> = [
+        SuspendSite { site: SuspendCallSite { fn_def: 1u32, block_id: 0u32, inst_idx: 2u32 }, reason: SuspendReason.LeafPark },
+    ]
+    let res = coro_split_function(f, sites[..], 4u32)
+    assert res.liveness.pinned_slots.contains(0u32)
+    assert !res.liveness.pinned_slots.contains(1u32)
+    assert res.liveness.sites[0u64].live_slots == [0u32, 1u32]
+
+    // Cancel block for state 0 must drop slot 1 then slot 0 (LIFO).
+    let cblk = res.cancel_fn.blocks[2u64]
+    assert cblk.insts.len() == 2u64
+    assert match cblk.insts[0u64].op { BirOp.DropSlot { slot } => slot == 1u32, _ => false }
+    assert match cblk.insts[1u64].op { BirOp.DropSlot { slot } => slot == 0u32, _ => false }
+}
+
+test "coro liveness: loop-carried register stays live across suspend point inside loop body" {
+    // Block 0 (entry): reg 1 = true; jump -> Block 1
+    // Block 1 (loop):  call suspend; branch reg 1 -> Block 1 else Block 2
+    // Block 2 (exit):  return reg 1
+    let b0 = BirBlock {
+        id: 0u32, label: "entry",
+        insts: [coro_test_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Bool { value: true } })],
+        term: BirTerminator.Jump { target: 1u32 },
+        loop_origin: Option.None,
+    }
+    let b1 = BirBlock {
+        id: 1u32, label: "loop",
+        insts: [coro_test_inst(BirOp.Call { dst: 2u32, callee: 99u32, args: [] })],
+        term: BirTerminator.Branch { cond: 1u32, then_bb: 1u32, else_bb: 2u32, weights: Option.None },
+        loop_origin: Option.None,
+    }
+    let b2 = BirBlock {
+        id: 2u32, label: "exit",
+        insts: [],
+        term: BirTerminator.Return { value: 1u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let f = coro_test_fn([b0, b1, b2])
+    let sites: Vec<SuspendSite> = [
+        SuspendSite { site: SuspendCallSite { fn_def: 1u32, block_id: 1u32, inst_idx: 0u32 }, reason: SuspendReason.LeafPark },
+    ]
+    let res = coro_split_function(f, sites[..], 4u32)
+    assert res.state_count == 1u32
+    assert res.liveness.sites[0u64].live_regs == [1u32]
+    assert res.layout.total_size == 24u32
+}
+
+priv fn coro_test_push_ref(mut m: BirModule, sym: SymbolHash) -> u32 {
+    let id: u32 = m.refs.len().to_u32()
+    m.refs.push(BirRef.Callee { sym })
+    id
+}
+
+priv fn coro_test_entry(def: u32, move insts: Vec<BirInst>) -> BirFunctionEntry {
+    let blk = BirBlock {
+        id: 0u32, label: "b", insts: move insts,
+        term: BirTerminator.Return { value: 0u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    BirFunctionEntry {
+        def,
+        function: BirFunction {
+            def,
+            always_inline: false,
+            budget: Option.None,
+            overflow: Option.None,
+            params: [],
+            return_type: 0u32,
+            slots: [],
+            reg_types: [0u32, 0u32],
+            blocks: [blk],
+            uses_arena: false,
+            fails: Option.None,
+            wired: [],
+            needs: [],
+            call_caps: [],
+        },
+    }
+}
+
+test "wasi_p3_suspend: suspend_current leaf propagates via SuspendConfig.leaf_syms and rejects sync exports" {
+    let w = empty_wire()
+    let m = w.module
+    let r_p3_leaf = coro_test_push_ref(mut m, symbol_hash(public_symbol("std.wasm.p3.suspend_current")))
+    let d_helper = coro_test_push_ref(mut m, symbol_hash(public_symbol("demo.p3_helper")))
+    let d_sync_exp = coro_test_push_ref(mut m, symbol_hash(public_symbol("demo.sync_export")))
+    let d_pure = coro_test_push_ref(mut m, symbol_hash(public_symbol("demo.pure_fn")))
+    m.functions.push(coro_test_entry(d_helper, [coro_test_inst(BirOp.Call { dst: 0u32, callee: r_p3_leaf, args: [] })]))
+    m.functions.push(coro_test_entry(d_sync_exp, [coro_test_inst(BirOp.Call { dst: 0u32, callee: d_helper, args: [] })]))
+    m.functions.push(coro_test_entry(d_pure, []))
+
+    let config = wasi_p3_suspend_config()
+    let _ = config.sync_only_defs.insert(d_sync_exp)
+    let a = suspend_analysis_run(m, config)
+
+    assert wasi_p3_suspend_summary_at(a, 0u64) == WasiP3SuspendSummary { may_suspend: true, is_leaf: true, site_count: 1u32 }
+    assert wasi_p3_suspend_summary_at(a, 1u64) == WasiP3SuspendSummary { may_suspend: true, is_leaf: false, site_count: 1u32 }
+    assert wasi_p3_suspend_summary_at(a, 2u64) == WasiP3SuspendSummary { may_suspend: false, is_leaf: false, site_count: 0u32 }
+
+    assert a.violations.len() == 1u64
+    assert a.violations[0u64].kind is SuspendBarrierKind.SyncCallback
+    assert a.violations[0u64].fn_def == d_sync_exp
+    let diag = wasi_p3_format_suspend_violation(a.violations[0u64], "demo.sync_export")
+    assert diag.contains("synchronous callback or synchronous export") && diag.contains("demo.sync_export")
+
+    let arena_diag = wasi_p3_format_suspend_violation(SuspendBarrierViolation {
+        fn_def: d_helper, block_id: 2u32, inst_idx: 3u32,
+        kind: SuspendBarrierKind.Arena, reason: SuspendReason.LeafPark,
+    }, "demo.p3_helper")
+    assert arena_diag.contains("std.mem.Arena") && arena_diag.contains("block 2")
+}

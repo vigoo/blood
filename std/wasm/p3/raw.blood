@@ -1,0 +1,277 @@
+/// Component Model Async (Canonical ABI v3) core-Wasm built-in imports and linear handle wrappers
+/// for `wasm32-wasip3`.
+///
+/// Mirrors Blood's strict two-layer WASI architecture:
+/// 1. `@target(os: "wasip3")` per-module `priv shareable extern service`s declaring exact
+///    Component Model Async intrinsics (`$root`, `[export]$root`).
+/// 2. Safe `pub linear struct` wrappers (`WaitableSet`, `Subtask`, `ErrorContext`) whose
+///    `.close(move self)` statically guarantees every handle is dropped on every control-flow path.
+namespace std.wasm.p3;
+
+// ---------------------------------------------------------------------------
+// Canonical ABI v3 status, callback, and event constants
+// ---------------------------------------------------------------------------
+
+/// Callback return code: the async export has finished (after `task.return` or `task.cancel`).
+pub const CALLBACK_EXIT: i32 = 0i32
+/// Callback return code: yield control cooperatively to sibling tasks, resume immediately.
+pub const CALLBACK_YIELD: i32 = 1i32
+/// Callback return code tag: park until an event arrives on `(code >> 4)` waitable-set.
+pub const CALLBACK_WAIT: i32 = 2i32
+
+/// Pack a `CALLBACK_WAIT` return code for `waitable_set`.
+pub fn callback_wait_code(waitable_set: u32) -> i32 {
+    CALLBACK_WAIT | (waitable_set.cast_signed() << 4i32)
+}
+
+/// Async lower (`[async-lower]`) subtask status codes (`status & 0xF`).
+pub const SUBTASK_STARTING: u32 = 0u32
+pub const SUBTASK_STARTED: u32 = 1u32
+pub const SUBTASK_RETURNED: u32 = 2u32
+pub const SUBTASK_STARTED_CANCELLED: u32 = 3u32
+pub const SUBTASK_RETURNED_CANCELLED: u32 = 4u32
+
+/// Stream / future operation return code sentinel: operation is in progress asynchronously.
+pub const STREAM_BLOCKED: u32 = 0xFFFF_FFFFu32
+/// Stream / future completion status codes (`code & 0xF`).
+pub const STREAM_COMPLETED: u32 = 0u32
+pub const STREAM_DROPPED: u32 = 1u32
+pub const STREAM_CANCELLED: u32 = 2u32
+
+/// Component Model Async callback event codes (`event0`).
+pub const EVENT_NONE: u32 = 0u32
+pub const EVENT_SUBTASK: u32 = 1u32
+pub const EVENT_STREAM_READ: u32 = 2u32
+pub const EVENT_STREAM_WRITE: u32 = 3u32
+pub const EVENT_FUTURE_READ: u32 = 4u32
+pub const EVENT_FUTURE_WRITE: u32 = 5u32
+pub const EVENT_TASK_CANCELLED: u32 = 6u32
+
+// ---------------------------------------------------------------------------
+// Per-module raw Component Model Async intrinsic services
+// ---------------------------------------------------------------------------
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3RootIntrinsics {
+    @wasm_import("$$root", "[waitable-set-new]")
+    fn waitable_set_new() -> u32;
+    @wasm_import("$$root", "[waitable-set-drop]")
+    fn waitable_set_drop(set: u32);
+    @wasm_import("$$root", "[waitable-set-wait]")
+    fn waitable_set_wait(set: u32, retptr: u32) -> u32;
+    @wasm_import("$$root", "[waitable-set-poll]")
+    fn waitable_set_poll(set: u32, retptr: u32) -> u32;
+    @wasm_import("$$root", "[waitable-join]")
+    fn waitable_join(waitable: u32, set: u32);
+
+    @wasm_import("$$root", "[subtask-drop]")
+    fn subtask_drop(subtask: u32);
+    @wasm_import("$$root", "[subtask-cancel]")
+    fn subtask_cancel(subtask: u32) -> u32;
+
+    @wasm_import("$$root", "[context-get-0]")
+    fn context_get_0() -> u32;
+    @wasm_import("$$root", "[context-set-0]")
+    fn context_set_0(val: u32);
+
+    @wasm_import("$$root", "[backpressure-inc]")
+    fn backpressure_inc();
+    @wasm_import("$$root", "[backpressure-dec]")
+    fn backpressure_dec();
+
+    @wasm_import("$$root", "[error-context-new]")
+    fn error_context_new(ptr: u32, len: u32) -> u32;
+    @wasm_import("$$root", "[error-context-debug-message]")
+    fn error_context_debug_message(handle: u32, retptr: u32);
+    @wasm_import("$$root", "[error-context-drop]")
+    fn error_context_drop(handle: u32);
+}
+
+@target(os: "wasip3")
+priv shareable extern service WasiP3ExportRootIntrinsics {
+    @wasm_import("[export]$$root", "[task-cancel]")
+    fn task_cancel();
+}
+
+// ---------------------------------------------------------------------------
+// Safe linear handle wrappers & context/backpressure helpers
+// ---------------------------------------------------------------------------
+
+/// Owned handle to a Component Model Async `waitable-set`.
+pub linear struct WaitableSet {
+    priv handle: u32,
+}
+
+/// Event delivered by `WaitableSet.wait` or `WaitableSet.poll`.
+@derive(std.Eq, Copy)
+pub struct WaitEvent {
+    pub code: u32,
+    pub waitable: u32,
+    pub payload: u32,
+}
+
+/// Allocate a new Component Model `waitable-set`.
+pub fn WaitableSet.new() -> WaitableSet {
+    if std.os.wasm_env() is .WasiP3 {
+        let h = provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_set_new() }
+        WaitableSet { handle: h }
+    } else {
+        WaitableSet { handle: 0u32 }
+    }
+}
+
+/// Raw handle value for embedding in `callback_wait_code`.
+pub fn WaitableSet.raw(s: WaitableSet) -> u32 { s.handle }
+
+/// Join `waitable` to this `waitable-set` (or pass `0` to `waitable_detach` to remove it).
+pub fn WaitableSet.join(s: WaitableSet, waitable: u32) {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_join(waitable, s.handle) }
+    }
+}
+
+/// Detach `waitable` from any waitable-set (`[waitable-join](waitable, 0)`).
+pub fn waitable_detach(waitable: u32) {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_join(waitable, 0u32) }
+    }
+}
+
+/// Blocking wait on this `waitable-set` (`[waitable-set-wait]`).
+pub fn WaitableSet.wait(s: WaitableSet) -> WaitEvent {
+    if !(std.os.wasm_env() is .WasiP3) {
+        return WaitEvent { code: EVENT_NONE, waitable: 0u32, payload: 0u32 }
+    }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    let code = provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_set_wait(s.handle, ret.ptr32()) }
+    let w = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
+    let p = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
+    WaitEvent { code, waitable: w, payload: p }
+}
+
+/// Non-blocking poll on this `waitable-set`.
+pub fn WaitableSet.poll(s: WaitableSet) -> WaitEvent {
+    if !(std.os.wasm_env() is .WasiP3) {
+        return WaitEvent { code: EVENT_NONE, waitable: 0u32, payload: 0u32 }
+    }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    let code = provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_set_poll(s.handle, ret.ptr32()) }
+    let w = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
+    let p = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
+    WaitEvent { code, waitable: w, payload: p }
+}
+
+/// Drop this `waitable-set` (`[waitable-set-drop]`).
+pub fn WaitableSet.close(move s: WaitableSet) {
+    let WaitableSet { handle } = move s
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.waitable_set_drop(handle) }
+    }
+}
+
+/// Owned handle to an in-flight Component Model Async `subtask`.
+pub linear struct Subtask {
+    priv handle: u32,
+}
+
+pub fn Subtask.wrap(handle: u32) -> Subtask { Subtask { handle } }
+pub fn Subtask.raw(s: Subtask) -> u32 { s.handle }
+
+/// Request cancellation of an in-flight subtask (`[subtask-cancel]`), returning the resulting status.
+pub fn Subtask.cancel(s: Subtask) -> u32 {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.subtask_cancel(s.handle) }
+    } else {
+        SUBTASK_RETURNED_CANCELLED
+    }
+}
+
+/// Drop a completed or cancelled subtask handle (`[subtask-drop]`).
+pub fn Subtask.close(move s: Subtask) {
+    let Subtask { handle } = move s
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.subtask_drop(handle) }
+    }
+}
+
+/// Owned handle to a Component Model `error-context`.
+pub linear struct ErrorContext {
+    priv handle: u32,
+}
+
+/// Wrap an existing raw `error-context` handle.
+pub fn ErrorContext.wrap(handle: u32) -> ErrorContext { ErrorContext { handle } }
+
+/// Borrow the raw handle for lowering across a WIT boundary.
+pub fn ErrorContext.raw(e: ErrorContext) -> u32 { e.handle }
+
+/// Create a new `error-context` with a UTF-8 diagnostic `message`.
+pub fn ErrorContext.new(message: str) -> ErrorContext {
+    if !(std.os.wasm_env() is .WasiP3) {
+        return ErrorContext { handle: 0u32 }
+    }
+    let blk = std.wasm.cabi.lower_str(message)
+    defer blk.free()
+    let h = provide { WasiP3RootIntrinsics } {
+        WasiP3RootIntrinsics.error_context_new(blk.ptr32(), message.len().to_u32())
+    }
+    ErrorContext { handle: h }
+}
+
+/// Lift the UTF-8 debug message attached to this `error-context`.
+pub fn ErrorContext.debug_message(e: ErrorContext) -> str {
+    if !(std.os.wasm_env() is .WasiP3) { return "" }
+    let ret = std.wasm.cabi.Block.alloc_zeroed(8u64, 4u64)
+    defer ret.free()
+    provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.error_context_debug_message(e.handle, ret.ptr32()) }
+    let ptr = (try ret.slice().read_u32_le(0u64)).ok() ?? 0u32
+    let len = (try ret.slice().read_u32_le(4u64)).ok() ?? 0u32
+    let msg = (try std.wasm.cabi.lift_str(ptr, len)).ok() ?? ""
+    std.wasm.cabi.free_raw32(ptr, len)
+    msg
+}
+
+/// Drop this `error-context` (`[error-context-drop]`).
+pub fn ErrorContext.close(move e: ErrorContext) {
+    let ErrorContext { handle } = move e
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.error_context_drop(handle) }
+    }
+}
+
+/// Read the task-local Component Model context slot 0 (`[context-get-0]`).
+pub fn context_get() -> u32 {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.context_get_0() }
+    } else { 0u32 }
+}
+
+/// Write the task-local Component Model context slot 0 (`[context-set-0]`).
+pub fn context_set(val: u32) {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.context_set_0(val) }
+    }
+}
+
+/// Increment component backpressure (`[backpressure-inc]`).
+pub fn backpressure_inc() {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.backpressure_inc() }
+    }
+}
+
+/// Decrement component backpressure (`[backpressure-dec]`).
+pub fn backpressure_dec() {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3RootIntrinsics } { WasiP3RootIntrinsics.backpressure_dec() }
+    }
+}
+
+/// Acknowledge cancellation of the current async export (`[task-cancel]`).
+pub fn task_cancel() {
+    if std.os.wasm_env() is .WasiP3 {
+        provide { WasiP3ExportRootIntrinsics } { WasiP3ExportRootIntrinsics.task_cancel() }
+    }
+}

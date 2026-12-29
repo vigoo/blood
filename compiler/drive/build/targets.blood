@@ -319,8 +319,8 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
         let shown = if target != "" { target.clone() } else { blood.drive_core.host_target_triple() }
         match parsed_opt {
             .Some(pt) => {
-                if !(pt.spec is compiler.TargetSpec.Wasm32(.WasiP2)) {
-                    return .Some("--emit component requires --target wasm32-wasip2; '$shown' is not supported")
+                if !(pt.spec is compiler.TargetSpec.Wasm32(.WasiP2) | compiler.TargetSpec.Wasm32(.WasiP3)) {
+                    return .Some("--emit component requires --target wasm32-wasip2 or wasm32-wasip3; '$shown' is not supported")
                 }
             }
             .None => return .Some(blood.drive_core.unrecognized_target_message(shown))

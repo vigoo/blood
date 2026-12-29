@@ -277,7 +277,11 @@ priv fn cc_compile_target_flag_with(target: str, macos_deployment_target: str) -
     let t = std.text.trim(target)
     if t == "" { return "" }
     match cc_parsed_target(t) {
-        Option.Some { value: pt } => cc_effective_target_flag_with(pt, macos_deployment_target)
+        Option.Some { value: pt } => if pt.spec is compiler.TargetSpec.Wasm32(.WasiP3) {
+            "--target=wasm32-wasip2"
+        } else {
+            cc_effective_target_flag_with(pt, macos_deployment_target)
+        }
         Option.None => "--target=$t"
     }
 }

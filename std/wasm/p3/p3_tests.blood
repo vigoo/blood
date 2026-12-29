@@ -1,0 +1,70 @@
+/// Unit tests for `std.wasm.p3` status decoders, linear handles, and the cooperative `TaskGroup` executor.
+namespace std.wasm.p3;
+
+test "decode_async_op_status and decode_subtask_result decode Canonical ABI v3 bit layouts" {
+    assert decode_async_op_status(STREAM_BLOCKED) == AsyncOpStatus.Blocked
+    assert decode_async_op_status((16u32 << 4u32) | STREAM_COMPLETED) == AsyncOpStatus.Completed { count: 16u32 }
+    assert decode_async_op_status((4u32 << 4u32) | STREAM_DROPPED) == AsyncOpStatus.Dropped { count: 4u32 }
+    assert decode_async_op_status((0u32 << 4u32) | STREAM_CANCELLED) == AsyncOpStatus.Cancelled { count: 0u32 }
+
+    let (st0, h0) = decode_subtask_result((7u32 << 4u32) | SUBTASK_STARTED)
+    assert st0 == SubtaskStatus.Started && h0 == 7u32
+    let (st1, h1) = decode_subtask_result((0u32 << 4u32) | SUBTASK_RETURNED)
+    assert st1 == SubtaskStatus.Returned && h1 == 0u32
+    assert callback_wait_code(3u32) == (CALLBACK_WAIT | (3i32 << 4i32))
+}
+
+test "ByteStreamReader enforces untouched invariant on into_raw_handle" {
+    let r1 = ByteStreamReader.wrap(42u32)
+    assert r1.into_raw_handle()? == 42u32
+
+    let r2 = ByteStreamReader.wrap(43u32)
+    r2.mark_touched()
+    let rejected = match (try r2.into_raw_handle()) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert rejected
+}
+
+test "TaskGroup multiplexes fibers, waitables, early task.return drains, fairness, and cancellation" {
+    let g = TaskGroup.new()
+    defer g.close()
+
+    let f0 = g.spawn_fiber()
+    let f1 = g.spawn_fiber()
+    assert g.next_callback_code() == CALLBACK_YIELD
+    assert g.pop_ready() == Option.Some(f0)
+    assert g.pop_ready() == Option.Some(f1)
+
+    // Park both fibers on distinct waitables.
+    g.park_on_waitable(f0, 101u32)
+    g.park_on_waitable(f1, 102u32)
+    assert g.next_callback_code() == callback_wait_code(g.waitable_set_raw())
+
+    // Wake f1 first via EVENT_SUBTASK on waitable 102.
+    let woken = g.deliver_event(WaitEvent { code: EVENT_SUBTASK, waitable: 102u32, payload: SUBTASK_RETURNED })
+    assert woken == Option.Some(f1)
+    assert g.pop_ready() == Option.Some(f1)
+    g.finish_fiber(f1)
+
+    // Early task.return with an active background stream drain keeps waiting until drain finishes.
+    g.mark_returned()
+    g.register_bg_drain(200u32)
+    let _ = g.deliver_event(WaitEvent { code: EVENT_STREAM_READ, waitable: 101u32, payload: 0u32 })
+    assert g.pop_ready() == Option.Some(f0)
+    g.finish_fiber(f0)
+    assert g.next_callback_code() == callback_wait_code(g.waitable_set_raw())
+    g.finish_bg_drain(200u32)
+    assert g.next_callback_code() == CALLBACK_EXIT
+
+    // Cancellation wakes parked fibers and marks them cancelled.
+    let f2 = g.spawn_fiber()
+    let _ = g.pop_ready()
+    g.park_on_waitable(f2, 303u32)
+    let _ = g.deliver_event(WaitEvent { code: EVENT_TASK_CANCELLED, waitable: 0u32, payload: 0u32 })
+    assert g.cancelled && g.fibers[f2.to_u64()].cancelled
+    assert g.pop_ready() == Option.Some(f2)
+    g.finish_fiber(f2)
+    assert g.next_callback_code() == CALLBACK_EXIT
+}

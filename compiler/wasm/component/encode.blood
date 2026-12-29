@@ -8,12 +8,53 @@
 /// 5. Lifts and exports all world-level functions and interfaces (including nominal types).
 namespace blood.wasm;
 
+priv enum ShimKind {
+    Lower { comp_func_idx: u32, is_async: bool, needs_realloc: bool },
+    TaskReturn { resultlist: Vec<u8>, needs_utf8: bool },
+    WaitableSetWait,
+    WaitableSetPoll,
+    ErrorContextNew,
+    ErrorContextDebugMessage,
+}
+
 priv struct PendingShim {
     mod_name: str,
     func_name: str,
-    comp_func_idx: u32,
     core_sig: CoreFuncType,
-    needs_realloc: bool,
+    kind: ShimKind,
+}
+
+priv fn find_exported_func_for_task_return(
+    res: blood.wit.WitResolve,
+    world: blood.wit.ResolvedWorld,
+    mod_name: str,
+    fn_name: str,
+) -> Option<blood.wit.ResolvedFunc> {
+    if mod_name == "[export]$$root" {
+        for (ekey, entry) in world.exports {
+            if ekey == fn_name {
+                if entry is blood.wit.ResolvedWorldEntry.Func { func } {
+                    return Option.Some(func.clone())
+                }
+            }
+        }
+        return Option.None
+    }
+    if mod_name.starts_with("[export]") {
+        let iface_key = mod_name[8..mod_name.len()]
+        for (ekey, entry) in world.exports {
+            if ekey == iface_key {
+                if entry is blood.wit.ResolvedWorldEntry.Interface { id: iid } {
+                    for f in res.interfaces[iid.to_u64()].funcs {
+                        if blood.wit.cabi_core_func_name(res, f) == fn_name {
+                            return Option.Some(f.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Option.None
 }
 
 /// Wrap `core_wasm` into a WebAssembly Component Model binary targeting world `world_id` of `res`.
@@ -131,7 +172,84 @@ pub fn encode_component(
                 fail ComponentError { message: "missing core func type for '$$root#${ikey}'" }
             }
             let needs_realloc = wfunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
-            shim_slots.push(PendingShim { mod_name: "$$root", func_name: ikey.clone(), comp_func_idx: cf_idx, core_sig: csig, needs_realloc })
+            shim_slots.push(PendingShim {
+                mod_name: "$$root",
+                func_name: ikey.clone(),
+                core_sig: csig,
+                kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: false, needs_realloc },
+            })
+        }
+    }
+
+    // 4a-ii. Wire Component Model Async `$root` and `[export]*` built-in intrinsics.
+    if core_imp_by_mod.get_cloned("$$root") is Option.Some(root_imps) {
+        for cimp in root_imps {
+            let key = "$$root\n${cimp.name}"
+            if direct_core_funcs.get_cloned(key) is Option.Some { continue }
+            if cimp.name == "[waitable-set-new]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_set_new())
+            } else if cimp.name == "[waitable-set-drop]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_set_drop())
+            } else if cimp.name == "[waitable-join]" {
+                direct_core_funcs.insert(key, cb.canon_waitable_join())
+            } else if cimp.name == "[subtask-drop]" {
+                direct_core_funcs.insert(key, cb.canon_subtask_drop())
+            } else if cimp.name == "[subtask-cancel]" {
+                direct_core_funcs.insert(key, cb.canon_subtask_cancel(false))
+            } else if cimp.name == "[context-get-0]" {
+                direct_core_funcs.insert(key, cb.canon_context_get(0x7Fu8, 0u32))
+            } else if cimp.name == "[context-set-0]" {
+                direct_core_funcs.insert(key, cb.canon_context_set(0x7Fu8, 0u32))
+            } else if cimp.name == "[backpressure-inc]" {
+                direct_core_funcs.insert(key, cb.canon_backpressure_inc())
+            } else if cimp.name == "[backpressure-dec]" {
+                direct_core_funcs.insert(key, cb.canon_backpressure_dec())
+            } else if cimp.name == "[error-context-drop]" {
+                direct_core_funcs.insert(key, cb.canon_error_context_drop())
+            } else if cimp.name == "[waitable-set-wait]" || cimp.name == "[waitable-set-poll]"
+                || cimp.name == "[error-context-new]" || cimp.name == "[error-context-debug-message]"
+            {
+                let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                    fail ComponentError { message: "missing core func type for '$$root#${cimp.name}'" }
+                }
+                let kind = if cimp.name == "[waitable-set-wait]" { ShimKind.WaitableSetWait }
+                    else if cimp.name == "[waitable-set-poll]" { ShimKind.WaitableSetPoll }
+                    else if cimp.name == "[error-context-new]" { ShimKind.ErrorContextNew }
+                    else { ShimKind.ErrorContextDebugMessage }
+                shim_slots.push(PendingShim { mod_name: "$$root", func_name: cimp.name.clone(), core_sig: csig, kind })
+            }
+        }
+    }
+    for mod_name in core_imp_mods {
+        if !mod_name.starts_with("[export]") { continue }
+        let Option.Some(eimps) = core_imp_by_mod.get_cloned(mod_name) else { continue }
+        for cimp in eimps {
+            let key = "${mod_name}\n${cimp.name}"
+            if cimp.name == "[task-cancel]" {
+                direct_core_funcs.insert(key, cb.canon_task_cancel())
+            } else if cimp.name.starts_with("[task-return]") {
+                let fn_name = cimp.name[13..cimp.name.len()]
+                let Option.Some(efunc) = find_exported_func_for_task_return(res, world, mod_name, fn_name) else {
+                    fail ComponentError { message: "task-return '${mod_name}#${cimp.name}' does not match any exported function" }
+                }
+                let tr_scope = TypeScope { count: cb.next_comp_type, type_map: outer_comp_types.clone() }
+                let rl = encode_resultlist(res, mut tr_scope, efunc.result, false)?
+                cb.add_types_batch(tr_scope.entries[..])
+                let needs_mem = efunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
+                if !needs_mem {
+                    direct_core_funcs.insert(key, cb.canon_task_return(rl[..], no_opts[..]))
+                } else {
+                    let Option.Some(csig) = core_info.import_func_type(cimp) else {
+                        fail ComponentError { message: "missing core func type for '${mod_name}#${cimp.name}'" }
+                    }
+                    shim_slots.push(PendingShim {
+                        mod_name: mod_name.clone(),
+                        func_name: cimp.name.clone(),
+                        core_sig: csig,
+                        kind: ShimKind.TaskReturn { resultlist: rl, needs_utf8: true },
+                    })
+                }
+            }
         }
     }
 
@@ -156,7 +274,8 @@ pub fn encode_component(
         for f in iface.funcs {
             let core_name = blood.wit.cabi_core_func_name(res, f)
             let want_f = for cimp in needed_imps {
-                if cimp.name == core_name { break true }
+                let cmp_name = if cimp.name.starts_with("[async-lower]") { cimp.name[13..cimp.name.len()] } else { cimp.name }
+                if cmp_name == core_name { break true }
             } else { false }
             if !want_f { continue }
             let ft_idx = encode_func_type(res, mut iscope, f, true)?
@@ -187,21 +306,29 @@ pub fn encode_component(
                 }
                 direct_core_funcs.insert(key, cb.canon_resource_drop(rty_idx))
             } else {
+                let is_async_imp = cimp.name.starts_with("[async-lower]")
+                let base_imp_name = if is_async_imp { cimp.name[13..cimp.name.len()] } else { cimp.name }
                 let matched_opt: Option<blood.wit.ResolvedFunc> = for f in iface.funcs {
-                    if blood.wit.cabi_core_func_name(res, f) == cimp.name { break Option.Some(f.clone()) }
+                    if blood.wit.cabi_core_func_name(res, f) == base_imp_name { break Option.Some(f.clone()) }
                 } else { Option.None }
                 let Option.Some(wfunc) = matched_opt else {
                     fail ComponentError { message: "core import '${full}#${cimp.name}' not found in WIT interface" }
                 }
-                let cf_idx = cb.alias_instance_func(inst_idx, cimp.name)
+                let cf_idx = cb.alias_instance_func(inst_idx, base_imp_name)
                 if !func_needs_memory(res, wfunc, blood.wit.AbiDirection.GuestImport) {
-                    direct_core_funcs.insert(key, cb.canon_lower(cf_idx, no_opts[..]))
+                    let direct_opts: Vec<CanonOpt> = if is_async_imp { [CanonOpt.Async] } else { [] }
+                    direct_core_funcs.insert(key, cb.canon_lower(cf_idx, direct_opts[..]))
                 } else {
                     let Option.Some(csig) = core_info.import_func_type(cimp) else {
                         fail ComponentError { message: "missing core func type for '${full}#${cimp.name}'" }
                     }
                     let needs_realloc = wfunc.result is Option.Some(rt) && blood.wit.cabi_owns_memory(res, rt)
-                    shim_slots.push(PendingShim { mod_name: full.clone(), func_name: cimp.name.clone(), comp_func_idx: cf_idx, core_sig: csig, needs_realloc })
+                    shim_slots.push(PendingShim {
+                        mod_name: full.clone(),
+                        func_name: cimp.name.clone(),
+                        core_sig: csig,
+                        kind: ShimKind.Lower { comp_func_idx: cf_idx, is_async: is_async_imp, needs_realloc },
+                    })
                 }
             }
         }
@@ -256,14 +383,33 @@ pub fn encode_component(
         }
         let fixup_items: Vec<(str, CoreKind, u32)> = [("$$imports", CoreKind.Table, shim_table_idx)]
         for si in 0..shim_slots.len() {
-            let opts: Vec<CanonOpt> = [CanonOpt.Utf8, CanonOpt.Memory { idx: mid }]
-            if shim_slots[si].needs_realloc {
-                let Option.Some(rid) = realloc_idx else {
-                    fail ComponentError { message: "component import requires cabi_realloc but core module does not export it" }
+            let fidx: u32 = match shim_slots[si].kind {
+                ShimKind.Lower { comp_func_idx, is_async, needs_realloc } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Utf8, CanonOpt.Memory { idx: mid }]
+                    if needs_realloc {
+                        let Option.Some(rid) = realloc_idx else {
+                            fail ComponentError { message: "component import requires cabi_realloc but core module does not export it" }
+                        }
+                        opts.push(CanonOpt.Realloc { idx: rid })
+                    }
+                    if is_async { opts.push(CanonOpt.Async) }
+                    cb.canon_lower(comp_func_idx, opts[..])
                 }
-                opts.push(CanonOpt.Realloc { idx: rid })
+                ShimKind.TaskReturn { resultlist, needs_utf8 } => {
+                    let opts: Vec<CanonOpt> = [CanonOpt.Memory { idx: mid }]
+                    if needs_utf8 { opts.push(CanonOpt.Utf8) }
+                    cb.canon_task_return(resultlist[..], opts[..])
+                }
+                ShimKind.WaitableSetWait => cb.canon_waitable_set_wait(mid)
+                ShimKind.WaitableSetPoll => cb.canon_waitable_set_poll(mid)
+                ShimKind.ErrorContextNew => cb.canon_error_context_new([CanonOpt.Utf8, CanonOpt.Memory { idx: mid }][..])
+                ShimKind.ErrorContextDebugMessage => {
+                    let Option.Some(rid) = realloc_idx else {
+                        fail ComponentError { message: "error-context.debug-message requires cabi_realloc" }
+                    }
+                    cb.canon_error_context_debug_message([CanonOpt.Utf8, CanonOpt.Memory { idx: mid }, CanonOpt.Realloc { idx: rid }][..])
+                }
             }
-            let fidx = cb.canon_lower(shim_slots[si].comp_func_idx, opts[..])
             fixup_items.push(("${si}", CoreKind.Func, fidx))
         }
         let shim_sigs: Vec<CoreFuncType> = [s.core_sig.clone() for s in shim_slots]
@@ -319,26 +465,43 @@ priv fn lift_exported_func(
 ) -> u32 fails { ComponentError } {
     let core_name = blood.wit.cabi_core_func_name(res, func)
     let exp_name = blood.wit.cabi_export_name(iface_full, core_name)
-    if !core_info.has_export(exp_name, CoreExternKind.Func) {
-        fail ComponentError { message: "core module does not export required function '${exp_name}'" }
+    let async_exp_name = blood.wit.cabi_async_export_name(iface_full, core_name)
+    let async_cb_name = blood.wit.cabi_async_callback_name(iface_full, core_name)
+    let is_async_lift = func.is_async && core_info.has_export(async_exp_name, CoreExternKind.Func)
+    let target_export = if is_async_lift { async_exp_name } else { exp_name }
+    if !core_info.has_export(target_export, CoreExternKind.Func) {
+        fail ComponentError { message: "core module does not export required function '${target_export}'" }
     }
     let before = scope.entries.len()
     let ft_idx = encode_func_type(res, mut scope, func, false)?
     if scope.entries.len() > before {
         cb.add_types_batch(scope.entries[before..scope.entries.len()])
     }
-    let cf_idx = cb.alias_core_export(main_inst_idx, CoreKind.Func, exp_name)
-    let post_name = blood.wit.cabi_post_name(exp_name)
-    let post_idx: Option<u32> = if core_info.has_export(post_name, CoreExternKind.Func) {
-        Option.Some(cb.alias_core_export(main_inst_idx, CoreKind.Func, post_name))
-    } else { Option.None }
+    let cf_idx = cb.alias_core_export(main_inst_idx, CoreKind.Func, target_export)
 
     let opts: Vec<CanonOpt> = []
-    if func_needs_memory(res, func, blood.wit.AbiDirection.GuestExport) {
-        opts.push(CanonOpt.Utf8)
-        if mem_idx is Option.Some(mid) { opts.push(CanonOpt.Memory { idx: mid }) }
-        if realloc_idx is Option.Some(rid) { opts.push(CanonOpt.Realloc { idx: rid }) }
+    if is_async_lift {
+        opts.push(CanonOpt.Async)
+        if core_info.has_export(async_cb_name, CoreExternKind.Func) {
+            let cb_idx = cb.alias_core_export(main_inst_idx, CoreKind.Func, async_cb_name)
+            opts.push(CanonOpt.Callback { idx: cb_idx })
+        }
+        if func_needs_memory(res, func, blood.wit.AbiDirection.GuestExport) {
+            opts.push(CanonOpt.Utf8)
+            if mem_idx is Option.Some(mid) { opts.push(CanonOpt.Memory { idx: mid }) }
+            if realloc_idx is Option.Some(rid) { opts.push(CanonOpt.Realloc { idx: rid }) }
+        }
+    } else {
+        let post_name = blood.wit.cabi_post_name(exp_name)
+        let post_idx: Option<u32> = if core_info.has_export(post_name, CoreExternKind.Func) {
+            Option.Some(cb.alias_core_export(main_inst_idx, CoreKind.Func, post_name))
+        } else { Option.None }
+        if func_needs_memory(res, func, blood.wit.AbiDirection.GuestExport) {
+            opts.push(CanonOpt.Utf8)
+            if mem_idx is Option.Some(mid) { opts.push(CanonOpt.Memory { idx: mid }) }
+            if realloc_idx is Option.Some(rid) { opts.push(CanonOpt.Realloc { idx: rid }) }
+        }
+        if post_idx is Option.Some(pid) { opts.push(CanonOpt.PostReturn { idx: pid }) }
     }
-    if post_idx is Option.Some(pid) { opts.push(CanonOpt.PostReturn { idx: pid }) }
     cb.canon_lift(cf_idx, opts[..], ft_idx)
 }
